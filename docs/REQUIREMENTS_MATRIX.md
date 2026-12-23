@@ -1,5 +1,7 @@
 # 开发说明书需求对照
 
+> v0.5.1 更新备注：已合并 PR #1（暂停死锁、导出不覆盖/原子写、MP3 事务写、Android 取消/完成语义、长音频 PCM 分块等）；默认中文/LRC+TXT/SYLT/GPU、模型分级过滤、USLT/SYLT 拆分见 RELEASE_NOTES。下表中部分旧验证状态未逐条重写。
+
 对应 `C:\Users\asus\Desktop\离线跨平台音频转文字&歌词生成软件_开发说明书.docx`。✅ 已实现；⚠️ 部分实现/预留；❌ 未实现。
 
 ## 1. 项目总述
@@ -8,7 +10,7 @@
 |---|---|---|
 | 100% 本地离线，无云接口/账号/埋点/远程控制/内容过滤 | ✅ | 全代码无网络调用；Android 无 INTERNET 权限（aapt 验证）；无任何过滤/审核逻辑 |
 | 桌面 Windows x64、Linux x64/ARM64 | ✅/⚠️ | Windows GUI+CLI 实测；Linux x64/ARM64 CLI 交叉编译并打 deb/rpm；x86_64 deb 在真实 Debian 13 虚拟机安装并实测 doctor/单文件/批量/标签/转换/配置（ARM64 与 RPM 未在实机运行）；Linux GUI 源码就绪未实测 |
-| Android arm64-v8a，手机/平板 | ⚠️ | APK 构建并通过静态校验（arm64-v8a，minSdk 26，targetSdk 36）；未在真机/模拟器验证；布局用 dp/weight/ScrollView 适配多尺寸 |
+| Android arm64-v8a，手机/平板 | ⚠️ | APK 构建并通过静态校验（arm64-v8a，minSdk 26，targetSdk 36）；0.5.0 release APK 已在小米平板（25079RPDCC / Android 17）覆盖安装并冷启动；0.5.1 release APK 仅做 apksigner/aapt 静态校验（当时 adb 无设备）；交互与多引擎仍待人工确认；布局用 dp/weight/ScrollView 适配多尺寸 |
 | 零联网默认无网络权限 | ✅ | AndroidManifest 无 INTERNET；C++/Java 无 socket/HTTP 代码 |
 | ASR/模型/开关用户手动选择，无强制默认/后台更新 | ✅ | 引擎/模型/语言下拉框；无自动切换/更新；未选模型时开始前提示 |
 | 核心算法库三端通用 | ✅ | 同一 `libasrcore`（Windows/Linux 静态库，Android 共享 .so）用于 CLI、GUI、JNI |

@@ -59,6 +59,16 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 本地资源层（用户本地模型、音频文件、输出文件）
 ```
 
+## v0.5.1 更新（2026-12-23）
+
+- 合并社区贡献者 YMY873 的 [PR #1 · Fix/reliability audit](https://github.com/lymemm/EchoLRC/pull/1)（CI 三平台通过后合并）：
+  - 修复任务队列**暂停死锁**；导出默认**不覆盖已有歌词**（自动编号，新增 `--overwrite`），文本写入改为临时文件 + 原子发布；
+  - MP3 内嵌歌词改为**事务式**：写临时副本 → 回读校验 → 原子替换，失败时原文件保持不变；
+  - Android：取消当前任务、完成时序（导出/内嵌后才 DONE）、`AtomicFile` 状态持久化、长音频改用 PCM 直接按 300 秒分块（不再依赖 ffmpeg.exe）；
+  - CLI 批量 `--out/--prompt/--offset/--overwrite` 生效、Windows 宽字符 argv/路径修复、CI 增加 ctest 与 APK 校验；
+- 维护者跟进：重编 Android JNI/核心 `.so`；`reexportTask`（校对后「重新导出」）只覆盖本任务上次产物、不动别人的同名手工歌词；Windows CI `vcvars64.bat` 改用 `vswhere` 定位（不再写死 Enterprise 路径）；版本升至 **0.5.1**（Android versionCode 7）。
+- 详见 [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) 的 v0.5.1 段。
+
 ## 功能特性
 
 | 能力 | 状态 | 说明 |
@@ -73,7 +83,7 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 | 分句合并 / 拆分、长句自动切分 | ✅ | 合并/按时间中点拆分/文本位置拆分/`--max-chars` |
 | 任务队列：暂停/继续/取消/清空 | ✅ | CLI 与桌面串行队列；Android 前台服务队列 |
 | 模型手动导入、切换、分级提示 | ✅ | 不联网下载；导入复制到本地模型库 |
-| 界面中/英文与深/浅主题、可停靠布局 | ✅ 桌面离屏渲染与停靠持久化自动化通过；Android 0.5.1 真机安装/冷启动通过 | 菜单「设置」即时切换并持久化；顶栏冗余品牌区已移除；六个 QDockWidget 工具窗口可拖动停靠、标签合并、浮动；新增项目目录树；自绘下拉/勾选框；三端 JetBrains New UI 配色（深色 `#1E1F22/#2B2D30/#3574F0`，浅色 `#F7F8FA/#FFFFFF`） |
+| 界面中/英文与深/浅主题、可停靠布局 | ✅ 桌面离屏渲染与停靠持久化自动化通过；Android 0.5.0 真机安装/冷启动通过；0.5.1 APK 签名/版本静态校验通过（当时 adb 无设备，未重新真机安装） | 菜单「设置」即时切换并持久化；顶栏冗余品牌区已移除；六个 QDockWidget 工具窗口可拖动停靠、标签合并、浮动；新增项目目录树；自绘下拉/勾选框；三端 JetBrains New UI 配色（深色 `#1E1F22/#2B2D30/#3574F0`，浅色 `#F7F8FA/#FFFFFF`） |
 | 本地日志 | ✅ 设置项（默认关闭） | 桌面 设置→写入本地日志；CLI `echolrc config set logging=true`；Android 设置→本地日志；默认不创建日志目录 |
 | 多引擎切换 | ✅ 已内置 | whisper.cpp；sherpa-onnx（C API 动态库，三端内置）；faster-whisper（嵌入式 Python 3.12 + CTranslate2，Windows/Linux 内置） |
 | 可选降噪 / 响度归一化 | ✅ | FFmpeg `afftdn` / `loudnorm` |
@@ -370,8 +380,8 @@ python scripts/linux/build_packages.py `
 | 真实 whisper.cpp 推理（Windows 内置源码，ggml-tiny-q5_1.bin） | ✅ 中文 MP3（4.85s）识别 2 句：「今天天氣很好」「我們一起去公園散步吧」；英文 M4A（9.35s）识别输出 1 段；**批量模式 7/7 全部成功**；修复 abort 回调 bug 后在 Debian 13 也通过 |
 | MP3 ID3v2 USLT + SYLT 写入/读取 | ✅ `echolrc embed` 写入后 `echolrc inspect` 回读 USLT 全文 + SYLT 2 句时间/文本；生成 `*.bak` |
 | Windows GUI 渲染 | ✅ v0.5.1 `--screenshot`（1420×880 深/浅、900×580 窄窗、标签页/自定义）：六个可停靠工具窗口（项目目录树、任务队列、识别参数、播放器、时间轴、歌词校对）全部渲染并可持久化；停靠/标签/浮动/隐藏布局经隔离 `ui/dockState` 往返恢复。无可用 vision 模型，未做人工观感评审；真实鼠标拖拽手感需人工确认 |
-| Windows 安装包 | ✅ NSIS 3.11 编译成功 `EchoLRC-0.5.1-win64-setup.exe`（195 MiB / 204,426,841 字节，7-Zip 校验 `Everything is Ok`，5956 个文件），含 GUI/CLI、FFmpeg、sherpa-onnx DLL、嵌入式 Python 3.12 + faster-whisper 运行时、tiny 模型、文档、卸载程序。⚠️ 本机为受限非管理员环境，未做静默安装自动化验证；建议在普通桌面双击完成安装→运行→卸载 |
-| Android APK | ✅ v0.5.1 `EchoLRC-0.5.1-arm64-v8a-release.apk`（61,095,543 字节，正式签名 v2/v3）；`aapt dump badging`：versionCode 5、versionName 0.5.1、arm64-v8a、无 INTERNET；`adb push` + `pm install -r -t` 在真机（25079RPDCC / Android 17）覆盖安装并冷启动 `MainActivity` 驻留前台 |
+| Windows 安装包 | ✅ NSIS 3.11 编译成功 `EchoLRC-0.5.1-win64-setup.exe`（195 MiB / 204,465,963 字节，7-Zip 校验 `Everything is Ok`，5954 个文件），含 GUI/CLI、FFmpeg、sherpa-onnx DLL、嵌入式 Python 3.12 + faster-whisper 运行时、tiny 模型、文档、卸载程序。⚠️ 本机为受限非管理员环境，未做静默安装自动化验证；建议在普通桌面双击完成安装→运行→卸载 |
+| Android APK | ✅ v0.5.1 `EchoLRC-0.5.1-arm64-v8a-release.apk`（61,167,810 字节，正式签名 v2/v3）；`aapt dump badging`：versionCode 7、versionName 0.5.1、arm64-v8a、无 INTERNET。⚠️ 0.5.0 APK 曾在真机（25079RPDCC / Android 17）覆盖安装并冷启动成功；0.5.1 打发布包时 `adb devices` 无设备，仅做 apksigner/aapt 静态校验，未在真机安装 |
 | Linux x86_64 ELF | ✅ Zig 交叉编译成功，ELF64 x86_64，glibc 需求 ≤2.28 |
 | Linux ARM64 ELF | ✅ Zig 交叉编译成功（`-DGGML_CPU_REPACK=OFF`），ELF64 AArch64（machine=183） |
 | Linux deb/rpm | ✅ 4 个包生成成功；解析 deb 确认架构 amd64/arm64、依赖 ffmpeg、postinst、文件清单（`/usr/bin/echolrc-cli`、`/usr/bin/echolrc` 相对符号链接、`/usr/share/echolrc/models/ggml-tiny-q5_1.bin`、文档）；rpm 有合法 lead/header、x86_64/aarch64 字符串。✅ **在真实 Debian 13 (trixie) x86_64 虚拟机（SSH，4 vCPU / 2 GB）上 `sudo dpkg -i echolrc_0.5.1_amd64.deb` 安装成功**：`echolrc doctor`、中文 MP3 识别 2 句、显式 zh/en 识别、`batch` 混合 MP3/FLAC/M4A 且 `--language auto` 自动检测中/英文 3/3 并写入嵌套目录 LRC+SRT、`lrc` 转换、`config set/show`、`embed` + `inspect` 回读 USLT+SYLT 及 `.bak` 均通过。⚠️ ARM64 包与 RPM 未在对应真机安装运行 |
@@ -380,7 +390,7 @@ python scripts/linux/build_packages.py `
 
 - Linux GUI、ARM64 Linux 包、RPM 在真实 RPM 发行版上的安装运行（仅 x86_64 deb 在真实 Debian 虚拟机安装运行；详见上文）。
 - Windows 安装器的静默安装/卸载自动化（见上）。
-- Android 真机：0.5.1 已在已连接的小米平板（25079RPDCC / Android 17 / arm64-v8a）通过 `adb push` + `pm install -r -t` 覆盖安装并冷启动驻留前台；完整交互流程仍待人工确认。
+- Android 真机：0.5.0 已在小米平板（25079RPDCC / Android 17 / arm64-v8a）通过 `adb push` + `pm install -r -t` 覆盖安装并冷启动驻留前台；**0.5.1 打包时 adb 无设备**，只做了签名/版本/权限静态校验，未在真机安装。0.5.1 的取消/长音频 PCM 分块/自动重试等交互需人工确认。
 - Linux/Android 上的 sherpa-onnx 真机推理与 Linux 上的 faster-whisper 真机推理（运行时与安装包已内置并做了归档/架构检查，但本机无可用 Linux/Android 真机环境，未实机运行）。
 - 人声分离真实运行（仅接口/配置占位）。
 - Linux GUI 真实 Wayland 合成器会话（窗口装饰/输入法/分数缩放）与音频试听（CI offscreen 无 PulseAudio）的实测；编译、启动、离屏渲染已由 CI 通过。

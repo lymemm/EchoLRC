@@ -94,29 +94,29 @@
 - `importModel` 对目录递归复制，若同名目标已存在且不是同一路径 → 自动改名 `name-1.ext`，永不覆盖。
 - `scanModels` 只列非递归的 `.bin/.onnx/.gguf` 且跳过 `tokenizer`/`tokens.txt` 相关文件。
 
-## 6. MP3 标签写入（`src/core/export.cpp`）
+## 6. MP3 标签写入（`src/core/export.cpp`，v0.5.1 起事务化）
 
-- 自定义 `Utf8FileStream : TagLib::IOStream`：用原始 UTF-8 字节路径 `_sopen`/`open`，避免 TagLib `FileName` 宽字符转换问题；实现读写、插入/替换（尾部读入内存后截断重写）、删除、seek/tell/length/truncate。
-- `MPEG::File(&stream, true, AudioProperties::Fast)`（readProperties=true）。
-- 移除原有 SYLT 帧；新建 `UnsynchronizedLyricsFrame`（UTF-8，描述 `EchoLRC`，文本=LRC 全文）与 `SynchronizedLyricsFrame`（UTF-8，`AbsoluteMilliseconds`，`Lyrics`，每个分段一个 `SynchedText(ms, text)`；文本内换行替换为空格）。
-- 标签缺失时补 title/artist（不覆盖已有）。`file.save(ID3v2, StripNone, v4)`。
-- 写前由 `copyBackup` 复制到 `<path>.bak`（已存在则 `.bak2`…）。
-- `readMp3Lyrics`：读 USLT 文本与 SYLT 列表，用 `normalizeSegments` 计算 end（仅回读结构）。
+- 自定义 `Utf8FileStream : TagLib::IOStream`：Windows 用 `_wsopen_s`/`_wsopen` 宽字符路径 + 64 位块读写与 fsync（POSIX 用 `open/fsync`）；修复大块写入截断与错误检测。
+- `writeMp3Lyrics(mp3, segments, meta, backup, error, writeUslt, writeSylt)`：两个标签可独立开关。替换时只移除 description=`EchoLRC` 的 USLT 帧与（当 writeSylt）全部 SYLT 帧；新建 USLT（UTF-8，LRC 全文）与 SYLT（`AbsoluteMilliseconds`，每个分段一个 `SynchedText(ms, text)`，文本换行→空格）；标签缺失时补 title/artist（不覆盖已有）。
+- 写入不再直接改原文件：`ScratchDirectory` 在原 MP3 同目录建临时目录并复制原件；在副本上写 → **回读校验**（USLT 对比整段 LRC 文本；SYLT 对比句数、每句毫秒与文本）→ 通过后 `copyBackup` 生成 `<path>.bak` 再 `publishFile` 原子替换（Windows `MoveFileExW`；Linux `renameat2(RENAME_NOREPLACE)`/rename）。失败/不一致则重试，最多重试 3 次（共 4 次尝试），原文保持不变；最终错误为用户文案 `往 <文件> 文件中导入歌词失败，原因：“…”`。
+- `readMp3Lyrics`：读 USLT 文本与 SYLT 原始列表（不再在内部 `normalizeSegments` 填 end；导入编辑器时再按音频时长 normalize）。
+- 纯文本导出同理：`writeTextFile(..., overwrite)` 经临时目录 + `publishFile` 原子发布；`ExportOptions.overwrite` 默认 false（同名已存在时所有格式统一用 `name (2)` 编号），`--overwrite` / `reexportTask` 显式覆盖。`reexportTask` 从本任务 `outputFiles` 反推上次基名（如 `song (2)`）后覆盖该基名，绝不覆盖目录里别人预先存在的同名歌词。新增 `src/core/file_transaction.h`（`ScratchDirectory`/`publishFile`）。
 
 ## 7. 任务队列（`src/service/task_queue.*`）
 
-- `TaskQueue`：`worker_` 线程 + `mutex_`/`cv_`；`paused_` 为 true 时 `cv_.wait` 不领取新任务（当前运行的任务不被中断）；`cancelActive_` 由 transcribe 的 `CancelFn` 查询（whisper.cpp `abort_callback` 每步检查）；`stopping_` 用于 `clear(true)` 停止。
+- `TaskQueue`：`worker_` 线程 + `mutex_`/`cv_`；`paused_` 为 true 时 `cv_.wait` 不领取新任务（当前运行的任务不被中断）；`cancelActive_` 由 transcribe 的 `CancelFn` 查询（whisper.cpp `abort_callback` 每步检查）；`stopping_` 用于 `clear(true)` 停止。v0.5.1：`pause()/cancelAll()` 等所有 `notify()` 都在锁外调用（此前 pause 持锁重入 mutex 会死锁卡死 UI）；`start()` 仅在没有 worker 时新建线程；`exporting` 标志阻止产物提交期间移除/取消；`TaskItem.warning` 保留非 MP3 跳过内嵌等提示。
+- 任务完成后的导出在锁外执行（`exporting=true` 仅在提交产物期间置位），带 USLT/SYLT 独立选项；导出失败/重试只影响该任务。
 - 队列状态：Pending / Running / Done / Failed / Cancelled / Paused（Paused 枚举保留，pending 任务统一显示「已暂停」文案）。
-- 任务完成后用 `exportOutputs` 按队列选项写所有格式；`embedMp3` 且输入为 MP3 时写标签。
-- `splitTask/mergeTask/shiftTask/setTaskSegments` 修改内存中的分段；`reexportTask` 重新写文件；`retryTask` 把 Failed/Cancelled 改回 Pending。`clear(true)` 取消运行并 join。
+- 任务完成后用 `exportOutputs` 按队列选项写所有格式；可用的 `embedUslt`/`embedSylt` 独立控制 MP3 标签。`QueueOptions`（v0.5.1）新增 `initialPrompt/offsetSeconds/outputDir/inputRoot/overwrite`：CLI batch 保留输入子目录并应用这些选项。
+- `splitTask/mergeTask/shiftTask/setTaskSegments` 修改内存中的分段；`reexportTask` 重新写文件（覆盖本任务上次产物）；`retryTask` 把 Failed/Cancelled 改回 Pending。`clear(true)` 取消运行并 join。新增 `src/core/standard_wav.h`：Android 直接按 300 s PCM 帧分块走 `runWhisperPcm()`（不再调用 ffmpeg.exe）。
 - GUI 通过 `setListener` 接收 `QueueSnapshot`（`QMetaObject::invokeMethod(..., Qt::QueuedConnection)` 投递主线程）。
 - 快照复制所有 `TaskItem` 以脱离锁。
 
 ## 8. 桌面 GUI（`src/gui`）
 
-- `MainWindow`：单个 QMainWindow，QVBox（品牌栏）+ QSplitter（左任务栏，右参数/播放器/时间轴/表格）。
+- `MainWindow`：QMainWindow + 六个 QDockWidget 工具窗口（项目/任务队列/识别参数/播放器/时间轴/歌词校对），默认左列项目+队列、右列四块；可停靠/合并标签/浮动，`ui/dockState` 持久化。模型按引擎 family 与「模型分级」过滤；任务队列支持自动识别/失败重试/移除运行中任务。
 - `TimelineView`：自绘 QWidget（QPainter），两条 lane 交错排布字幕块，悬停/点击事件，选中同步表格行；绘刻度尺（根据总时长自适应 1/5/15/60/300 秒步长）。
-- 参数控件：`QComboBox` 引擎/模型/语言、`QSpinBox` 线程、`QCheckBox` 格式/内嵌/备份/降噪/归一化/GPU/翻译；`QPushButton`、`QListWidget` 任务列表、`QTableWidget` 可编辑（双击或 F2）、`QMediaPlayer + QAudioOutput` 本地试听。
+- 参数控件（v0.5.1）：引擎/本地模型/模型分级/语言/CPU 线程，格式 LRC/SRT/VTT/TXT、SYLT/USLT 独立内嵌开关、备份/GPU/翻译；降噪/响度归一化已从界面移除；`QListWidget` 任务列表、可编辑 `QTableWidget`、`QMediaPlayer + QAudioOutput` 本地试听。
 - 菜单：文件（添加文件/文件夹、导入 LRC、导入模型、导出、退出）、编辑（合并/拆分/偏移 ±0.5s）、帮助（诊断/关于）。
 - 异步：`TaskQueue` 工作线程 → `applySnapshot`（主线程 QueuedConnection）。
 - 截图/测试入口：`--screenshot <png>`（0.9 秒后 `grab().save` 退出）、`--audio <file>`（加入任务列表）。`loadAudioForTest` 添加音频，`prepareScreenshotForTest` 添加演示分段（不写磁盘）。

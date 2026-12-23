@@ -55,6 +55,16 @@ unified core libasrcore (audio preprocessing, engine dispatch, timeline, ID3v2 t
 local resources (user models, audio files, output files)
 ```
 
+## v0.5.1 update (2026-12-23)
+
+- Merged contributor YMY873's [PR #1 · Fix/reliability audit](https://github.com/lymemm/EchoLRC/pull/1) after all three CI jobs passed, plus maintainer follow-ups:
+  - fixed the queue **pause deadlock**; exports now **do not overwrite existing lyrics** by default (numbered copies; new `--overwrite`), with atomic temp-file publishing;
+  - MP3 embedding is now transactional: write a staged copy → read-back verify → atomic replace; the original is left untouched on failure;
+  - Android: current-task cancellation, DONE only after export/embed, `AtomicFile` state persistence, and 300 s PCM chunking for long audio without ffmpeg.exe;
+  - CLI batch `--out/--prompt/--offset/--overwrite`, Windows wide-argv/path fixes, CI ctest + APK checks;
+- Maintainer follow-ups: rebuilt Android JNI/core `.so`; `reexportTask` overwrites only this task's previous outputs (never a pre-existing manual lyric file); Windows CI locates `vcvars64.bat` via `vswhere` instead of a hard-coded Enterprise path; version bumped to **0.5.1** (Android versionCode 7).
+- See the v0.5.1 section of [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
+
 ## Features
 
 | Capability | Status | Notes |
@@ -69,7 +79,7 @@ local resources (user models, audio files, output files)
 | Merge / split lines, auto split long lines | ✅ | merge-next, midpoint split, split by text position, `--max-chars` |
 | Task queue: pause / resume / cancel / clear | ✅ | CLI and desktop queue; Android foreground service queue |
 | Manual model import, switching, tier hints | ✅ | copies into local model library, never downloads |
-| Interface language, light/dark theme & dockable layout | ✅ Windows offscreen render + dock/tab/float persistence automated; Android 0.5.1 installed and cold-started on a physical tablet | Settings menu switches apply instantly and persist; redundant header removed; six QDockWidget tool windows support dragging, docking, tab merging and floating; new Project directory tree; custom-drawn combo boxes and check boxes; JetBrains New UI palette |
+| Interface language, light/dark theme & dockable layout | ✅ Windows offscreen render + dock/tab/float persistence automated; Android 0.5.0 installed and cold-started on a physical tablet; 0.5.1 APK statically verified (no adb device attached at release time) | Settings menu switches apply instantly and persist; redundant header removed; six QDockWidget tool windows support dragging, docking, tab merging and floating; new Project directory tree; custom-drawn combo boxes and check boxes; JetBrains New UI palette |
 | Local logging | ✅ opt-in setting (off by default) | Desktop Settings → Write local logs; CLI `echolrc config set logging=true`; Android Settings → Local logs; no log folder is created by default |
 | Multiple engines | ✅ built in | whisper.cpp built in; sherpa-onnx (C API DLL/.so) and faster-whisper (embedded Python 3.12 + CTranslate2) bundled in the Windows/Linux packages; Android bundles sherpa-onnx too |
 | Optional denoise / loudness normalisation | ✅ | FFmpeg `afftdn` / `loudnorm` |
@@ -85,7 +95,7 @@ local resources (user models, audio files, output files)
 | Linux x64 | glibc ≥ 2.28 | `echolrc_0.5.1_amd64.deb`, `echolrc-0.5.1-1.x86_64.rpm` (CLI) |
 | Linux ARM64 | glibc ≥ 2.28 | `echolrc_0.5.1_arm64.deb`, `echolrc-0.5.1-1.aarch64.rpm` (CLI) |
 | Android arm64-v8a | Android 8.0 (API 26)+, target API 36 | `EchoLRC-0.5.1-arm64-v8a-release.apk` (sideload, release signed) |
-| Linux x64 desktop GUI | Ubuntu 24.04+ / glibc 2.39 / Qt 6.4+ | `EchoLRC-0.5.1-linux-x64-gui` (4.4 MB ELF built by GitHub Actions; see `docs/LINUX_GUI_BUILD.md`, Chinese only) |
+| Linux x64 desktop GUI | Ubuntu 24.04+ / glibc 2.39 / Qt 6.4+ | `EchoLRC-0.5.1-linux-x64-gui` (4.6 MB ELF built by GitHub Actions; see `docs/LINUX_GUI_BUILD.md`, Chinese only) |
 
 Linux desktop GUI shares `src/gui/` Qt6 Widgets code with Windows and is now built by GitHub Actions on Ubuntu 24.04 (Qt 6.4.2 + Qt Multimedia + Wayland plugins, run 51035572038): `--version`, ELF/Qt dependency check and offscreen dark/light × zh/en screenshots all pass. Real Wayland compositor sessions are still untested; build/run notes (Chinese only) are in `docs/LINUX_GUI_BUILD.md`.
 
@@ -314,8 +324,8 @@ Actually exercised on the build machine:
 | Real whisper.cpp inference (Windows MSVC build + ggml-tiny-q5_1.bin) | ✅ Chinese MP3 4.85 s → 2 segments 「今天天氣很好」「我們一起去公園散步吧」; English M4A 9.35 s → 1 segment; **batch mode 7/7 files succeeded**; after the abort-callback fix the same holds on Debian 13 |
 | MP3 ID3v2 USLT + SYLT write/read | ✅ `embed` then `inspect`: USLT full LRC + SYLT 2 lines with timings; `.bak` created |
 | Windows GUI rendering | ✅ v0.5.1 `--screenshot` at 1420×880 (dark + light/en + 900×580 narrow + tabbed/custom): six dockable tool windows (Project tree, Task queue, settings, Player, Timeline, Lyrics proofreading) all render and persist; dock/tab/float/hide layout round-trips via isolated `ui/dockState`. No vision model available for aesthetic review; real mouse-drag feel should be confirmed by a human |
-| Windows installer | ✅ NSIS 3.11 built `EchoLRC-0.5.1-win64-setup.exe` (195 MiB / 204,426,841 bytes; 7-Zip verifies `Everything is Ok`, 5956 files); staging has GUI/CLI, FFmpeg, sherpa-onnx DLLs, embedded Python 3.12 + faster-whisper runtime, tiny model. ⚠️ silent-install verify not run here (non-admin sandbox); double-click install→run→uninstall recommended on a normal desktop |
-| Android APK | ✅ v0.5.1 `EchoLRC-0.5.1-arm64-v8a-release.apk` (61,095,543 bytes, release-signed v2/v3); `aapt dump badging`: versionCode 5, versionName 0.5.1, arm64-v8a, no INTERNET permission; `adb push` + `pm install -r -t` on a physical tablet (25079RPDCC / Android 17) then cold start with `MainActivity` top-resumed |
+| Windows installer | ✅ NSIS 3.11 built `EchoLRC-0.5.1-win64-setup.exe` (195 MiB / 204,465,963 bytes; 7-Zip verifies `Everything is Ok`, 5954 files); staging has GUI/CLI, FFmpeg, sherpa-onnx DLLs, embedded Python 3.12 + faster-whisper runtime, tiny model. ⚠️ silent-install verify not run here (non-admin sandbox); double-click install→run→uninstall recommended on a normal desktop |
+| Android APK | ✅ v0.5.1 `EchoLRC-0.5.1-arm64-v8a-release.apk` (61,167,810 bytes, release-signed v2/v3); `aapt dump badging`: versionCode 7, versionName 0.5.1, arm64-v8a, no INTERNET permission. ⚠️ The 0.5.0 APK was installed/cold-started on a physical tablet (25079RPDCC / Android 17); at 0.5.1 packaging time `adb devices` showed no device, so 0.5.1 was only statically verified (apksigner/aapt) |
 | Linux x86_64 ELF | ✅ Zig cross-compiled, ELF64 x86_64, max GLIBC symbol 2.27; **installed and run in a real Debian 13 (trixie) x86_64 VM** |
 | Linux ARM64 ELF | ✅ Zig cross-compiled with `-DGGML_CPU_REPACK=OFF`, ELF64 AArch64 (machine 183) |
 | Linux deb/rpm | ✅ 4 packages built; deb ar members/control/files parsed (amd64/arm64, Depends: ffmpeg, postinst, `/usr/bin/echolrc-cli`, symlink `/usr/bin/echolrc`, model, docs); rpm lead/header valid and arch strings present. ✅ **`sudo dpkg -i echolrc_0.5.1_amd64.deb` on Debian 13 succeeded**; `echolrc doctor`, Chinese MP3 and explicit zh/en transcription, `batch` with mixed MP3/FLAC/M4A (`--language auto`, 3/3, nested output, LRC+SRT), `lrc` conversion, `config set/show`, `embed` + `inspect` (USLT+SYLT, `.bak`) all passed on the VM. ⚠️ ARM64 packages and RPMs were not run on matching machines |

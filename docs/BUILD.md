@@ -209,21 +209,26 @@ JNI 原生库（`android/app/src/main/jniLibs/arm64-v8a/` 下 4 个 `.so`）的�
 | 键 | 类型 | 默认 | 含义 |
 |---|---|---|---|
 | `engine` | string | `whisper.cpp` | 识别引擎：`whisper.cpp` / `sherpa-onnx` / `faster-whisper` |
-| `language` | string | `auto` | 识别语言（`zh`/`en`/`auto`…） |
+| `language` | string | `zh`（v0.5.0 起） | 识别语言（`zh`/`en`/`auto`…） |
 | `modelDir` | string | 空 | 模型目录；空表示自动发现 |
 | `outputDir` | string | 空 | 默认输出目录；空表示音频同目录（CLI `--out` 优先） |
-| `formats` | string[] | `["lrc","srt","vtt","txt"]` | 导出格式子集 |
+| `formats` | string[] | `["lrc","txt"]`（v0.5.0 起） | 导出格式子集 |
 | `ffmpegPath` | string | 空 | FFmpeg 路径；空则自动查找 |
 | `separationCommand` | string | 空 | 人声分离命令模板，含 `{input}` `{output}` 占位符；输出 WAV 到 `{output}` |
-| `embedMp3` | bool | false | 是否内嵌 MP3 歌词 |
+| `embedMp3` | bool | true（v0.5.0 起；兼容旧字段，等价于 embedUslt \|\| embedSylt） | 是否内嵌 MP3 歌词（旧配置迁移用） |
+| `embedUslt` | bool | false | 写入 ID3v2 USLT（无时间轴纯文本歌词） |
+| `embedSylt` | bool | true（v0.5.0 起） | 写入 ID3v2 SYLT（带时间轴同步歌词；写入后回读校验，失败最多重试 3 次） |
 | `backup` | bool | true | 写 MP3 前是否备份 `.bak` |
 | `denoise` | bool | false | FFmpeg `afftdn=nf=-25` |
 | `normalizeLoudness` | bool | false | FFmpeg `loudnorm=I=-16:TP=-1.5:LRA=11` |
 | `translate` | bool | false | whisper.cpp 翻译为英文 |
-| `useGpu` | bool | false | whisper.cpp `use_gpu`（需 GPU 构建） |
+| `useGpu` | bool | true（v0.5.0 起） | whisper.cpp `use_gpu`（需 GPU 构建；其他引擎忽略） |
 | `threads` | int | 0 | 0 = 全部逻辑线程 |
 | `offsetSeconds` | number | 0 | 全局时间轴偏移 |
 | `maxSegmentChars` | int | 0 | 0 = 不拆分；>0 超过 n 个 UTF-8 码点的句子按时间比例切分 |
+| `defaultsRevision` | int | 2 | 2 = v0.5.0+ 新默认值；旧配置(缺失/1)首次加载时自动迁移语言/格式/GPU/SYLT 并关闭降噪/响度归一化 |
+
+v0.5.1 起 `denoise` / `normalizeLoudness` 字段仍兼容读取但桌面界面不再显示（默认关闭）。文本/标签导出默认不覆盖已有文件：目标存在时统一编号 `song (2).lrc` 等；CLI 使用 `--overwrite`、`reexportTask` 才覆盖。
 
 示例：
 
@@ -233,22 +238,24 @@ JNI 原生库（`android/app/src/main/jniLibs/arm64-v8a/` 下 4 个 `.so`）的�
   "language": "zh",
   "modelDir": "D:/models/whisper",
   "outputDir": "",
-  "formats": ["lrc", "srt", "vtt", "txt"],
+  "formats": ["lrc", "txt"],
   "ffmpegPath": "",
   "separationCommand": "python D:/tools/demucs_cli.py --input {input} --output {output}",
   "embedMp3": true,
+  "embedUslt": false,
+  "embedSylt": true,
   "backup": true,
   "denoise": false,
   "normalizeLoudness": false,
   "translate": false,
-  "useGpu": false,
+  "useGpu": true,
   "threads": 8,
   "offsetSeconds": -0.35,
   "maxSegmentChars": 28
 }
 ```
 
-`echolrc config set language=zh formats=lrc,srt embedMp3=true threads=8 maxSegmentChars=28` 等；布尔值接受 `true`/`1` 为真，其余为假；未知键会报错并返回码 2。
+`echolrc config set language=zh formats=lrc,txt embedSylt=true embedUslt=false threads=8 maxSegmentChars=28` 等（旧 `embedMp3=true` 仍可设置，等于把 SYLT+USLT 都打开）；布尔值接受 `true`/`1` 为真，其余为假；未知键会报错并返回码 2。
 
 ### 3.2 环境变量
 
@@ -319,7 +326,7 @@ Copy-Item README.md,LICENSE,THIRD_PARTY_NOTICES.md $stage
 
 ### 4.3 资源文件 `resources/windows/app.res`
 
-`src/gui/CMakeLists.txt` 直接编译 `app.res`（COFF 资源对象），不再在 CMake 中调用 `windres`（中文路径下会预处理失败）。修改 `app.rc` 或图标后重新生成：
+v0.5.1 修正：`src/gui/CMakeLists.txt` 通过 `configure_file` 把 COFF 资源对象 `resources/windows/app.res` 复制为 `${CMAKE_BINARY_DIR}/echolrc_winres.o`，再用 `target_link_options` 相对文件名传给 MinGW（ld 对含中文/`&` 的绝对路径报 cannot find；普通 target_sources 的 `.res` 在 Ninja 下也不会被链接）。`windres` 必须加 `-O coff`，否则输出 .res 资源脚本格式而非 COFF 目标，ld 不识别。修改 `app.rc` 或图标后重新生成：
 
 ```powershell
 # 推荐 Windows SDK rc.exe（已验证）
@@ -328,7 +335,7 @@ Copy-Item README.md,LICENSE,THIRD_PARTY_NOTICES.md $stage
 windres -I resources\windows resources\windows\app.rc -O coff -o resources\windows\app.res
 ```
 
-`app.rc` 包含版本资源（FILEVERSION 0.4.0.0，产品名 EchoLRC，GPL-3.0-or-later）与图标 `IDI_ICON1 ICON "app.ico"`。
+`app.rc` 包含版本资源（当前 FILEVERSION 0.5.1.0，产品名 EchoLRC，GPL-3.0-or-later）与图标 `IDI_ICON1 ICON "app.ico"`。重新生成后请确认 `(Get-Item build-gui\src\gui\echolrc-gui.exe).VersionInfo.FileVersion` 为 0.5.1，否则说明资源未链接进 exe。
 
 ### 4.4 Linux（原生或 Zig 交叉）
 
@@ -482,6 +489,7 @@ $env:ECHOLRC_DEBUG_PROCESS = ""   # 可设为 1 查看 FFmpeg 参数/退出码
 | 模块 | 检查点 |
 |---|---|
 | CLI 单文件 | 四种输入格式（MP3/WAV/FLAC/M4A）各识别一次；`--formats lrc` 只写 1 个文件；`--out` 不存在时自动创建；`--offset -1.5`、`--max-chars 20`、`--threads 4` 生效 |
+| v0.5.1 | `ctest --test-dir build-win --output-on-failure`（单测 + `tests/cli_smoke.cmake`）；默认不覆盖已有文件（编号），`--overwrite` 才覆盖；`batch --out` 保留输入子目录；`--prompt/--offset` 批量生效 |
 | CLI 批量 | `batch` 递归子目录、只收 4 种扩展名、支持中文文件名与空格路径、失败文件不影响其余任务；退出码 1 表示存在失败 |
 | LRC 转换 | `lrc` 支持多时间标签、CRLF、`[offset]`；输出目录正确；非法 LRC 报错退出码 1 |
 | MP3 标签 | 再次 `embed` 不重复 SYLT；不覆盖原 USLT；`--no-backup` 不生成备份；损坏/只读 MP3 返回明确错误；`inspect` 对无标签文件返回 USLT/SYLT 均无 |
@@ -579,7 +587,7 @@ Get-ChildItem dist -Recurse -File -Include *.exe,*.deb,*.rpm,*.apk |
 | `utfcpp not found` | TagLib 需要 `3rdparty/utfcpp/{CMakeLists.txt,source}` | 已内置；不要把 `3rdparty/utfcpp` 删空 |
 | `TagLib::FileName` 无默认构造 / `IOStream` 抽象类 | TagLib 2.x 的 `FileName` 在 Windows 是 `std::wstring` 包装，`IOStream` 纯虚函数签名含 `size_t`/`offset_t` | 仓库的 `Utf8FileStream` 已按 2.1.1 实现，不必改 |
 | `fatal error C1083: 无法打开包括文件 "taglib/..."` | 扁平化头目录未生成 | 检查 `build-*/taglib-include/taglib` 是否在 include 路径（CMake 会自动生成；删除构建目录后重新 configure） |
-| `windres.exe: preprocessing failed` / 挂起 | 中文/`&` 路径下的 windres 预处理子进程失败；或 windres 调用 gcc -E 异常 | 用 Windows SDK `rc.exe` 编译 `app.res`（见 §4.3），CMake 直接编译 `.res`；把工程复制到 ASCII 路径 |
+| `windres.exe: preprocessing failed` / 挂起 | 中文/`&` 路径下的 windres 预处理子进程失败；或 windres 调用 gcc -E 异常 | 在纯 ASCII 临时目录复制 app.rc/app.ico 后用 `windres -O coff` 生成（v0.5.1 实测可行）；CMake 用构建目录相对对象名链接（见 §4.3） |
 | MinGW 编译 `ggml-cpu.c` 时 `THREAD_POWER_THROTTLING_STATE` 未声明 | 旧 MinGW 头文件缺线程 QoS API | 仓库已将这段包在 `#if defined(_MSC_VER)` 下；更新到新 MinGW-w64 也可 |
 | MinGW 下 `_SH_DENYNO` 未声明 | `<share.h>` 未被包含 | 仓库 `export.cpp` 已包含 `<share.h>` 并用 `_sopen` |
 | `whisper_full_with_state: input is too short - 0 ms < 100 ms` | 没有把 PCM 传给 `whisper_full`（历史 bug：曾传入 nullptr） | 仓库 `runWhisperEngine` 读取 WAV PCM 后调用 `whisper_full(ctx, params, pcm.data(), n)`；不要回退到 `nullptr` 版本 |

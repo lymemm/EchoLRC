@@ -1,5 +1,7 @@
 # EchoLRC 维护审查与优先级
 
+> **状态更新（2026-12-23）**：本文对应的 PR #1 已在维护者批准三平台 CI（run 51232475120 全绿）后合并进 `main`。维护者随后重编了 Android `.so`、修正 `reexportTask` 覆盖语义（只覆盖本任务上次产物）、把 Windows CI 的 `vcvars64.bat` 路径改为 `vswhere` 定位，并发布 v0.5.1。下文 P0/P1 的首轮修复已合并；P2/P3 仍为后续待办。
+
 审查基线：GitHub `lymemm/EchoLRC` 的 `main` 与本地 `39be36e`（源码版本 `0.5.0`）一致。范围包括桌面队列、CLI/Qt、核心转写/导出、Android Java/JNI、CI 和发布文档。不包含第三方库的逐行审查。本次是**源码审查**；尝试使用本机 MSVC 编译时因缺少 Windows SDK/UCRT 头文件（`stddef.h`）停止，未运行 C++ 测试、Qt GUI 或 Android APK。下文将可从代码直接确认的问题与需实机验证的风险分开。
 
 ## 首轮修复状态
