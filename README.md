@@ -69,7 +69,7 @@ local resources (user models, audio files, output files)
 | Merge / split lines, auto split long lines | ✅ | merge-next, midpoint split, split by text position, `--max-chars` |
 | Task queue: pause / resume / cancel / clear | ✅ | CLI and desktop queue; Android foreground service queue |
 | Manual model import, switching, tier hints | ✅ | copies into local model library, never downloads |
-| Interface language, light/dark theme & dockable layout | ✅ Windows offscreen render + dock/tab/float persistence automated; Android 0.5.0 installed and cold-started on a physical tablet | Settings menu switches apply instantly and persist; redundant header removed; six QDockWidget tool windows support dragging, docking, tab merging and floating; new Project directory tree; custom-drawn combo boxes and check boxes; JetBrains New UI palette |
+| Interface language, light/dark theme & dockable layout | ✅ Windows offscreen render + dock/tab/float persistence automated; Android 0.5.1 installed and cold-started on a physical tablet | Settings menu switches apply instantly and persist; redundant header removed; six QDockWidget tool windows support dragging, docking, tab merging and floating; new Project directory tree; custom-drawn combo boxes and check boxes; JetBrains New UI palette |
 | Local logging | ✅ opt-in setting (off by default) | Desktop Settings → Write local logs; CLI `echolrc config set logging=true`; Android Settings → Local logs; no log folder is created by default |
 | Multiple engines | ✅ built in | whisper.cpp built in; sherpa-onnx (C API DLL/.so) and faster-whisper (embedded Python 3.12 + CTranslate2) bundled in the Windows/Linux packages; Android bundles sherpa-onnx too |
 | Optional denoise / loudness normalisation | ✅ | FFmpeg `afftdn` / `loudnorm` |
@@ -81,11 +81,11 @@ local resources (user models, audio files, output files)
 
 | Platform | Requirements | Deliverables |
 |---|---|---|
-| Windows x64 | Windows 10/11 | `EchoLRC-0.5.0-win64-setup.exe` (NSIS; GUI, CLI, tiny model, FFmpeg), portable `dist-win/EchoLRC/` |
-| Linux x64 | glibc ≥ 2.28 | `echolrc_0.5.0_amd64.deb`, `echolrc-0.5.0-1.x86_64.rpm` (CLI) |
-| Linux ARM64 | glibc ≥ 2.28 | `echolrc_0.5.0_arm64.deb`, `echolrc-0.5.0-1.aarch64.rpm` (CLI) |
-| Android arm64-v8a | Android 8.0 (API 26)+, target API 36 | `EchoLRC-0.5.0-arm64-v8a-release.apk` (sideload, release signed) |
-| Linux x64 desktop GUI | Ubuntu 24.04+ / glibc 2.39 / Qt 6.4+ | `EchoLRC-0.5.0-linux-x64-gui` (4.4 MB ELF built by GitHub Actions; see `docs/LINUX_GUI_BUILD.md`, Chinese only) |
+| Windows x64 | Windows 10/11 | `EchoLRC-0.5.1-win64-setup.exe` (NSIS; GUI, CLI, tiny model, FFmpeg), portable `dist-win/EchoLRC/` |
+| Linux x64 | glibc ≥ 2.28 | `echolrc_0.5.1_amd64.deb`, `echolrc-0.5.1-1.x86_64.rpm` (CLI) |
+| Linux ARM64 | glibc ≥ 2.28 | `echolrc_0.5.1_arm64.deb`, `echolrc-0.5.1-1.aarch64.rpm` (CLI) |
+| Android arm64-v8a | Android 8.0 (API 26)+, target API 36 | `EchoLRC-0.5.1-arm64-v8a-release.apk` (sideload, release signed) |
+| Linux x64 desktop GUI | Ubuntu 24.04+ / glibc 2.39 / Qt 6.4+ | `EchoLRC-0.5.1-linux-x64-gui` (4.4 MB ELF built by GitHub Actions; see `docs/LINUX_GUI_BUILD.md`, Chinese only) |
 
 Linux desktop GUI shares `src/gui/` Qt6 Widgets code with Windows and is now built by GitHub Actions on Ubuntu 24.04 (Qt 6.4.2 + Qt Multimedia + Wayland plugins, run 51035572038): `--version`, ELF/Qt dependency check and offscreen dark/light × zh/en screenshots all pass. Real Wayland compositor sessions are still untested; build/run notes (Chinese only) are in `docs/LINUX_GUI_BUILD.md`.
 
@@ -93,7 +93,7 @@ Linux desktop GUI shares `src/gui/` Qt6 Widgets code with Windows and is now bui
 
 ### Windows
 
-1. Run `dist/EchoLRC-0.5.0-win64-setup.exe` (**requests administrator rights via UAC** and installs to `%ProgramFiles%\EchoLRC`, with machine-wide Start Menu/Desktop shortcuts and uninstall registry entries). Confirm the UAC prompt.
+1. Run `dist/EchoLRC-0.5.1-win64-setup.exe` (**requests administrator rights via UAC** and installs to `%ProgramFiles%\EchoLRC`, with machine-wide Start Menu/Desktop shortcuts and uninstall registry entries). Confirm the UAC prompt.
 2. Keep the default components: desktop app, built-in tiny model, bundled FFmpeg, CLI, docs.
 3. Launch **EchoLRC** from the desktop/start menu, drop an audio file in, click **开始识别** ("Start recognition").
 4. When done, select segments on the timeline or in the grid to edit text/timings, then click **重新导出** ("Re-export").
@@ -105,8 +105,8 @@ Portable: copy `dist-win/EchoLRC/` anywhere and run `EchoLRC.exe` or `echolrc-cl
 ### Linux
 
 ```bash
-sudo apt install ./echolrc_0.5.0_amd64.deb      # Debian / Ubuntu
-sudo dnf install ./echolrc-0.5.0-1.x86_64.rpm   # Fedora / RHEL family
+sudo apt install ./echolrc_0.5.1_amd64.deb      # Debian / Ubuntu
+sudo dnf install ./echolrc-0.5.1-1.x86_64.rpm   # Fedora / RHEL family
 echolrc doctor
 echolrc models
 echolrc transcribe song.mp3 --language zh --formats all
@@ -117,7 +117,7 @@ The Debian package depends on the system `ffmpeg`; on RPM distributions enable a
 ### Android
 
 ```bash
-adb install -r dist/android/EchoLRC-0.5.0-arm64-v8a-debug.apk
+adb install -r dist/android/EchoLRC-0.5.1-arm64-v8a-debug.apk
 ```
 
 On first launch the built-in tiny model is copied into the app-private directory. Tap **＋ 音频**, pick MP3/WAV/FLAC/M4A files with the system file picker (SAF), choose model and language, then tap **▶ 开始识别**.
@@ -185,7 +185,7 @@ Config file: `%APPDATA%\EchoLRC\config.json` on Windows, `$XDG_CONFIG_HOME/echol
 - **Dockable workspace (JetBrains-style tool windows)**: six `QDockWidget` panels — Project, Task queue, Transcription settings, Player, Timeline and Lyrics proofreading. By default the left column stacks Project above Task queue and the right column stacks the other four; drag any title bar to dock left/right/bottom, drop onto another panel to merge as tabs, or drag out to float as a separate window. Splitters resize freely; **Window (&W)** toggles panels (`Ctrl+Alt+1..6`) and offers **Reset layout**; layout and window geometry persist in `ui/dockState` / `ui/dockGeometry`.
 - **Project directory**: choose any folder in the Project tool window to browse its sub-folders and supported audio (MP3 / WAV / FLAC / M4A) as a lazily-loaded tree; double-click audio (or right-click → Add to task queue) to enqueue it, right-click a folder to add it recursively; the last project is remembered.
 - **Add work**: "＋ 音频文件" / "文件夹" buttons, drop files/folders onto the window, or enqueue straight from the project tree.
-- **Auto-start & retry (v0.5.0)**: adding audio (button, drop, project tree) starts recognition automatically; clicking Start retries Failed/Cancelled tasks; running tasks can be cancelled and removed. Defaults: Chinese language, LRC + TXT, GPU acceleration, backup-before-write; MP3 embedding is split into **SYLT (synchronised, checked by default)** and **USLT (plain, optional)**; denoise and loudness-normalisation were removed from the desktop UI.
+- **Auto-start & retry (v0.5.1)**: adding audio (button, drop, project tree) starts recognition automatically; clicking Start retries Failed/Cancelled tasks; running tasks can be cancelled and removed. Defaults: Chinese language, LRC + TXT, GPU acceleration, backup-before-write; MP3 embedding is split into **SYLT (synchronised, checked by default)** and **USLT (plain, optional)**; denoise and loudness-normalisation were removed from the desktop UI.
 - **MP3 embedded lyrics**: the editor toolbar's "导入 MP3 歌词" button loads SYLT (preferred) or USLT lyrics from the current MP3. Every embedded write is read back and verified; mismatches retry up to 3 times and finally report `往 *.mp3 文件中导入歌词失败，原因：“…”`.
 - **Model tiers**: new 模型分级 filter (轻量级 / 均衡主力 / 高精度 / 中文优化); the model list only shows models compatible with the selected engine. sherpa-onnx needs ONNX + tokens.txt, faster-whisper needs model.bin; the bundled ggml tiny is no longer offered to those engines.
 - **Editor performance**: progress updates no longer rebuild the lyric table; cell edits update only the changed items; the offset row uses uniform heights and native spin-box arrows.
@@ -313,12 +313,12 @@ Actually exercised on the build machine:
 | Core unit tests (`echolrc-tests`) — time formats, LRC round-trips, editing, normalisation, model tiers, config, import, export, diagnostics | ✅ all assertions pass ("全部单元测试通过") |
 | Real whisper.cpp inference (Windows MSVC build + ggml-tiny-q5_1.bin) | ✅ Chinese MP3 4.85 s → 2 segments 「今天天氣很好」「我們一起去公園散步吧」; English M4A 9.35 s → 1 segment; **batch mode 7/7 files succeeded**; after the abort-callback fix the same holds on Debian 13 |
 | MP3 ID3v2 USLT + SYLT write/read | ✅ `embed` then `inspect`: USLT full LRC + SYLT 2 lines with timings; `.bak` created |
-| Windows GUI rendering | ✅ v0.5.0 `--screenshot` at 1420×880 (dark + light/en + 900×580 narrow + tabbed/custom): six dockable tool windows (Project tree, Task queue, settings, Player, Timeline, Lyrics proofreading) all render and persist; dock/tab/float/hide layout round-trips via isolated `ui/dockState`. No vision model available for aesthetic review; real mouse-drag feel should be confirmed by a human |
-| Windows installer | ✅ NSIS 3.11 built `EchoLRC-0.5.0-win64-setup.exe` (195 MiB / 204,426,841 bytes; 7-Zip verifies `Everything is Ok`, 5956 files); staging has GUI/CLI, FFmpeg, sherpa-onnx DLLs, embedded Python 3.12 + faster-whisper runtime, tiny model. ⚠️ silent-install verify not run here (non-admin sandbox); double-click install→run→uninstall recommended on a normal desktop |
-| Android APK | ✅ v0.5.0 `EchoLRC-0.5.0-arm64-v8a-release.apk` (61,095,543 bytes, release-signed v2/v3); `aapt dump badging`: versionCode 5, versionName 0.5.0, arm64-v8a, no INTERNET permission; `adb push` + `pm install -r -t` on a physical tablet (25079RPDCC / Android 17) then cold start with `MainActivity` top-resumed |
+| Windows GUI rendering | ✅ v0.5.1 `--screenshot` at 1420×880 (dark + light/en + 900×580 narrow + tabbed/custom): six dockable tool windows (Project tree, Task queue, settings, Player, Timeline, Lyrics proofreading) all render and persist; dock/tab/float/hide layout round-trips via isolated `ui/dockState`. No vision model available for aesthetic review; real mouse-drag feel should be confirmed by a human |
+| Windows installer | ✅ NSIS 3.11 built `EchoLRC-0.5.1-win64-setup.exe` (195 MiB / 204,426,841 bytes; 7-Zip verifies `Everything is Ok`, 5956 files); staging has GUI/CLI, FFmpeg, sherpa-onnx DLLs, embedded Python 3.12 + faster-whisper runtime, tiny model. ⚠️ silent-install verify not run here (non-admin sandbox); double-click install→run→uninstall recommended on a normal desktop |
+| Android APK | ✅ v0.5.1 `EchoLRC-0.5.1-arm64-v8a-release.apk` (61,095,543 bytes, release-signed v2/v3); `aapt dump badging`: versionCode 5, versionName 0.5.1, arm64-v8a, no INTERNET permission; `adb push` + `pm install -r -t` on a physical tablet (25079RPDCC / Android 17) then cold start with `MainActivity` top-resumed |
 | Linux x86_64 ELF | ✅ Zig cross-compiled, ELF64 x86_64, max GLIBC symbol 2.27; **installed and run in a real Debian 13 (trixie) x86_64 VM** |
 | Linux ARM64 ELF | ✅ Zig cross-compiled with `-DGGML_CPU_REPACK=OFF`, ELF64 AArch64 (machine 183) |
-| Linux deb/rpm | ✅ 4 packages built; deb ar members/control/files parsed (amd64/arm64, Depends: ffmpeg, postinst, `/usr/bin/echolrc-cli`, symlink `/usr/bin/echolrc`, model, docs); rpm lead/header valid and arch strings present. ✅ **`sudo dpkg -i echolrc_0.5.0_amd64.deb` on Debian 13 succeeded**; `echolrc doctor`, Chinese MP3 and explicit zh/en transcription, `batch` with mixed MP3/FLAC/M4A (`--language auto`, 3/3, nested output, LRC+SRT), `lrc` conversion, `config set/show`, `embed` + `inspect` (USLT+SYLT, `.bak`) all passed on the VM. ⚠️ ARM64 packages and RPMs were not run on matching machines |
+| Linux deb/rpm | ✅ 4 packages built; deb ar members/control/files parsed (amd64/arm64, Depends: ffmpeg, postinst, `/usr/bin/echolrc-cli`, symlink `/usr/bin/echolrc`, model, docs); rpm lead/header valid and arch strings present. ✅ **`sudo dpkg -i echolrc_0.5.1_amd64.deb` on Debian 13 succeeded**; `echolrc doctor`, Chinese MP3 and explicit zh/en transcription, `batch` with mixed MP3/FLAC/M4A (`--language auto`, 3/3, nested output, LRC+SRT), `lrc` conversion, `config set/show`, `embed` + `inspect` (USLT+SYLT, `.bak`) all passed on the VM. ⚠️ ARM64 packages and RPMs were not run on matching machines |
 
 Not done / not exercised:
 
@@ -331,12 +331,12 @@ Not done / not exercised:
 
 ## Packaging and releases
 
-- Windows: `packaging/windows/installer.nsi` (NSIS MUI2) → `dist/EchoLRC-0.5.0-win64-setup.exe` (copy also kept in `dist-win/` during staging).
-- Linux: `scripts/linux/build_packages.py` → `dist/linux/echolrc_0.5.0_amd64.deb`, `echolrc_0.5.0_arm64.deb`, `echolrc-0.5.0-1.x86_64.rpm`, `echolrc-0.5.0-1.aarch64.rpm`, `SHA256SUMS-linux.txt`.
-- Android: `dist/android/EchoLRC-0.5.0-arm64-v8a-debug.apk` (~61 MB, debug signed; use your own release keystore before publishing).
+- Windows: `packaging/windows/installer.nsi` (NSIS MUI2) → `dist/EchoLRC-0.5.1-win64-setup.exe` (copy also kept in `dist-win/` during staging).
+- Linux: `scripts/linux/build_packages.py` → `dist/linux/echolrc_0.5.1_amd64.deb`, `echolrc_0.5.1_arm64.deb`, `echolrc-0.5.1-1.x86_64.rpm`, `echolrc-0.5.1-1.aarch64.rpm`, `SHA256SUMS-linux.txt`.
+- Android: `dist/android/EchoLRC-0.5.1-arm64-v8a-debug.apk` (~61 MB, debug signed; use your own release keystore before publishing).
 - Checksums: `dist/SHA256SUMS.txt`.
 - Git tags: `v0.4.0-src` (core stage) and `v0.4.0` (full delivery). Release notes: [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md). CI examples: `.github/workflows/`.
-- Published: [github.com/lymemm/EchoLRC](https://github.com/lymemm/EchoLRC) — current [Release v0.5.0](https://github.com/lymemm/EchoLRC/releases/tag/v0.5.0) with all six packages and `SHA256SUMS.txt` attached.
+- Published: [github.com/lymemm/EchoLRC](https://github.com/lymemm/EchoLRC) — current [Release v0.5.1](https://github.com/lymemm/EchoLRC/releases/tag/v0.5.1) with all six packages and `SHA256SUMS.txt` attached.
 
 ## Repository layout
 
@@ -369,7 +369,7 @@ Not done / not exercised:
 - 5-minute chunking currently has no overlap; long-audio accuracy relies on whisper.cpp's per-chunk timestamps plus global offset.
 - GPU: `--gpu` needs a GPU-enabled ggml build (`ECHOLRC_WITH_VULKAN=ON` or CUDA toolchain); CUDA is not validated here.
 - Vocal separation and hot-word dictionaries are hooks/config (`separationCommand`, `--prompt`) rather than complete features.
-- Linux deb/rpm packages still contain the CLI only; the Qt GUI ships as the standalone ELF `EchoLRC-0.5.0-linux-x64-gui` (built by CI, requires system Qt 6.4+).
+- Linux deb/rpm packages still contain the CLI only; the Qt GUI ships as the standalone ELF `EchoLRC-0.5.1-linux-x64-gui` (built by CI, requires system Qt 6.4+).
 - Windows bundled FFmpeg is a GPL shared build (from BtbN); replace it with your own LGPL build if needed.
 - Android build is debug-signed and debuggable; use a release keystore before distributing.
 - Fixed before release: the whisper abort callback mistakenly tested `std::function::operator bool` instead of calling the callback, which made all GUI/batch queues fail with `-6`; `whisper_full`'s `detect_language` is detect-only and must stay `false` for normal auto language handling; deb `postinst` must use LF and the `echolrc` symlink must be package-relative. Details: [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).

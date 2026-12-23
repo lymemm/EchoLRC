@@ -1,3 +1,40 @@
+# EchoLRC v0.5.1 发布说明
+
+发布日期：2026-12-23 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.5.1）
+
+在 v0.5.0 基础上合并社区贡献者 YMY873 的 [PR #1 · Fix/reliability audit](https://github.com/lymemm/EchoLRC/pull/1)（3 个 commit，经维护者批准 CI 后三平台全部通过），并追加维护者跟进提交：
+
+1. **修复桌面队列“暂停”死锁**：`TaskQueue::pause()` 曾在持有 `mutex_` 时调用 `notify()`（再次锁同一非递归互斥量）→ 点击暂停会让 UI 卡死。现在在锁外通知；新增带超时的队列暂停/恢复单测。
+2. **导出不再静默覆盖已有歌词**：默认不覆盖——目标文件名已存在时统一采用 `song (2).lrc/.srt/...` 编号；新增显式 `--overwrite` 与 `ExportOptions::overwrite`。文本写出改为临时文件 + 原子发布（`src/core/file_transaction.h`），避免截断损坏；修复 `writeTextFile` 的路径/目录替换等边界。
+3. **MP3 内嵌歌词改为事务式**：先在原 MP3 同目录的临时目录对副本写入，回读校验（USLT 全文 / SYLT 每句毫秒+文本）通过后才备份并用原子替换发布；各次重试都从原件重新复制，失败时原文件保持不变（不再需要用户手工恢复 `.bak`）；`Utf8FileStream` 修复 64 位大块读写、错误检测、`fsync`；Windows 改用宽字符 `_wsopen`。
+4. **非 MP3 的混合导出**：启用 MP3 内嵌但输入不是 MP3 时，改为正常导出 LRC/SRT/VTT/TXT 并给 `ExportResult::warning`（“已跳过 MP3 内嵌歌词”），不再让整个任务导出失败。
+5. **Android 取消/完成语义**：`cancelAll()` 现在通过 JNI `CancelListener` 真正中断当前任务（复制音频、FFmpeg 解码 interrupt_callback、Whisper 推理）；中途取消标 `CANCELLED` 并清理临时 WAV/输入副本；仅在导出/内嵌完成后才置 `DONE`（此前会提前写 DONE/100）。`TaskModel.saveAll` 改用 `AtomicFile`，RUNNING 状态先落盘，`START_NOT_STICKY`，并用主线程 Handler 串行化 worker 退出与新的启动请求，避免“退出时吃掉一次开始”。
+6. **Android 长音频分块不再依赖 ffmpeg.exe**：新增 `src/core/standard_wav.h`，直接解析 16kHz/单声道/16-bit PCM WAV，按 300 秒 PCM 帧分块进入 `runWhisperPcm()`；`runWhisperEngine` 同用此读取器。修复 Android 上 >5 分钟音频分块因外部可执行文件不存在而失败。
+7. **CLI / 路径修复**：`batch` 现在真正应用 `--out`（保留输入子目录结构）、`--prompt`、`--offset`、`--overwrite`；Windows 从 `CommandLineToArgvW` 取 Unicode argv；`findFfmpeg`/`findExecutable`/`defaultConfigPath` 使用宽字符环境；Qt 侧 `QFile::encodeName` 改 `toUtf8`（中文/emoji 路径），新增带非 ASCII 路径的回归测试。
+8. **CI / 测试**：`ctest`（单元测试 + `tests/cli_smoke.cmake` 的 tiny 模型真实批量识别、--out 子目录、防覆盖/偏移）；Linux `ldd` 缺库检查、移除假的 Wayland 冒烟；Windows CI 补 `qoffscreen.dll`、GUI 离屏冒烟；Android CI 用 apksigner/aapt 校验 arm64、无 INTERNET 权限；MSVC 加 `/utf-8`。新增 `docs/MAINTENANCE_AUDIT.md`、`AGENTS.md`、`file_transaction.h`、`standard_wav.h`、`jni_helpers.h`、`cli_smoke.cmake` 与多项单测。
+9. **维护者跟进（合并后同一 0.5.1 中）**
+   - 以 PR 源码用 NDK 重新编译 `libecholrc_jni.so` / `libasrcore.so` 并更新 `android/app/src/main/jniLibs/arm64-v8a/`（PR 原提交只改 JNI C++，未更新预编译 `.so`，直接出包会在运行时找不到 `transcribeWavCancellable` / `convertToWavCancellable`）。
+   - `reexportTask()` 覆盖语义：校对后点击「重新导出」只覆盖**本任务上一次导出的产物**（从其 `outputFiles` 推导基名，如 `song (2)`），不会生成新的 `song (3)`，也绝不覆盖目录里预先存在的手工同名歌词；新增回归测试。
+   - Windows CI 的 `vcvars64.bat` 不再写死 `VS 2022 Enterprise` 路径：用 `vswhere -latest -products * -requires …VC.Tools.x86.x64 -property installationPath` 找到安装，再走相对子路径 `VC\Auxiliary\Build\vcvars64.bat`（Enterprise/Professional/Community 通用）。
+   - 版本统一升至 **0.5.1**：CMake、`echolrc.h`、`app.rc/app.res`（windres -O coff）、NSIS `APP_VERSION`、Android `versionCode 7 / versionName 0.5.1`、Linux 打包脚本与文档/截图。
+
+## 验证摘要（v0.5.1）
+
+- **PR #1 CI**（已由维护者批准 `action_required`）：run [51232475120](https://github.com/lymemm/EchoLRC/actions/runs/51232475120) 的 Linux / Windows / Android 三个 job 全部 **success**（含 ctest、Linux GUI 离屏、Windows GUI 离屏、Android debug APK 签名/权限校验）。
+- **本地**：MSVC 重编核心 + CLI + tests 通过，`echolrc-tests` 输出「全部单元测试通过」（含 PR 新增的暂停/防覆盖/MP3 事务/WAV 分块测试以及本轮的 reexport 覆盖回归测试）；MinGW Qt GUI 重编 `BUILD_OK`；NDK 重编 JNI 成功且新 `.so` 含新增 Cancellable 符号。
+- **0.5.1 资产**：Windows 安装器、Android 0.5.1 release APK（versionCode 7 / 0.5.1，真机覆盖安装冷启动）、Linux GUI ELF（main push CI）、4 个 Linux deb/rpm 重打；SHA256 见 `dist/SHA256SUMS.txt` 与 Release 资产。
+
+## 已知限制
+
+- 贡献者的审计明确未做真机/多引擎验证：sherpa-onnx / faster-whisper 实际推理、GPU 加速、正式安装器的全部交互仍需人工确认。
+- Android release APK 仍需使用仓库外 release keystore 重签；debug APK 不可覆盖正式版。
+- v0.5.0 的界面行为在合并后保持不变（默认中文 / LRC+TXT / GPU+Syt 勾选、USLT/SYLT 拆分、模型分级等）；本次 PR 另外改了“不覆盖已存在导出文件”的默认策略，需要覆盖时使用 CLI `--overwrite` 或删除/改名旧文件；GUI 的「重新导出」按上述语义覆盖本任务上次产物。
+- 其余 P2/P3（进度通知全量复制、分块重复加载模型、Wayland 实机、模型下载、多引擎矩阵）仍待后续版本。
+
+---
+
 # EchoLRC v0.5.0 发布说明
 
 发布日期：2026-12-22 · 许可：GPL-3.0-or-later

@@ -7,7 +7,7 @@
 !include "LogicLib.nsh"
 
 !define APP_NAME "EchoLRC"
-!define APP_VERSION "0.5.0"
+!define APP_VERSION "0.5.1"
 !define APP_PUBLISHER "lymemm"
 !define APP_URL "https://github.com/lymemm"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\EchoLRC"
@@ -23,7 +23,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 BrandingText "EchoLRC · 离线音频转文字与歌词生成"
 
-VIProductVersion "0.5.0.0"
+VIProductVersion "0.5.1.0"
 VIAddVersionKey "ProductName" "EchoLRC"
 VIAddVersionKey "CompanyName" "lymemm"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
