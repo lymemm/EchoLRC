@@ -378,6 +378,36 @@ void testQueuePauseAndResume() {
     CHECK(queue.snapshot().total == 0);
 }
 
+void testReexportOverwritesOwnOutputs() {
+    std::error_code ec;
+    detail::ScratchDirectory tmp;
+    CHECK(tmp.create(fs::current_path(), ec));
+    if (tmp.path.empty()) return;
+    const auto audio = (tmp.path / fs::u8path("重导 歌词.mp3")).u8string();
+    TaskQueue queue;
+    const uint64_t id = queue.addSegments(audio, sample());
+    // 预先存在别人的同名手工歌词：第一次导出不得覆盖，应使用编号。
+    const auto manual = tmp.path / fs::u8path("重导 歌词.lrc");
+    CHECK(writeTextFile(manual.u8string(), "manual lyrics"));
+    std::string error;
+    CHECK(queue.reexportTask(id, &error));
+    auto snap = queue.snapshot();
+    CHECK(snap.tasks.size() == 1 && snap.tasks[0].outputFiles.size() >= 4);
+    const auto numbered = tmp.path / fs::u8path("重导 歌词 (2).lrc");
+    CHECK(fs::exists(numbered));
+    CHECK(readTextFile(manual.u8string()) == "manual lyrics");
+    // 校对后再次「重新导出」：覆盖本任务上一次的编号产物，不产生 (3)，也不动别人的手工歌词。
+    auto segs = snap.tasks[0].segments;
+    if (!segs.empty()) segs[0].text = "校对后的新歌词";
+    CHECK(queue.setTaskSegments(id, segs));
+    CHECK(queue.reexportTask(id, &error));
+    snap = queue.snapshot();
+    CHECK(readTextFile(numbered.u8string()).find("校对后的新歌词") != std::string::npos);
+    CHECK(!fs::exists(tmp.path / fs::u8path("重导 歌词 (3).lrc")));
+    CHECK(readTextFile(manual.u8string()) == "manual lyrics");
+    queue.clear();
+}
+
 void testStandardWavRanges() {
     std::error_code ec;
     detail::ScratchDirectory tmp;
@@ -427,6 +457,7 @@ int main() {
     testExport();
     testMp3Commit();
     testQueuePauseAndResume();
+    testReexportOverwritesOwnOutputs();
     testStandardWavRanges();
     testDiagnostics();
     if (g_failures == 0) {

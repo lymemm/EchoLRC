@@ -301,6 +301,21 @@ bool TaskQueue::reexportTask(uint64_t id, std::string *error) {
     eo.embedSylt = copy.embedSylt;
     eo.backup = copy.backup;
     eo.metadata.title = fs::u8path(copy.inputPath).stem().u8string();
+    // 重新导出（人工校对后的「重新导出」）应覆盖“本任务上一次导出的产物”，
+    // 而不是因为默认的防覆盖编号策略生成另一份 song (2).lrc，更不能覆盖别人的同名手工歌词。
+    // 从上次输出的文本文件反推基名（例如 "song" 或 "song (2)"），只在确实已有本任务产物时启用覆盖。
+    if (!copy.outputFiles.empty()) {
+        for (const auto &f : copy.outputFiles) {
+            const auto p = fs::u8path(f);
+            const std::string ext = p.extension().u8string();
+            if (ext == ".lrc" || ext == ".srt" || ext == ".vtt" || ext == ".txt") {
+                const std::string name = p.filename().u8string();
+                if (name.size() > ext.size()) eo.baseName = name.substr(0, name.size() - ext.size());
+                break;
+            }
+        }
+        eo.overwrite = true;
+    }
     ExportResult r = exportOutputs(copy.inputPath, copy.segments, eo);
     if (!r.ok) {
         if (error) *error = r.error;
