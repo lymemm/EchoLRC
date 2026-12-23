@@ -1,10 +1,12 @@
 package com.lymemm.echolrc;
 
+import android.util.AtomicFile;
+import android.util.Log;
+
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -112,32 +114,22 @@ public class TaskModel {
         }
         JSONArray arr = new JSONArray();
         for (TaskModel t : copy) arr.put(t.toJson());
-        File tmp = new File(file.getParentFile(), file.getName() + ".tmp");
-        try (FileOutputStream out = new FileOutputStream(tmp)) {
+        AtomicFile atomic = new AtomicFile(file);
+        FileOutputStream out = null;
+        try {
+            out = atomic.startWrite();
             out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {
-        }
-        if (!tmp.renameTo(file)) {
-            try (FileOutputStream out = new FileOutputStream(file)) {
-                out.write(arr.toString().getBytes(StandardCharsets.UTF_8));
-            } catch (Exception ignored) {
-            }
-            tmp.delete();
+            atomic.finishWrite(out);
+        } catch (Exception e) {
+            if (out != null) atomic.failWrite(out);
+            Log.w("EchoLRC", "Cannot persist task state", e);
         }
     }
 
     public static java.util.List<TaskModel> loadAll(File file) {
         java.util.List<TaskModel> out = new ArrayList<>();
-        if (!file.exists()) return out;
-        try (FileInputStream in = new FileInputStream(file)) {
-            byte[] data = new byte[(int) file.length()];
-            int off = 0;
-            while (off < data.length) {
-                int n = in.read(data, off, data.length - off);
-                if (n < 0) break;
-                off += n;
-            }
-            JSONArray arr = new JSONArray(new String(data, StandardCharsets.UTF_8));
+        try {
+            JSONArray arr = new JSONArray(new String(new AtomicFile(file).readFully(), StandardCharsets.UTF_8));
             for (int i = 0; i < arr.length(); i++) {
                 TaskModel t = TaskModel.fromJson(arr.optJSONObject(i));
                 if (STATE_RUNNING.equals(t.state)) {

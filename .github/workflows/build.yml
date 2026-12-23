@@ -1,9 +1,9 @@
 name: build
 
-# EchoLRC 跨平台构建与发布示例 CI（需按 runner 镜像调整软件版本；本机未推送触发）
+# EchoLRC 跨平台测试构建；正式签名发布独立执行。
 on:
   push:
-    branches: [main]
+    branches: [main, "fix/**"]
   pull_request:
   workflow_dispatch:
 
@@ -18,23 +18,24 @@ jobs:
       - name: 安装构建与打包依赖
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake ninja-build python3 curl zlib1g-dev ca-certificates \
+          sudo apt-get install -y build-essential cmake ninja-build python3 curl zlib1g-dev ca-certificates ffmpeg \
             qt6-base-dev qt6-multimedia-dev qt6-wayland libgl1-mesa-dev libxkbcommon-dev fonts-noto-cjk xvfb
       - name: 配置 Linux CLI + GUI
         run: cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DECHOLRC_BUILD_GUI=ON -DECHOLRC_BUILD_TESTS=ON
       - name: 编译 Linux CLI、GUI 与测试（含 Qt6 Widgets/Multimedia 与 Wayland 平台插件依赖）
         run: cmake --build build-linux --target echolrc-cli echolrc-gui echolrc-tests -j"$(nproc)"
       - name: 单元测试
-        run: ./build-linux/echolrc-tests
+        run: ctest --test-dir build-linux --output-on-failure
       - name: Linux GUI 离屏冒烟（Xvfb xcb；检查 ELF 依赖与 --version/--screenshot）
         run: |
           file build-linux/src/gui/echolrc-gui
-          ldd build-linux/src/gui/echolrc-gui | grep -E 'Qt6|not found'
+          ldd build-linux/src/gui/echolrc-gui | tee /tmp/echolrc-linux-ldd.txt
+          if grep -q 'not found' /tmp/echolrc-linux-ldd.txt; then exit 1; fi
           QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins ./build-linux/src/gui/echolrc-gui --version
           QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins ./build-linux/src/gui/echolrc-gui --ui-theme dark --ui-lang zh --screenshot /tmp/echolrc-linux-gui-dark-zh.png
           QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins ./build-linux/src/gui/echolrc-gui --ui-theme light --ui-lang en --screenshot /tmp/echolrc-linux-gui-light-en.png
           ls -la /tmp/echolrc-linux-gui-*.png
-          QT_QPA_PLATFORM=wayland QT_QPA_PLATFORM_PLUGIN_PATH=/usr/lib/x86_64-linux-gnu/qt6/plugins timeout 8 ./build-linux/src/gui/echolrc-gui --version 2>&1 | head -8 || true
+          # Wayland 需要实际合成器，不能把离屏冒烟当成 Wayland 测试。
       - uses: actions/upload-artifact@v4
         with:
           name: echolrc-linux
@@ -47,12 +48,13 @@ jobs:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
-      - name: 配置 MSVC 核心 + CLI + 测试
-        run: cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DECHOLRC_BUILD_GUI=OFF -DECHOLRC_BUILD_TESTS=ON
-      - name: 编译
-        run: cmake --build build-win --target echolrc-cli echolrc-tests -j 8
-      - name: 单元测试
-        run: .\build-win\echolrc-tests.exe
+      - name: MSVC 核心、CLI 和单元测试
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\VC\Auxiliary\Build\vcvars64.bat" || exit /b 1
+          cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DECHOLRC_BUILD_GUI=OFF -DECHOLRC_BUILD_TESTS=ON || exit /b 1
+          cmake --build build-win --target echolrc-cli echolrc-tests -j 8 || exit /b 1
+          ctest --test-dir build-win --output-on-failure || exit /b 1
       - name: 安装 Qt 6（aqtinstall）
         run: |
           python -m pip install --upgrade pip aqtinstall
@@ -65,32 +67,41 @@ jobs:
           cmake -S . -B build-gui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/mingw_64 -DECHOLRC_BUILD_TESTS=OFF
           cmake --build build-gui --target echolrc-gui echolrc-cli -j 8
       - name: 暂存 + windeployqt
+        id: windows_stage
         shell: pwsh
         run: |
           $stage = "dist-win\EchoLRC"; New-Item -ItemType Directory -Force $stage,"$stage\models" | Out-Null
           Copy-Item build-gui\src\gui\echolrc-gui.exe "$stage\EchoLRC.exe"
           Copy-Item build-gui\echolrc-cli.exe "$stage\echolrc-cli.exe"
           & C:\Qt\6.8.3\mingw_64\bin\windeployqt.exe --release --no-translations "$stage\EchoLRC.exe"
+          if ($LASTEXITCODE) { throw "windeployqt 失败" }
+          # windeployqt 默认只复制 qwindows.dll；离屏截图另需 offscreen 插件。
+          Copy-Item C:\Qt\6.8.3\mingw_64\plugins\platforms\qoffscreen.dll "$stage\platforms\"
           # echolrc-cli.exe 是纯 C++ 控制台程序（不链接 Qt），不能交给 windeployqt 处理
           Copy-Item C:\Qt\Tools\mingw1310_64\bin\libgcc_s_seh-1.dll,C:\Qt\Tools\mingw1310_64\bin\libstdc++-6.dll,C:\Qt\Tools\mingw1310_64\bin\libwinpthread-1.dll $stage
           Copy-Item resources\models\* "$stage\models\"
-          Copy-Item README.md,LICENSE,THIRD_PARTY_NOTICES.md $stage
-      - name: 安装 NSIS 并生成安装包（仅当完整 staging 存在时；CI 无内置 FFmpeg / 嵌入式 Python 运行时）
+          Copy-Item README.md,README.zh-CN.md,LICENSE,THIRD_PARTY_NOTICES.md $stage
+          & "$stage\echolrc-cli.exe" --version
+          if ($LASTEXITCODE) { throw "CLI staging 启动失败" }
+      - name: Windows 便携版 GUI 离屏冒烟
         shell: pwsh
         run: |
-          if (Test-Path "dist-win\EchoLRC\ffmpeg\bin\ffmpeg.exe") {
-            choco install nsis -y --no-progress
-            & "C:\Program Files (x86)\NSIS\makensis.exe" /V3 /INPUTCHARSET UTF8 packaging\windows\installer.nsi
-          } else {
-            Write-Host "CI 暂存不含 ffmpeg / 嵌入式 Python 运行时，跳�� NSIS 打包；正式安装包在本机完整 staging 上构建。"
-          }
+          $stage = (Resolve-Path 'dist-win/EchoLRC').Path
+          $shot = Join-Path (Resolve-Path 'dist-win').Path 'echolrc-windows-ci.png'
+          $stderr = Join-Path $env:RUNNER_TEMP 'echolrc-gui-stderr.txt'
+          $env:QT_QPA_PLATFORM = 'offscreen'
+          $env:QT_DEBUG_PLUGINS = '1'
+          $gui = Start-Process -FilePath "$stage\EchoLRC.exe" -ArgumentList '--screenshot',('"' + $shot + '"') -WorkingDirectory $stage -RedirectStandardError $stderr -WindowStyle Hidden -PassThru
+          if (!$gui.WaitForExit(30000)) { $gui.Kill(); Get-Content $stderr; throw "GUI staging 冒烟超时" }
+          if ($gui.ExitCode -or !(Test-Path -LiteralPath $shot)) { Get-Content $stderr; throw "GUI staging 冒烟失败" }
       - uses: actions/upload-artifact@v4
+        if: ${{ always() && steps.windows_stage.outcome == 'success' }}
         with:
-          name: echolrc-windows-gui-ci
-          if-no-files-found: warn
+          name: echolrc-windows-portable-ci
+          if-no-files-found: error
           path: |
-            dist-win/EchoLRC-0.4.0-win64-setup.exe
             dist-win/EchoLRC/
+            dist-win/echolrc-windows-ci.png
 
   android:
     runs-on: ubuntu-24.04
@@ -143,6 +154,13 @@ jobs:
             sleep 10
           done
           exit 1
+      - name: 校验 debug APK 签名、arm64 和离线权限
+        run: |
+          APK=build-android-project/app/build/outputs/apk/debug/app-debug.apk
+          "$ANDROID_SDK_ROOT/build-tools/36.0.0/apksigner" verify "$APK"
+          "$ANDROID_SDK_ROOT/build-tools/36.0.0/aapt" dump badging "$APK" | tee /tmp/echolrc-apk-badging.txt
+          grep -E '^native-code:.*arm64-v8a' /tmp/echolrc-apk-badging.txt
+          if grep -q 'android.permission.INTERNET' /tmp/echolrc-apk-badging.txt; then exit 1; fi
       - uses: actions/upload-artifact@v4
         with:
           name: echolrc-android-ci-debug

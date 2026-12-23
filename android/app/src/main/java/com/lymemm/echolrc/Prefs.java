@@ -126,6 +126,9 @@ public final class Prefs {
         MSG_EN.put("识别过程异常：", "Transcription error: ");
         MSG_EN.put("任务未完成（服务停止或被系统中断），可重新开始识别。", "Task not finished (service stopped or interrupted by the system). You can start again.");
         MSG_EN.put("无效的本地结果", "Invalid native result");
+        MSG_EN.put("歌词已导出，但 MP3 内嵌失败", "Lyrics exported, but MP3 tagging failed");
+        MSG_EN.put("无法创建任务目录", "Could not create the task directory");
+        MSG_EN.put("已跳过 MP3 内嵌歌词（输入不是 MP3）", "Skipped MP3 tagging for non-MP3 audio");
         MSG_EN.put("高精度级（不推荐移动端）", "High accuracy (not recommended on mobile)");
         MSG_EN.put("高精度级（桌面）", "High accuracy (desktop)");
         MSG_EN.put("均衡级", "Balanced");

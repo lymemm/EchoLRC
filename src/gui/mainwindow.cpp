@@ -920,7 +920,7 @@ void MainWindow::addAudioPaths(const QStringList &files) {
     int added = 0;
     for (const QString &f : files) {
         std::string err;
-        if (queue_.addFile(QFile::encodeName(f).toStdString(), &err)) ++added;
+        if (queue_.addFile(f.toUtf8().toStdString(), &err)) ++added;
         else statusBar()->showMessage(QString::fromStdString(err), 5000);
     }
     if (added > 0) statusBar()->showMessage(ui::tr("已添加 %1 个音频文件").arg(added), 4000);
@@ -930,7 +930,7 @@ void MainWindow::addAudioPaths(const QStringList &files) {
 
 void MainWindow::addFolderPath(const QString &dir) {
     if (dir.isEmpty()) return;
-    auto files = queue_.addFolder(QFile::encodeName(dir).toStdString(), true);
+    auto files = queue_.addFolder(dir.toUtf8().toStdString(), true);
     if (files.empty()) {
         statusBar()->showMessage(ui::tr("该文件夹内没有支持的音频文件（MP3/WAV/FLAC/M4A）"), 5000);
         return;
@@ -1429,7 +1429,7 @@ void MainWindow::autoStartAfterAdd() {
     // v0.5.0：导入/拖入/项目树加入音频后自动开始识别（不再需要手动点“开始识别”）
     syncOptionsToQueue();
     const auto snap = queue_.snapshot();
-    if (snap.pending == 0) return;
+    if (snap.pending == 0 || snap.paused) return;
     if (defaultModelPath().empty() || !selectedModelCompatible()) {
         statusBar()->showMessage(ui::tr("已加入队列。当前没有与所选引擎匹配的模型，请先导入模型，再点击“开始识别”"), 6000);
         return;
@@ -1439,7 +1439,6 @@ void MainWindow::autoStartAfterAdd() {
         o.force = true;
         return o;
     }());
-    queue_.resume();
     queue_.start();
     statusBar()->showMessage(ui::tr("已加入队列并自动开始识别…"), 3000);
 }
@@ -1501,7 +1500,7 @@ void MainWindow::onImportModel() {
         if (lower.endsWith(QStringLiteral(".zip"))) {
             // Release 模型包：一键解压到用户可写模型库（%LOCALAPPDATA%\EchoLRC\models 等），不覆盖已有模型
             std::vector<ModelInfo> imported;
-            const bool ok = importModelPack(QFile::encodeName(f).toStdString(), targetDir.toStdString(), &imported, &err);
+            const bool ok = importModelPack(f.toUtf8().toStdString(), targetDir.toStdString(), &imported, &err);
             finishProgress();
             if (!ok) {
                 QMessageBox::warning(this, ui::tr("导入模型包失败"), QString::fromStdString(err));
@@ -1509,7 +1508,7 @@ void MainWindow::onImportModel() {
             }
             importedCount += static_cast<int>(imported.size());
             lastZip = f;
-        } else if (!importModel(QFile::encodeName(f).toStdString(), targetDir.toStdString(), &last, &err)) {
+        } else if (!importModel(f.toUtf8().toStdString(), targetDir.toStdString(), &last, &err)) {
             finishProgress();
             QMessageBox::warning(this, ui::tr("导入模型失败"), QString::fromStdString(err));
             return;
@@ -1550,15 +1549,15 @@ void MainWindow::onImportModelFolder() {
     const QString srcName = fi.fileName();
     const QString targetRoot = QString::fromStdString(echolrc::defaultUserModelsDir());
     std::error_code ec;
-    const fs::path src = fs::u8path(QFile::encodeName(dir).toStdString());
+    const fs::path src = fs::u8path(dir.toUtf8().toStdString());
     const bool isFaster = fs::is_regular_file(src / "model.bin", ec);
     const bool isSherpa = fs::is_regular_file(src / "tokens.txt", ec) || fs::exists(src / "base-encoder.onnx", ec) ||
                           fs::exists(src / "base-encoder.int8.onnx", ec);
     const bool isWhisperDir = fs::exists(src / "ggml-tiny-q5_1.bin", ec) || fs::exists(src / "ggml-tiny.bin", ec) || fs::exists(src / "ggml-base.bin", ec);
-    fs::path base = fs::u8path(QFile::encodeName(targetRoot).toStdString());
+    fs::path base = fs::u8path(targetRoot.toUtf8().toStdString());
     fs::path target;
-    if (isFaster) target = base / "faster-whisper" / srcName.toStdString();
-    else if (isSherpa) target = base / "sherpa" / srcName.toStdString();
+    if (isFaster) target = base / "faster-whisper" / fs::u8path(srcName.toStdString());
+    else if (isSherpa) target = base / "sherpa" / fs::u8path(srcName.toStdString());
     else if (isWhisperDir) target = base;  // 散落的 ggml 文件直接落入模型库根
     else {
         QMessageBox::warning(this, ui::tr("无法识别的模型文件夹"),
@@ -1627,6 +1626,7 @@ void MainWindow::refreshTaskList(const QueueSnapshot &snap) {
         auto *item = new QListWidgetItem(QStringLiteral("%1\n%2").arg(line1, line2));
         item->setData(Qt::UserRole, QVariant::fromValue<qulonglong>(t.id));
         item->setSizeHint(QSize(10, 58));
+        if (!t.warning.empty()) item->setToolTip(QString::fromStdString(t.warning));
         if (t.state == TaskState::Done) item->setForeground(ui::color(ui::Tone::SuccessText));
         else if (t.state == TaskState::Failed) item->setForeground(ui::color(ui::Tone::Danger));
         else if (t.state == TaskState::Running) item->setForeground(ui::color(ui::Tone::PillText));
@@ -1937,7 +1937,7 @@ void MainWindow::onExportToDir() {
         return;
     }
     ExportOptions eo;
-    eo.outputDir = QFile::encodeName(dir).toStdString();
+    eo.outputDir = dir.toUtf8().toStdString();
     eo.formats = item.formats;
     eo.embedMp3 = false;  // 导出到其他目录时不修改原音频标签
     eo.backup = false;
@@ -1955,7 +1955,7 @@ void MainWindow::onLoadLrc() {
                                                       ui::tr("LRC 歌词 (*.lrc);;所有文件 (*)"));
     if (file.isEmpty()) return;
     bool ok = false;
-    const std::string text = readTextFile(QFile::encodeName(file).toStdString(), &ok);
+    const std::string text = readTextFile(file.toUtf8().toStdString(), &ok);
     if (!ok) {
         QMessageBox::warning(this, ui::tr("导入失败"), ui::tr("无法读取该 LRC 文件"));
         return;
@@ -1965,7 +1965,7 @@ void MainWindow::onLoadLrc() {
         QMessageBox::information(this, ui::tr("导入 LRC"), ui::tr("文件中没有可解析的时间轴歌词（[mm:ss.xx] 行）"));
         return;
     }
-    uint64_t id = queue_.addSegments(QFile::encodeName(file).toStdString(), segs);
+    uint64_t id = queue_.addSegments(file.toUtf8().toStdString(), segs);
     auto snap = queue_.snapshot();
     lastSnapshot_ = snap;
     refreshTaskList(snap);
@@ -2124,12 +2124,12 @@ void MainWindow::dropEvent(QDropEvent *event) {
         const QString p = url.toLocalFile();
         QFileInfo info(p);
         if (info.isDir()) {
-            auto files = queue_.addFolder(QFile::encodeName(p).toStdString(), true);
+            auto files = queue_.addFolder(p.toUtf8().toStdString(), true);
             added += static_cast<int>(files.size());
             ++folders;
         } else {
             std::string err;
-            if (queue_.addFile(QFile::encodeName(p).toStdString(), &err)) ++added;
+            if (queue_.addFile(p.toUtf8().toStdString(), &err)) ++added;
         }
     }
     statusBar()->showMessage(ui::tr("拖入添加：%1 个音频文件%2").arg(added).arg(folders ? ui::tr("（来自 %1 个文件夹）").arg(folders) : QString()), 4000);

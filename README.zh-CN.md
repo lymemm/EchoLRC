@@ -152,7 +152,8 @@ echolrc --version
 | `--engine <id>` | `whisper.cpp`（内置）、`sherpa-onnx`（内置）、`faster-whisper`（内置嵌入式 Python/CTranslate2 运行时） |
 | `--language <lang>` | `zh`、`en`、`yue`、`ja`、`ko`… 或 `auto` |
 | `--formats <list>` | `lrc,srt,vtt,txt` 或 `all`，默认全部四种 |
-| `--out <dir>` | 输出目录（默认与音频同目录） |
+| `--out <dir>` | 输出目录（默认与音频同目录；`batch` 保留输入子目录） |
+| `--overwrite` | 显式覆盖已有文本产物；默认使用统一编号，保留原文件 |
 | `--embed` | 同时把同步歌词写入 MP3（自动备份 `*.bak`） |
 | `--no-backup` | 写入 MP3 前不创建备份 |
 | `--offset <seconds>` | 整体时间轴偏移（可负） |
@@ -182,6 +183,8 @@ echolrc lrc lyrics/夜曲.lrc --out lyrics/subs --formats srt,vtt,txt
 echolrc embed "夜曲.mp3" lyrics/夜曲.lrc
 echolrc inspect "夜曲.mp3"
 ```
+
+启用内嵌歌词时，非 MP3 仍会正常导出歌词和字幕，并提示跳过内嵌。MP3 先在临时副本写入和回读，成功后才替换原文件。桌面暂停仅阻止开始下一个任务；Android 取消可中止当前复制、解码或推理，不会在完成导出之前把任务标记为完成。
 
 配置保存在：
 

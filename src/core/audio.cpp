@@ -173,21 +173,25 @@ std::string runShell(const std::string &command) {
 }
 
 std::string findExecutable(const std::string &name) {
+#ifdef _WIN32
+    const wchar_t *pathEnv = _wgetenv(L"PATH");
+    if (!pathEnv) return {};
+    std::wstringstream paths(pathEnv);
+    std::wstring dir;
+    const wchar_t sep = L';';
+#else
     const char *pathEnv = std::getenv("PATH");
     if (!pathEnv) return {};
-    std::string paths(pathEnv);
-#ifdef _WIN32
-    const char sep = ';';
-#else
+    std::stringstream paths(pathEnv);
+    std::string dir;
     const char sep = ':';
 #endif
-    std::stringstream ss(paths);
-    std::string dir;
-    while (std::getline(ss, dir, sep)) {
+    while (std::getline(paths, dir, sep)) {
+        if (dir.size() >= 2 && dir.front() == '"' && dir.back() == '"') dir = dir.substr(1, dir.size() - 2);
         if (dir.empty()) continue;
         std::error_code ec;
-        fs::path candidate = fs::u8path(dir) / name;
-        if (fs::exists(candidate, ec) && fs::is_regular_file(candidate, ec)) return candidate.u8string();
+        const auto candidate = fs::path(dir) / name;
+        if (fs::is_regular_file(candidate, ec)) return candidate.u8string();
     }
     return {};
 }
@@ -199,9 +203,13 @@ std::string findFfmpeg(const std::string &explicitPath) {
     if (!explicitPath.empty()) {
         if (fs::is_regular_file(fs::u8path(explicitPath), ec)) return explicitPath;
     }
+#ifdef _WIN32
+    const wchar_t *env = _wgetenv(L"ECHOLRC_FFMPEG");
+#else
     const char *env = std::getenv("ECHOLRC_FFMPEG");
+#endif
     if (env && *env) {
-        fs::path p(fs::u8path(env));
+        fs::path p(env);
         if (fs::is_regular_file(p, ec)) return p.u8string();
         // 允许配置为目录
         fs::path candidate = p / "ffmpeg.exe";
@@ -220,9 +228,9 @@ std::string findFfmpeg(const std::string &explicitPath) {
             if (fs::is_regular_file(c, ec)) return c.u8string();
         }
     }
-    const char *local = std::getenv("LOCALAPPDATA");
+    const wchar_t *local = _wgetenv(L"LOCALAPPDATA");
     if (local && *local) {
-        fs::path base = fs::u8path(local) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe";
+        fs::path base = fs::path(local) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe";
         if (fs::exists(base, ec)) return base.u8string();
     }
     std::string found = findExecutable("ffmpeg.exe");

@@ -9,4 +9,6 @@ public final class MediaBridge {
      * @return 空字符串表示成功；否则为中文错误信息。
      */
     public static native String convertToWav(String inputPath, String outputWavPath);
+    public static native String convertToWavCancellable(String inputPath, String outputWavPath,
+                                                       NativeCore.CancelListener cancellation);
 }

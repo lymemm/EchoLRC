@@ -1,11 +1,13 @@
 // 输出文件导出、MP3 内嵌歌词（ID3v2 USLT + SYLT，TagLib 实现）与环境诊断
 #include "echolrc/echolrc.h"
+#include "file_transaction.h"
 #include "echolrc/log.hpp"
 
 #include "transcribe_internal.h"
 
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <cstdio>
 #include <filesystem>
 #include <iomanip>
@@ -84,14 +86,15 @@ class Utf8FileStream : public TagLib::IOStream {
 public:
     Utf8FileStream(const std::string &path, bool allowWrite) {
 #ifdef _WIN32
-        int flags = allowWrite ? (_O_RDWR | _O_CREAT | _O_BINARY) : (_O_RDONLY | _O_BINARY);
+        int flags = allowWrite ? (_O_RDWR | _O_BINARY) : (_O_RDONLY | _O_BINARY);
+        const auto native = fs::u8path(path);
 #ifdef __MINGW32__
-        fd_ = ::_sopen(path.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE);
+        fd_ = ::_wsopen(native.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE);
 #else
-        _sopen_s(&fd_, path.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE);
+        _wsopen_s(&fd_, native.c_str(), flags, _SH_DENYNO, _S_IREAD | _S_IWRITE);
 #endif
 #else
-        fd_ = ::open(path.c_str(), allowWrite ? (O_RDWR | O_CREAT) : O_RDONLY, 0644);
+        fd_ = ::open(path.c_str(), allowWrite ? O_RDWR : O_RDONLY, 0644);
 #endif
     }
     ~Utf8FileStream() override { close(); }
@@ -112,13 +115,19 @@ public:
     TagLib::ByteVector readBlock(size_t length) override {
         if (fd_ < 0 || length == 0) return {};
         std::string buf(length, '\0');
+        std::size_t offset = 0;
+        while (offset < length) {
+            const auto block = std::min<std::size_t>(length - offset, INT_MAX);
 #ifdef _WIN32
-        int n = ::_read(fd_, buf.data(), static_cast<unsigned int>(length));
+            const int n = ::_read(fd_, buf.data() + offset, static_cast<unsigned int>(block));
 #else
-        ssize_t n = ::read(fd_, buf.data(), length);
+            const ssize_t n = ::read(fd_, buf.data() + offset, block);
 #endif
-        if (n <= 0) return {};
-        return TagLib::ByteVector(buf.data(), static_cast<unsigned int>(n));
+            if (n < 0) failed_ = true;
+            if (n <= 0) break;
+            offset += static_cast<std::size_t>(n);
+        }
+        return TagLib::ByteVector(buf.data(), offset);
     }
 
     void writeBlock(const TagLib::ByteVector &data) override {
@@ -127,11 +136,11 @@ public:
         std::size_t left = data.size();
         while (left > 0) {
 #ifdef _WIN32
-            int n = ::_write(fd_, p, static_cast<unsigned int>(left));
+            int n = ::_write(fd_, p, static_cast<unsigned int>(std::min<std::size_t>(left, INT_MAX)));
 #else
             ssize_t n = ::write(fd_, p, left);
 #endif
-            if (n <= 0) break;
+            if (n <= 0) { failed_ = true; break; }
             p += n;
             left -= static_cast<std::size_t>(n);
         }
@@ -144,7 +153,9 @@ public:
         TagLib::ByteVector tail;
         if (tailPos < total) {
             seek(tailPos);
-            tail = readBlock(static_cast<size_t>(total - tailPos));
+            const auto tailLength = static_cast<std::size_t>(total - tailPos);
+            tail = readBlock(tailLength);
+            if (tail.size() != tailLength) { failed_ = true; return; }
         }
         truncate(start);
         seek(start);
@@ -163,9 +174,9 @@ public:
         if (fd_ < 0) return;
         int whence = p == Beginning ? SEEK_SET : (p == Current ? SEEK_CUR : SEEK_END);
 #ifdef _WIN32
-        ::_lseeki64(fd_, offset, whence);
+        if (::_lseeki64(fd_, offset, whence) < 0) failed_ = true;
 #else
-        ::lseek(fd_, offset, whence);
+        if (::lseek(fd_, offset, whence) < 0) failed_ = true;
 #endif
     }
 
@@ -196,14 +207,23 @@ public:
     void truncate(TagLib::offset_t len) override {
         if (fd_ < 0) return;
 #ifdef _WIN32
-        _chsize_s(fd_, len);
+        if (_chsize_s(fd_, len) != 0) failed_ = true;
 #else
-        ftruncate(fd_, len);
+        if (ftruncate(fd_, len) != 0) failed_ = true;
+#endif
+    }
+
+    bool sync() {
+#ifdef _WIN32
+        return !failed_ && ::_commit(fd_) == 0;
+#else
+        return !failed_ && ::fsync(fd_) == 0;
 #endif
     }
 
 private:
     int fd_ = -1;
+    bool failed_ = false;
 #ifdef _WIN32
     TagLib::FileName emptyName_{L""};
 #else
@@ -272,27 +292,37 @@ bool writeMp3Lyrics(const std::string &mp3Path, const std::vector<Segment> &segm
                     bool backup, std::string *error, bool writeUslt, bool writeSylt) {
 #ifdef ECHOLRC_HAVE_TAGLIB
     std::error_code ec;
-    if (!fs::exists(fs::u8path(mp3Path), ec)) {
-        if (error) *error = "MP3 文件不存在: " + mp3Path;
+    const auto original = fs::u8path(mp3Path);
+    if (!fs::is_regular_file(fs::symlink_status(original, ec))) {
+        if (error) *error = "仅支持普通 MP3 文件（不跟随符号链接）: " + mp3Path;
         return false;
     }
-    std::string lower = fs::u8path(mp3Path).extension().u8string();
+    std::string lower = original.extension().u8string();
     std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     if (lower != ".mp3") {
         if (error) *error = "仅 MP3 文件支持 ID3v2 USLT/SYLT 内嵌（当前文件: " + lower + "）";
         return false;
     }
     if (!writeUslt && !writeSylt) return true;
-    std::string backupCreated;
-    if (backup && !copyBackup(mp3Path, &backupCreated, error)) return false;
+    detail::ScratchDirectory scratch;
+    if (!scratch.create(original.parent_path(), ec)) {
+        if (error) *error = "无法创建 MP3 写入临时目录: " + ec.message();
+        return false;
+    }
+    const auto staged = scratch.path / "tagged.mp3";
+    const std::string stagedPath = staged.u8string();
 
-    // 写入 → 回读校验 → 不一致则重试，最多重试 3 次（总尝试 4 次）
+    // 每次从原件重新复制；只有回读通过才允许替换原件。
     std::string lastReason = "未知错误";
     for (int attempt = 0; attempt <= 3; ++attempt) {
+        if (!fs::copy_file(original, staged, fs::copy_options::overwrite_existing, ec)) {
+            if (error) *error = "无法复制 MP3 到临时目录: " + ec.message();
+            return false;
+        }
         std::string reason;
         bool wrote = false;
         {
-            Utf8FileStream stream(mp3Path, true);
+            Utf8FileStream stream(stagedPath, true);
             if (!stream.isOpen()) {
                 reason = "无法打开 MP3 文件进行写入: " + mp3Path;
             } else {
@@ -345,7 +375,7 @@ bool writeMp3Lyrics(const std::string &mp3Path, const std::vector<Segment> &segm
                     // 仅在缺失时补充基本标题/艺术家，不覆盖用户原有标签
                     if (!meta.title.empty() && tag->title().isEmpty()) tag->setTitle(toTagString(meta.title));
                     if (!meta.artist.empty() && tag->artist().isEmpty()) tag->setArtist(toTagString(meta.artist));
-                    if (!file.save(TagLib::MPEG::File::ID3v2, TagLib::File::StripNone, TagLib::ID3v2::v4)) {
+                    if (!file.save(TagLib::MPEG::File::ID3v2, TagLib::File::StripNone, TagLib::ID3v2::v4) || !stream.sync()) {
                         reason = "写入 ID3v2 标签失败（MP3 可能只读或被占用）";
                     } else {
                         wrote = true;
@@ -357,7 +387,12 @@ bool writeMp3Lyrics(const std::string &mp3Path, const std::vector<Segment> &segm
         }
         if (wrote) {
             std::string vreason;
-            if (verifyEmbeddedLyrics(mp3Path, segments, meta, writeUslt, writeSylt, &vreason)) return true;
+            if (verifyEmbeddedLyrics(stagedPath, segments, meta, writeUslt, writeSylt, &vreason)) {
+                if (backup && !copyBackup(mp3Path, nullptr, error)) return false;
+                if (detail::publishFile(staged, original, true, ec)) return true;
+                if (error) *error = "无法替换 MP3，未提交歌词: " + ec.message();
+                return false;
+            }
             reason = vreason;
         }
         lastReason = reason.empty() ? "未知错误" : reason;
@@ -437,8 +472,35 @@ ExportResult exportOutputs(const std::string &audioPath, const std::vector<Segme
     }
     std::string base = options.baseName.empty() ? audio.stem().u8string() : options.baseName;
     if (base.empty()) base = "transcript";
-
+    const auto basePath = fs::u8path(base);
+    if (basePath.has_root_path() || basePath.has_parent_path() || basePath == "." || basePath == "..") {
+        result.error = "导出文件名必须是单个文件名: " + base;
+        return result;
+    }
+    std::vector<std::string> formats;
     for (const auto &fmt : options.formats) {
+        if ((fmt == "lrc" || fmt == "srt" || fmt == "vtt" || fmt == "txt") &&
+            std::find(formats.begin(), formats.end(), fmt) == formats.end()) formats.push_back(fmt);
+    }
+    if (!options.overwrite && !formats.empty()) {
+        const std::string originalBase = base;
+        for (unsigned suffix = 2;; ++suffix) {
+            bool occupied = false;
+            for (const auto &fmt : formats) {
+                const auto target = outDir / fs::u8path(base + "." + fmt);
+                auto status = fs::symlink_status(target, ec);
+                if (ec && ec != std::errc::no_such_file_or_directory) {
+                    result.error = "无法检查导出目标: " + target.u8string() + "；" + ec.message();
+                    return result;
+                }
+                if (status.type() != fs::file_type::not_found) { occupied = true; break; }
+            }
+            if (!occupied) break;
+            base = originalBase + " (" + std::to_string(suffix) + ")";
+        }
+    }
+
+    for (const auto &fmt : formats) {
         std::string content;
         if (fmt == "lrc") content = toLrc(segments, options.metadata, true, 0.0);
         else if (fmt == "srt") content = toSrt(segments);
@@ -447,7 +509,7 @@ ExportResult exportOutputs(const std::string &audioPath, const std::vector<Segme
         else continue;
         fs::path target = outDir / fs::u8path(base + "." + fmt);
         std::string err;
-        if (!writeTextFile(target.u8string(), content, &err)) {
+        if (!writeTextFile(target.u8string(), content, &err, options.overwrite)) {
             result.error = err;
             logError("export", "写出失败: " + target.u8string() + "；" + err);
             return result;
@@ -473,8 +535,8 @@ ExportResult exportOutputs(const std::string &audioPath, const std::vector<Segme
             if (wantSylt) what += (what.empty() ? "" : "+") + std::string("SYLT");
             result.files.push_back(audioPath + " (ID3v2 " + what + ")");
         } else {
-            result.error = "MP3 内嵌歌词仅支持 .mp3 输入（当前: " + ext + "）";
-            return result;
+            result.warning = "已跳过 MP3 内嵌歌词（当前输入: " + ext + "）";
+            logInfo("export", result.warning);
         }
     }
     result.ok = true;

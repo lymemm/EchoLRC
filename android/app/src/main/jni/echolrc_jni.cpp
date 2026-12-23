@@ -1,5 +1,6 @@
 // EchoLRC Android JNI 桥接：将 libasrcore 的识别、导出与 MP3 标签能力暴露给 Java
 #include "echolrc/echolrc.h"
+#include "jni_helpers.h"
 
 #include <jni.h>
 
@@ -14,18 +15,6 @@ using namespace echolrc;
 namespace fs = std::filesystem;
 
 namespace {
-
-std::string jstringToStd(JNIEnv *env, jstring value) {
-    if (!value) return {};
-    const char *chars = env->GetStringUTFChars(value, nullptr);
-    std::string out = chars ? chars : "";
-    if (chars) env->ReleaseStringUTFChars(value, chars);
-    return out;
-}
-
-jstring stdToJstring(JNIEnv *env, const std::string &value) {
-    return env->NewStringUTF(value.c_str());
-}
 
 std::string jsonEscape(const std::string &s) {
     std::string out;
@@ -50,28 +39,14 @@ std::string jsonEscape(const std::string &s) {
     return out;
 }
 
-struct ProgressContext {
-    JNIEnv *env = nullptr;
-    jobject callback = nullptr;
-    jmethodID onProgress = nullptr;
-    jmethodID onSegment = nullptr;
-};
-
-void emitProgress(JNIEnv *env, jobject callback, jmethodID method, int percent, const std::string &message) {
-    if (!callback || !method) return;
-    jstring jmsg = stdToJstring(env, message);
-    env->CallVoidMethod(callback, method, static_cast<jint>(percent), jmsg);
-    env->DeleteLocalRef(jmsg);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-}
-
 }  // namespace
 
 static jstring transcribeWavImpl(JNIEnv *env, jstring jwav, jstring jmodel, const std::string &engine, jstring jlanguage,
-                                 jint jthreads, jboolean juseGpu, jint jmaxChars, jdouble joffset, jobject callback) {
-    const std::string wavPath = jstringToStd(env, jwav);
-    const std::string modelPath = jstringToStd(env, jmodel);
-    const std::string language = jstringToStd(env, jlanguage);
+                                 jint jthreads, jboolean juseGpu, jint jmaxChars, jdouble joffset, jobject callback,
+                                 jobject cancellation = nullptr) {
+    const std::string wavPath = echolrc::android::fromJava(env, jwav);
+    const std::string modelPath = echolrc::android::fromJava(env, jmodel);
+    const std::string language = echolrc::android::fromJava(env, jlanguage);
 
     TranscribeOptions opt;
     opt.engine = engine.empty() ? "whisper.cpp" : engine;
@@ -84,28 +59,22 @@ static jstring transcribeWavImpl(JNIEnv *env, jstring jwav, jstring jmodel, cons
     opt.denoise = false;
     opt.normalizeLoudness = false;
 
-    jmethodID onProgress = nullptr;
-    if (callback) {
-        jclass cls = env->GetObjectClass(callback);
-        onProgress = env->GetMethodID(cls, "onProgress", "(ILjava/lang/String;)V");
-        env->DeleteLocalRef(cls);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            onProgress = nullptr;
-        }
-    }
-
+    echolrc::android::Callback progress(env, callback, "onProgress", "(ILjava/lang/String;)V");
+    echolrc::android::Callback cancel(env, cancellation, "isCancelled", "()Z");
     auto started = std::chrono::steady_clock::now();
-    TranscribeResult tr = transcribeStandardWav(
-        wavPath, opt,
-        [&](int percent, const std::string &message) {
-            if (callback) emitProgress(env, callback, onProgress, percent, message);
-        },
-        []() { return false; });
+    TranscribeResult tr;
+    try {
+        tr = transcribeStandardWav(wavPath, opt,
+            [&](int percent, const std::string &message) { progress.progress(percent, message); },
+            [&]() { return cancel.cancelled(); });
+    } catch (const std::exception &e) {
+        tr.error = e.what();
+    }
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
 
     std::string json = "{\"ok\":" + std::string(tr.ok ? "true" : "false");
     json += ",\"error\":\"" + jsonEscape(tr.error) + "\"";
+    json += ",\"cancelled\":" + std::string(tr.cancelled ? "true" : "false");
     json += ",\"duration\":" + std::to_string(tr.durationSeconds);
     json += ",\"elapsed\":" + std::to_string(elapsed);
     json += ",\"language\":\"" + jsonEscape(tr.language) + "\"";
@@ -122,7 +91,7 @@ static jstring transcribeWavImpl(JNIEnv *env, jstring jwav, jstring jmodel, cons
         json += "\"}";
     }
     json += "]}";
-    return stdToJstring(env, json);
+    return echolrc::android::toJava(env, json);
 }
 
 // 旧签名保持兼容（默认 whisper.cpp）
@@ -136,17 +105,24 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_transcri
 extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_transcribeWavV2(
     JNIEnv *env, jclass, jstring jwav, jstring jmodel, jstring jengine, jstring jlanguage, jint jthreads, jboolean juseGpu,
     jint jmaxChars, jdouble joffset, jobject callback) {
-    std::string engine = jstringToStd(env, jengine);
+    std::string engine = echolrc::android::fromJava(env, jengine);
     if (engine.empty()) engine = "whisper.cpp";
     return transcribeWavImpl(env, jwav, jmodel, engine, jlanguage, jthreads, juseGpu, jmaxChars, joffset, callback);
 }
 
+extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_transcribeWavCancellable(
+    JNIEnv *env, jclass, jstring jwav, jstring jmodel, jstring jengine, jstring jlanguage, jint jthreads, jboolean juseGpu,
+    jint jmaxChars, jdouble joffset, jobject callback, jobject cancellation) {
+    return transcribeWavImpl(env, jwav, jmodel, echolrc::android::fromJava(env, jengine), jlanguage, jthreads, juseGpu,
+                             jmaxChars, joffset, callback, cancellation);
+}
+
 extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_exportFormats(
     JNIEnv *env, jclass, jstring jlrcText, jstring jaudioName, jstring joutDir, jstring jformatsCsv, jdouble joffset) {
-    const std::string lrcText = jstringToStd(env, jlrcText);
-    const std::string audioName = jstringToStd(env, jaudioName);
-    const std::string outDir = jstringToStd(env, joutDir);
-    const std::string csv = jstringToStd(env, jformatsCsv);
+    const std::string lrcText = echolrc::android::fromJava(env, jlrcText);
+    const std::string audioName = echolrc::android::fromJava(env, jaudioName);
+    const std::string outDir = echolrc::android::fromJava(env, joutDir);
+    const std::string csv = echolrc::android::fromJava(env, jformatsCsv);
     const double offset = static_cast<double>(joffset);
 
     auto segments = parseLrc(lrcText);
@@ -154,6 +130,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_exportFo
     (void)offset;
     ExportOptions eo;
     eo.outputDir = outDir;
+    eo.overwrite = true;  // Android 每任务的私有 output/<id>，不是用户选中的 SAF 目录
     eo.formats = splitFormats(csv);
     if (eo.formats.empty()) eo.formats = {"lrc", "srt", "vtt", "txt"};
     eo.baseName = fs::u8path(audioName).stem().u8string();
@@ -163,7 +140,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_exportFo
     std::error_code ec;
     fs::create_directories(fs::u8path(outDir), ec);
     if (segments.empty()) {
-        return stdToJstring(env, "{\"ok\":false,\"error\":\"没有可导出的时间轴歌词\",\"files\":[]}");
+        return echolrc::android::toJava(env, "{\"ok\":false,\"error\":\"没有可导出的时间轴歌词\",\"files\":[]}");
     }
     ExportResult r = exportOutputs(audioName.empty() ? (fs::u8path(outDir) / "transcript").u8string() : audioName, segments, eo);
     // exportOutputs 以 audioPath 的 stem 为 base（audioName 可能是原始文件名），确保文件写出到 outDir
@@ -174,41 +151,41 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_exportFo
         json += "\"" + jsonEscape(r.files[i]) + "\"";
     }
     json += "]}";
-    return stdToJstring(env, json);
+    return echolrc::android::toJava(env, json);
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_writeMp3Lyrics(
     JNIEnv *env, jclass, jstring jmp3Path, jstring jlrcText, jboolean jbackup) {
-    const std::string mp3 = jstringToStd(env, jmp3Path);
-    const std::string lrc = jstringToStd(env, jlrcText);
+    const std::string mp3 = echolrc::android::fromJava(env, jmp3Path);
+    const std::string lrc = echolrc::android::fromJava(env, jlrcText);
     auto segments = parseLrc(lrc);
     if (segments.empty()) {
-        return stdToJstring(env, "{\"ok\":false,\"error\":\"LRC 中没有可解析的时间轴歌词\"}");
+        return echolrc::android::toJava(env, "{\"ok\":false,\"error\":\"LRC 中没有可解析的时间轴歌词\"}");
     }
     LrcMetadata meta = parseLrcMetadata(lrc);
     if (meta.title.empty()) meta.title = fs::u8path(mp3).stem().u8string();
     std::string err;
     bool ok = writeMp3Lyrics(mp3, segments, meta, jbackup, &err);
-    return stdToJstring(env, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"error\":\"" + jsonEscape(err) + "\"}");
+    return echolrc::android::toJava(env, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"error\":\"" + jsonEscape(err) + "\"}");
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_writeMp3LyricsEx(
     JNIEnv *env, jclass, jstring jmp3Path, jstring jlrcText, jboolean jbackup, jboolean jwriteUslt, jboolean jwriteSylt) {
-    const std::string mp3 = jstringToStd(env, jmp3Path);
-    const std::string lrc = jstringToStd(env, jlrcText);
+    const std::string mp3 = echolrc::android::fromJava(env, jmp3Path);
+    const std::string lrc = echolrc::android::fromJava(env, jlrcText);
     auto segments = parseLrc(lrc);
     if (segments.empty()) {
-        return stdToJstring(env, "{\"ok\":false,\"error\":\"LRC 中没有可解析的时间轴歌词\"}");
+        return echolrc::android::toJava(env, "{\"ok\":false,\"error\":\"LRC 中没有可解析的时间轴歌词\"}");
     }
     LrcMetadata meta = parseLrcMetadata(lrc);
     if (meta.title.empty()) meta.title = fs::u8path(mp3).stem().u8string();
     std::string err;
     bool ok = writeMp3Lyrics(mp3, segments, meta, jbackup, &err, jwriteUslt, jwriteSylt);
-    return stdToJstring(env, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"error\":\"" + jsonEscape(err) + "\"}");
+    return echolrc::android::toJava(env, std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"error\":\"" + jsonEscape(err) + "\"}");
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_readMp3Lyrics(JNIEnv *env, jclass, jstring jmp3Path) {
-    const std::string mp3 = jstringToStd(env, jmp3Path);
+    const std::string mp3 = echolrc::android::fromJava(env, jmp3Path);
     std::string err;
     EmbeddedLyrics lyr = readMp3Lyrics(mp3, &err);
     std::string json = "{\"hasUslt\":" + std::string(lyr.hasUslt ? "true" : "false");
@@ -216,7 +193,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_readMp3L
     json += ",\"usltText\":\"" + jsonEscape(lyr.usltText) + "\"";
     json += ",\"syltCount\":" + std::to_string(lyr.syltSegments.size());
     json += ",\"error\":\"" + jsonEscape(err) + "\"}";
-    return stdToJstring(env, json);
+    return echolrc::android::toJava(env, json);
 }
 
 extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_diagnostics(JNIEnv *env, jclass) {
@@ -227,7 +204,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_com_lymemm_echolrc_NativeCore_diagnost
     json += ",\"taglibEnabled\":" + std::string(d.taglibEnabled ? "true" : "false");
     json += ",\"cpuThreads\":" + std::to_string(d.cpuThreads);
     json += "}";
-    return stdToJstring(env, json);
+    return echolrc::android::toJava(env, json);
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *, void *) {

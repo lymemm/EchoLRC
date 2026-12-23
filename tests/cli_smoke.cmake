@@ -1,0 +1,30 @@
+# Exercise batch routing and real local recognition without touching the user's config or input files.
+cmake_minimum_required(VERSION 3.20)
+string(RANDOM LENGTH 12 ALPHABET 0123456789abcdef TEST_ID)
+set(WORK "${WORK}/${TEST_ID}")
+set(ENV{XDG_CONFIG_HOME} "${WORK}/config")
+set(ENV{APPDATA} "${WORK}/config")
+set(ENV{LOCALAPPDATA} "${WORK}/data")
+set(ENV{HOME} "${WORK}/home")
+set(input "${WORK}/输入 音频")
+set(output "${WORK}/歌词 输出")
+file(MAKE_DIRECTORY "${input}/子目录" "${output}/子目录")
+configure_file("${SOURCE}/tests/fixtures/speech-en.wav" "${input}/子目录/song.wav" COPYONLY)
+file(WRITE "${output}/子目录/song.lrc" "Keep this edited lyric\n")
+execute_process(
+  COMMAND "${CLI}" batch "${input}" --out "${output}"
+    --model "${SOURCE}/resources/models/ggml-tiny-q5_1.bin" --ffmpeg "${FFMPEG}"
+    --language en --threads 2 --formats lrc,srt --prompt "English transcript." --offset 10 --embed-sylt --quiet
+  RESULT_VARIABLE status OUTPUT_VARIABLE stdout ERROR_VARIABLE stderr TIMEOUT 90)
+if(NOT "${status}" STREQUAL "0")
+  message(FATAL_ERROR "Batch failed (${status}): ${stdout}\n${stderr}")
+endif()
+if(EXISTS "${input}/子目录/song.lrc" OR NOT EXISTS "${output}/子目录/song (2).srt")
+  message(FATAL_ERROR "Batch did not preserve the input subdirectory under --out")
+endif()
+file(READ "${output}/子目录/song.lrc" preserved)
+file(READ "${output}/子目录/song (2).lrc" recognized)
+if(NOT preserved STREQUAL "Keep this edited lyric\n" OR NOT recognized MATCHES "\\[00:1[0-9]\\.[0-9][0-9]\\][^\r\n]+")
+  message(FATAL_ERROR "Existing LRC was changed or recognition/--offset is missing: ${recognized}")
+endif()
+file(REMOVE_RECURSE "${WORK}")

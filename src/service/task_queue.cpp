@@ -2,7 +2,8 @@
 #include "task_queue.h"
 
 #include <algorithm>
-#include <chrono>
+#include <cctype>
+#include <exception>
 #include <filesystem>
 
 namespace echolrc {
@@ -11,7 +12,10 @@ namespace fs = std::filesystem;
 
 TaskQueue::TaskQueue() = default;
 
-TaskQueue::~TaskQueue() { clear(true); }
+TaskQueue::~TaskQueue() {
+    setListener({});
+    clear(true);
+}
 
 void TaskQueue::setOptions(const QueueOptions &options) {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -122,22 +126,18 @@ uint64_t TaskQueue::addSegments(const std::string &sourceName, const std::vector
 
 void TaskQueue::start() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (workerRunning_) {
-        paused_ = false;
-        cv_.notify_all();
-        return;
-    }
-    stopping_ = false;
-    paused_ = false;
-    workerRunning_ = true;
+    if (stopping_ || worker_.joinable()) return;
     worker_ = std::thread(&TaskQueue::workerLoop, this);
+    workerRunning_ = true;
 }
 
 void TaskQueue::pause() {
-    std::lock_guard<std::mutex> lock(mutex_);
-    paused_ = true;
-    for (auto &t : tasks_)
-        if (t.state == TaskState::Pending) t.message = "已暂停";
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        paused_ = true;
+        for (auto &t : tasks_)
+            if (t.state == TaskState::Pending) t.message = "已暂停";
+    }
     notify();
 }
 
@@ -165,7 +165,7 @@ void TaskQueue::cancelAll() {
             if (t.state == TaskState::Pending) {
                 t.state = TaskState::Cancelled;
                 t.message = "已取消";
-            } else if (t.state == TaskState::Running) {
+            } else if (t.state == TaskState::Running && !t.exporting) {
                 t.message = "正在取消…";
             }
         }
@@ -203,8 +203,7 @@ void TaskQueue::clear(bool cancelRunning) {
         std::thread toJoin;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (workerRunning_ && worker_.joinable()) toJoin = std::move(worker_);
-            workerRunning_ = false;
+            if (worker_.joinable()) toJoin = std::move(worker_);
         }
         if (toJoin.joinable()) toJoin.join();
     }
@@ -224,6 +223,7 @@ bool TaskQueue::removeTask(uint64_t id) {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto it = tasks_.begin(); it != tasks_.end(); ++it) {
             if (it->id == id) {
+                if (it->exporting) return false;  // 已开始提交产物，不能撤回
                 // v0.5.0：运行中的任务也允许移除；先请求取消当前识别，工作线程完成当前调用后不会再回写已删除的任务
                 if (it->state == TaskState::Running) cancelActive_ = true;
                 tasks_.erase(it);
@@ -282,7 +282,7 @@ bool TaskQueue::reexportTask(uint64_t id, std::string *error) {
         std::lock_guard<std::mutex> lock(mutex_);
         bool found = false;
         for (const auto &t : tasks_) {
-            if (t.id == id) {
+            if (t.id == id && !t.segments.empty() && t.state != TaskState::Running) {
                 copy = t;
                 found = true;
                 break;
@@ -311,7 +311,8 @@ bool TaskQueue::reexportTask(uint64_t id, std::string *error) {
         for (auto &t : tasks_) {
             if (t.id == id) {
                 t.outputFiles = r.files;
-                t.message = "已重新导出";
+                t.warning = r.warning;
+                t.message = r.warning.empty() ? "已重新导出" : r.warning;
                 break;
             }
         }
@@ -327,6 +328,7 @@ bool TaskQueue::retryTask(uint64_t id) {
             if (t.id == id && (t.state == TaskState::Failed || t.state == TaskState::Cancelled)) {
                 t.state = TaskState::Pending;
                 t.error.clear();
+                t.warning.clear();
                 t.progress = 0;
                 t.message = "等待重试";
                 found = true;
@@ -409,7 +411,7 @@ void TaskQueue::processTaskById(uint64_t taskId) {
                 t.engine = opts.engine;
                 t.modelPath = opts.modelPath;
                 t.formats = opts.formats;
-                t.embedMp3 = opts.embedUslt || opts.embedSylt;
+                t.embedMp3 = opts.embedMp3 || opts.embedUslt || opts.embedSylt;
                 t.embedUslt = opts.embedUslt;
                 t.embedSylt = opts.embedSylt;
                 t.backup = opts.backup;
@@ -422,6 +424,8 @@ void TaskQueue::processTaskById(uint64_t taskId) {
     to.engine = opts.engine;
     to.modelPath = opts.modelPath;
     to.language = opts.language;
+    to.initialPrompt = opts.initialPrompt;
+    to.offsetSeconds = opts.offsetSeconds;
     to.threads = opts.threads;
     to.translate = opts.translate;
     to.useGpu = opts.useGpu;
@@ -431,12 +435,12 @@ void TaskQueue::processTaskById(uint64_t taskId) {
     to.ffmpegPath = opts.ffmpegPath;
     to.separationCommand = opts.separationCommand;
 
-    auto findTask = [this, taskId]() -> TaskItem * {
+    // 调用方持有 mutex_ 时才查找并使用任务指针。
+    auto findTaskLocked = [this, taskId]() -> TaskItem * {
         for (auto &t : tasks_)
             if (t.id == taskId) return &t;
         return nullptr;
     };
-    (void)findTask;
 
     TranscribeResult tr = transcribeFile(
         local.inputPath, to,
@@ -458,46 +462,63 @@ void TaskQueue::processTaskById(uint64_t taskId) {
             return cancelActive_;
         });
 
+    ExportOptions eo;
+    eo.outputDir = opts.outputDir;
+    if (!opts.outputDir.empty() && !opts.inputRoot.empty()) {
+        const auto parent = fs::u8path(local.inputPath).parent_path().lexically_normal();
+        const auto root = fs::u8path(opts.inputRoot).lexically_normal();
+        const auto relative = parent.lexically_relative(root);
+        if (!relative.empty() && *relative.begin() != ".." && relative != ".")
+            eo.outputDir = (fs::u8path(opts.outputDir) / relative).u8string();
+    }
+    eo.overwrite = opts.overwrite;
+    eo.formats = opts.formats;
+    eo.embedMp3 = opts.embedMp3;
+    eo.embedUslt = opts.embedUslt;
+    eo.embedSylt = opts.embedSylt;
+    eo.backup = opts.backup;
+    eo.metadata.title = fs::u8path(local.inputPath).stem().u8string();
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        TaskItem *self = nullptr;
-        for (auto &t : tasks_)
-            if (t.id == taskId) self = &t;
-        if (!self) return;  // 队列在运行中被清空
+        auto *task = findTaskLocked();
+        if (!task) return;
+        if (cancelActive_ || tr.cancelled) {
+            task->state = TaskState::Cancelled;
+            task->message = "已取消";
+            return;
+        }
         if (!tr.ok) {
-            if (tr.cancelled) {
-                self->state = TaskState::Cancelled;
-                self->message = "已取消";
-            } else {
-                self->state = TaskState::Failed;
-                self->error = tr.error;
-                self->message = "失败：" + tr.error;
-            }
+            task->state = TaskState::Failed;
+            task->error = tr.error;
+            task->message = "失败：" + tr.error;
             return;
         }
-        self->segments = tr.segments;
-        self->duration = tr.durationSeconds;
-        self->engine = tr.engine.empty() ? opts.engine : tr.engine;
-        self->modelPath = tr.modelPath.empty() ? opts.modelPath : tr.modelPath;
-
-        ExportOptions eo;
-        eo.formats = self->formats;
-        eo.embedMp3 = self->embedUslt || self->embedSylt;
-        eo.embedUslt = self->embedUslt;
-        eo.embedSylt = self->embedSylt;
-        eo.backup = self->backup;
-        eo.metadata.title = fs::u8path(self->inputPath).stem().u8string();
-        ExportResult er = exportOutputs(self->inputPath, tr.segments, eo);
+        task->duration = tr.durationSeconds;
+        task->engine = tr.engine.empty() ? opts.engine : tr.engine;
+        task->modelPath = tr.modelPath.empty() ? opts.modelPath : tr.modelPath;
+        task->exporting = true;
+        task->message = "正在导出…";
+    }
+    notify();
+    ExportResult er = exportOutputs(local.inputPath, tr.segments, eo);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        auto *task = findTaskLocked();
+        if (!task) return;
+        task->exporting = false;
+        task->segments = std::move(tr.segments);
+        task->outputDir = eo.outputDir;
+        task->outputFiles = std::move(er.files);
+        task->warning = er.warning;
         if (!er.ok) {
-            self->state = TaskState::Failed;
-            self->error = er.error;
-            self->message = "导出失败：" + er.error;
+            task->state = TaskState::Failed;
+            task->error = er.error;
+            task->message = "导出失败：" + er.error;
             return;
         }
-        self->outputFiles = er.files;
-        self->progress = 100;
-        self->state = TaskState::Done;
-        self->message = "完成";
+        task->progress = 100;
+        task->state = TaskState::Done;
+        task->message = er.warning.empty() ? "完成" : er.warning;
     }
 }
 
@@ -520,7 +541,19 @@ void TaskQueue::workerLoop() {
             cancelActive_ = false;
         }
         notify();
-        processTaskById(taskId);
+        try {
+            processTaskById(taskId);
+        } catch (const std::exception &e) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto &task : tasks_) {
+                if (task.id != taskId) continue;
+                task.exporting = false;
+                task.state = TaskState::Failed;
+                task.error = e.what();
+                task.message = "任务异常：" + task.error;
+                break;
+            }
+        }
         notify();
     }
     {

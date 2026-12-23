@@ -29,6 +29,8 @@ struct TaskItem {
     int progress = 0;
     std::string message;
     std::string error;
+    std::string warning;
+    bool exporting = false;  // 提交产物期间不能移除任务
     std::string engine;
     std::string modelPath;
     std::vector<std::string> outputFiles;
@@ -42,6 +44,11 @@ struct QueueOptions {
     std::string language = "auto";
     std::string ffmpegPath;
     std::string separationCommand;
+    std::string initialPrompt;
+    double offsetSeconds = 0.0;
+    std::string outputDir;
+    std::string inputRoot;
+    bool overwrite = false;
     std::vector<std::string> formats = {"lrc", "srt", "vtt", "txt"};
     bool embedMp3 = false;
     bool embedUslt = false;
@@ -110,7 +117,6 @@ public:
 
 private:
     void workerLoop();
-    void processTask(TaskItem &task);
     void processTaskById(uint64_t taskId);
     QueueSnapshot snapshotLocked() const;
     void notify();

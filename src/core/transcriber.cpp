@@ -3,10 +3,13 @@
 #include "echolrc/log.hpp"
 
 #include "transcribe_internal.h"
+#include "file_transaction.h"
+#include "standard_wav.h"
 #include "echolrc/sherpa_engine.h"
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -47,10 +50,13 @@ bool hasWhisperSupport() {
 
 namespace {
 
-// 全局互斥：whisper.cpp 同一模型的并发上下文初始化成本高，任务队列已串行，这里仅保护回调状态
+#ifdef ECHOLRC_HAVE_WHISPER
 std::mutex g_whisperMutex;
-
-constexpr double kChunkSeconds = 300.0;  // 5 分钟分块，避免长音频漂移与内存膨胀
+constexpr std::size_t kChunkFrames = 300 * detail::StandardWav::sampleRate;
+constexpr std::size_t kMinimumFrames = detail::StandardWav::sampleRate / 10;
+TranscribeResult runWhisperPcm(const std::vector<float> &pcm, const std::string &modelPath,
+                               const TranscribeOptions &options, ProgressFn progress, CancelFn cancel);
+#endif
 
 std::string formatTimestamp(double seconds) {
     char buf[64];
@@ -71,15 +77,11 @@ struct PreparedAudio {
     double duration = 0.0;
     bool ok = false;
     std::string error;
-    bool tempDir = false;
 };
 
 bool runFfmpegToWav(const std::string &ffmpeg, const std::string &input, const std::string &output,
-                    const TranscribeOptions &options, double start = -1.0, double length = -1.0) {
-    std::vector<std::string> args = {ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"};
-    if (start >= 0.0) args.insert(args.end(), {"-ss", std::to_string(start)});
-    args.insert(args.end(), {"-i", input});
-    if (length > 0.0) args.insert(args.end(), {"-t", std::to_string(length)});
+                    const TranscribeOptions &options) {
+    std::vector<std::string> args = {ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", input};
     if (options.denoise) args.insert(args.end(), {"-af", "afftdn=nf=-25"});
     if (options.normalizeLoudness) args.insert(args.end(), {"-af", "loudnorm=I=-16:TP=-1.5:LRA=11"});
     args.insert(args.end(), {"-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-c:a",
@@ -92,7 +94,8 @@ bool runFfmpegToWav(const std::string &ffmpeg, const std::string &input, const s
     return r.exitCode == 0;
 }
 
-PreparedAudio prepareAudio(const std::string &audioPath, const TranscribeOptions &options, ProgressFn &progress, CancelFn &cancel) {
+PreparedAudio prepareAudio(const std::string &audioPath, const TranscribeOptions &options, ProgressFn &progress,
+                           CancelFn &cancel, detail::ScratchDirectory &scratch) {
     PreparedAudio prep;
     std::error_code ec;
     if (!fs::exists(fs::u8path(audioPath), ec)) {
@@ -106,32 +109,15 @@ PreparedAudio prepareAudio(const std::string &audioPath, const TranscribeOptions
         logError("transcribe", prep.error);
         return prep;
     }
-    // 临时目录：系统临时目录下的 echolrc-<pid>-<time>
-    fs::path baseTmp = fs::temp_directory_path(ec);
-    if (std::getenv("ECHOLRC_DEBUG_PROCESS")) fprintf(stderr, "[tempdir] %s ec=%s\n", baseTmp.u8string().c_str(), ec.message().c_str());
-    fs::path tmpRoot = baseTmp / ("echolrc-" + std::to_string(static_cast<long long>(
-#ifdef _WIN32
-        GetCurrentProcessId()
-#else
-        getpid()
-#endif
-        )) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-    fs::create_directories(tmpRoot, ec);
-    if (std::getenv("ECHOLRC_DEBUG_PROCESS")) fprintf(stderr, "[tmp] %s ec=%s exists=%d\n", tmpRoot.u8string().c_str(), ec.message().c_str(), (int)fs::exists(tmpRoot));
-    if (!fs::exists(tmpRoot)) {
-        // 某些沙箱环境禁止在系统 TEMP 建目录：退回工作目录
-        std::error_code ec2;
-        tmpRoot = fs::current_path(ec2) / ("echolrc-tmp-" + std::to_string(static_cast<long long>(
-#ifdef _WIN32
-            GetCurrentProcessId()
-#else
-            getpid()
-#endif
-            )));
-        fs::create_directories(tmpRoot, ec2);
-        ec = ec2;
+    auto parent = fs::temp_directory_path(ec);
+    if (ec || !scratch.create(parent, ec)) {
+        parent = fs::current_path(ec);
+        if (ec || !scratch.create(parent, ec)) {
+            prep.error = "无法创建音频预处理目录: " + ec.message();
+            return prep;
+        }
     }
-    prep.tempDir = true;
+    const auto &tmpRoot = scratch.path;
     logDebug("transcribe", "临时目录: " + tmpRoot.u8string() + "；FFmpeg: " + ffmpeg);
 
     std::string sourceForAsr = audioPath;
@@ -178,7 +164,7 @@ PreparedAudio prepareAudio(const std::string &audioPath, const TranscribeOptions
     return prep;
 }
 
-// 在运行 whisper 前将 WAV 裁剪为分块 WAV，避免长音频单次解码内存过大，并实现全局时间戳校准
+// 分段读取标准 PCM，桌面和 Android 共用，不另外启动 FFmpeg 或写分块文件。
 TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeOptions &options, ProgressFn progress,
                                     CancelFn cancel) {
     TranscribeResult result;
@@ -198,54 +184,43 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
     std::vector<Segment> allSegments;
 
     if (engineType == Engine::WhisperCpp) {
-        if (!hasWhisperSupport()) {
-            result.error = "构建时未启用 whisper.cpp（ECHOLRC_WITH_WHISPER=OFF）";
-            return result;
-        }
+#ifdef ECHOLRC_HAVE_WHISPER
         if (options.modelPath.empty() || !fs::exists(fs::u8path(options.modelPath))) {
             result.error = "模型文件不存在: " + options.modelPath + "。请导入 ggml-*.bin 模型。";
             return result;
         }
-        const double total = prep.duration > 0.0 ? prep.duration : 1.0;
-        const int chunks = std::max(1, static_cast<int>(std::ceil(total / kChunkSeconds)));
-        result.chunkCount = chunks;
-        const std::string ffmpeg = options.ffmpegPath.empty() ? findFfmpeg() : options.ffmpegPath;
-
-        for (int chunk = 0; chunk < chunks; ++chunk) {
+        detail::StandardWav wav(prep.wavPath);
+        const auto total = wav.frameCount();
+        if (total < kMinimumFrames) {
+            result.error = "需要至少 0.1 秒的 16 kHz 单声道 16-bit PCM WAV";
+            return result;
+        }
+        const auto tail = total % kChunkFrames;
+        const bool mergeTail = total > kChunkFrames && tail > 0 && tail < kMinimumFrames;
+        const auto chunks = (total + kChunkFrames - 1) / kChunkFrames - (mergeTail ? 1 : 0);
+        result.chunkCount = static_cast<int>(chunks);
+        result.durationSeconds = static_cast<double>(total) / detail::StandardWav::sampleRate;
+        std::vector<float> pcm;
+        for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
             if (cancel && cancel()) {
                 result.error = "已取消";
                 result.cancelled = true;
                 return result;
             }
-            const double chunkStart = chunk * kChunkSeconds;
-            const double chunkLength = std::min(kChunkSeconds, total - chunkStart);
-            std::string chunkWav;
-            if (chunks == 1) {
-                chunkWav = prep.wavPath;
-            } else {
-                fs::path tmp = fs::path(prep.wavPath).parent_path() / ("chunk_" + std::to_string(chunk) + ".wav");
-                TranscribeOptions chunkOpts = options;
-                chunkOpts.denoise = false;  // 已在整段预处理时应用
-                chunkOpts.normalizeLoudness = false;
-                if (!runFfmpegToWav(ffmpeg, prep.wavPath, tmp.u8string(), chunkOpts, chunkStart, chunkLength)) {
-                    result.error = "分块裁剪失败（FFmpeg）";
-                    return result;
-                }
-                // 切块 WAV 的时长
-                chunkWav = tmp.u8string();
-            }
-            if (cancel && cancel()) {
-                result.error = "已取消";
-                result.cancelled = true;
+            const auto first = chunk * kChunkFrames;
+            const auto count = chunk + 1 == chunks ? total - first : kChunkFrames;
+            if (!wav.readFrames(first, count, pcm)) {
+                result.error = "读取 WAV 采样失败";
                 return result;
             }
+            const double chunkStart = static_cast<double>(first) / detail::StandardWav::sampleRate;
             auto chunkProgress = [&](int percent, const std::string &message) {
                 if (!progress) return;
                 const double overall = (static_cast<double>(chunk) + std::max(0, std::min(100, percent)) / 100.0) /
                                        static_cast<double>(chunks) * 100.0;
                 progress(std::max(10, std::min(99, static_cast<int>(overall))), message);
             };
-            TranscribeResult partial = runWhisperEngine(chunkWav, options.modelPath, options, chunkProgress, cancel);
+            TranscribeResult partial = runWhisperPcm(pcm, options.modelPath, options, chunkProgress, cancel);
             if (!partial.ok) {
                 if (partial.cancelled) {
                     result.cancelled = true;
@@ -255,12 +230,17 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
                 result.error = partial.error;
                 return result;
             }
+            if (chunk == 0 && !partial.language.empty()) result.language = partial.language;
             for (auto seg : partial.segments) {
                 seg.start += chunkStart;
                 seg.end += chunkStart;
                 allSegments.push_back(seg);
             }
         }
+#else
+        result.error = "构建时未启用 whisper.cpp（ECHOLRC_WITH_WHISPER=OFF）";
+        return result;
+#endif
     } else if (engineType == Engine::SherpaOnnx) {
         result.chunkCount = 1;
         TranscribeResult partial = runSherpaEngine(prep.wavPath, options.modelPath, options, progress, cancel);
@@ -322,19 +302,15 @@ TranscribeResult transcribeFile(const std::string &audioPath, const TranscribeOp
         return r;
     }
     if (progress) progress(2, "准备音频…");
-    PreparedAudio prep = prepareAudio(audioPath, options, progress, cancel);
+    detail::ScratchDirectory scratch;
+    PreparedAudio prep = prepareAudio(audioPath, options, progress, cancel, scratch);
     TranscribeResult result;
     if (!prep.ok) {
         result.error = prep.error;
         result.cancelled = (prep.error == "已取消");
         return result;
     }
-    result = transcribePrepared(prep, options, progress, cancel);
-    if (prep.tempDir) {
-        std::error_code ignore;
-        fs::remove_all(fs::path(prep.wavPath).parent_path(), ignore);
-    }
-    return result;
+    return transcribePrepared(prep, options, progress, cancel);
 }
 
 // ------------------------------------------------------------------ whisper.cpp
@@ -368,13 +344,16 @@ bool onWhisperAbort(void *userData) {
     return false;
 }
 
-}  // namespace
-
-TranscribeResult runWhisperEngine(const std::string &wavPath, const std::string &modelPath,
-                                  const TranscribeOptions &options, ProgressFn progress, CancelFn cancel) {
+TranscribeResult runWhisperPcm(const std::vector<float> &pcm, const std::string &modelPath,
+                               const TranscribeOptions &options, ProgressFn progress, CancelFn cancel) {
     TranscribeResult result;
     result.modelPath = modelPath;
     std::lock_guard<std::mutex> lock(g_whisperMutex);
+    if (cancel && cancel()) {
+        result.error = "已取消";
+        result.cancelled = true;
+        return result;
+    }
 
     whisper_context_params cparams = whisper_context_default_params();
     cparams.use_gpu = options.useGpu;
@@ -415,35 +394,6 @@ TranscribeResult runWhisperEngine(const std::string &wavPath, const std::string 
         whisper_free(ctx);
         result.error = "已取消";
         result.cancelled = true;
-        return result;
-    }
-
-    // 读取标准 WAV 的 16-bit PCM 为 float32 [-1, 1]
-    std::vector<float> pcm;
-    {
-        std::ifstream wf(fs::u8path(wavPath), std::ios::binary);
-        if (wf) {
-            char riff[12]; wf.read(riff, 12);
-            if (wf && std::memcmp(riff, "RIFF", 4) == 0) {
-                while (wf) {
-                    char id[4]; std::uint32_t sz = 0;
-                    wf.read(id, 4); wf.read(reinterpret_cast<char *>(&sz), 4);
-                    if (!wf) break;
-                    if (std::memcmp(id, "data", 4) == 0) {
-                        std::vector<std::int16_t> pcm16(sz / 2);
-                        wf.read(reinterpret_cast<char *>(pcm16.data()), static_cast<std::streamsize>(pcm16.size() * 2));
-                        pcm.reserve(pcm16.size());
-                        for (std::int16_t v : pcm16) pcm.push_back(static_cast<float>(v) / 32768.0f);
-                        break;
-                    }
-                    wf.seekg(static_cast<std::streamoff>(sz + (sz & 1)), std::ios::cur);
-                }
-            }
-        }
-    }
-    if (pcm.size() < 1600) {
-        whisper_free(ctx);
-        result.error = "音频有效采样不足 0.1 秒，无法识别: " + wavPath;
         return result;
     }
 
@@ -495,6 +445,20 @@ TranscribeResult runWhisperEngine(const std::string &wavPath, const std::string 
     whisper_free(ctx);
     result.ok = true;
     return result;
+}
+}  // namespace
+
+TranscribeResult runWhisperEngine(const std::string &wavPath, const std::string &modelPath,
+                                  const TranscribeOptions &options, ProgressFn progress, CancelFn cancel) {
+    detail::StandardWav wav(wavPath);
+    std::vector<float> pcm;
+    if (wav.frameCount() < kMinimumFrames || wav.frameCount() > static_cast<std::size_t>(INT_MAX) ||
+        !wav.readFrames(0, wav.frameCount(), pcm)) {
+        TranscribeResult result;
+        result.error = "无法读取标准 PCM WAV: " + wavPath;
+        return result;
+    }
+    return runWhisperPcm(pcm, modelPath, options, std::move(progress), std::move(cancel));
 }
 #else
 TranscribeResult runWhisperEngine(const std::string &, const std::string &, const TranscribeOptions &,

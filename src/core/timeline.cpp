@@ -1,5 +1,6 @@
 ﻿// 时间轴与歌词/字幕文件生成、解析与编辑
 #include "echolrc/echolrc.h"
+#include "file_transaction.h"
 
 #include <algorithm>
 #include <cmath>
@@ -20,21 +21,31 @@ std::string trim(const std::string &text) {
     return text.substr(begin, end - begin);
 }
 
-bool writeTextFile(const std::string &path, const std::string &content, std::string *error) {
+bool writeTextFile(const std::string &path, const std::string &content, std::string *error, bool overwrite) {
     std::error_code ec;
-    const auto parent = std::filesystem::path(path).parent_path();
+    const auto destination = std::filesystem::u8path(path);
+    const auto parent = destination.parent_path();
     if (!parent.empty()) std::filesystem::create_directories(parent, ec);
-    std::ofstream out(std::filesystem::u8path(path), std::ios::binary | std::ios::trunc);
+    detail::ScratchDirectory scratch;
+    if (ec || !scratch.create(parent, ec)) {
+        if (error) *error = "无法创建临时写入目录: " + path + "；" + ec.message();
+        return false;
+    }
+    const auto staged = scratch.path / "output";
+    std::ofstream out(staged, std::ios::binary | std::ios::trunc);
     if (!out) {
         if (error) *error = "无法写入文件: " + path;
         return false;
     }
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
+    out.close();
     if (!out) {
         if (error) *error = "写入失败: " + path;
         return false;
     }
-    return true;
+    if (detail::publishFile(staged, destination, overwrite, ec)) return true;
+    if (error) *error = "无法提交文件: " + path + "；" + ec.message();
+    return false;
 }
 
 std::string readTextFile(const std::string &path, bool *ok) {

@@ -13,6 +13,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <shellapi.h>
 #endif
 
 using namespace echolrc;
@@ -33,7 +34,7 @@ void printUsage() {
         "用法:\n"
         "  echolrc transcribe <音频文件> [选项]       识别单个文件并导出歌词/字幕\n"
         "  echolrc batch <文件夹> [选项]              批量识别文件夹（MP3/WAV/FLAC/M4A，递归）\n"
-        "  echolrc lrc <文件.lrc> [--out <dir>]       把已有 LRC 转成 SRT/VTT/TXT\n"
+        "  echolrc lrc <文件.lrc> [--out <dir>] [--overwrite]  把已有 LRC 转成 SRT/VTT/TXT\n"
         "  echolrc embed <音频.mp3> <文件.lrc>        将 LRC 同步歌词写入 MP3 ID3v2（USLT+SYLT）\n"
         "  echolrc inspect <音频.mp3>                 读取 MP3 中已内嵌的 USLT/SYLT\n"
         "  echolrc models [--dir <models>]            列出模型及分级建议\n"
@@ -48,7 +49,8 @@ void printUsage() {
         "  --engine <id>           whisper.cpp（内置）| sherpa-onnx（内置）| faster-whisper（内置嵌入式运行环境适配器）\n"
         "  --language <lang>       识别语言，如 zh / en / auto（v0.5.0 默认 zh 中文）\n"
         "  --formats <list>        输出格式：lrc,srt,vtt,txt 或 all（默认 lrc,srt,vtt,txt）\n"
-        "  --out <dir>             输出目录（默认与音频同目录）\n"
+        "  --out <dir>             输出目录（默认与音频同目录；批量保留输入子目录）\n"
+        "  --overwrite             允许覆盖已有文本产物（默认自动编号，不覆盖）\n"
         "  --embed                 同时将 USLT + SYLT 歌词写入 MP3（自动备份并回读校验）\n"
         "  --embed-uslt            仅写入无时间轴歌词 ID3v2 USLT\n"
         "  --embed-sylt            仅写入带时间轴同步歌词 ID3v2 SYLT（v0.5.0 默认）\n"
@@ -72,6 +74,7 @@ struct Args {
     bool embedUslt = false;      // --embed-uslt：仅写入无时间轴歌词 USLT
     bool embedSylt = false;      // --embed-sylt：仅写入同步歌词 SYLT
     bool backup = true;
+    bool overwrite = false;
     bool translate = false;
     bool denoise = false;
     bool normalize = false;
@@ -107,6 +110,7 @@ bool parseArgs(int argc, char **argv, Args *a, std::string *error) {
         else if (arg == "--embed-uslt") a->embedUslt = true;
         else if (arg == "--embed-sylt") a->embedSylt = true;
         else if (arg == "--no-backup") a->backup = false;
+        else if (arg == "--overwrite") a->overwrite = true;
         else if (arg == "--translate") a->translate = true;
         else if (arg == "--denoise") a->denoise = true;
         else if (arg == "--normalize") a->normalize = true;
@@ -306,6 +310,7 @@ int cmdLrcConvert(const Args &a) {
     }
     ExportOptions eo;
     eo.outputDir = a.out;
+    eo.overwrite = a.overwrite;
     eo.formats = a.formats.empty() ? std::vector<std::string>{"srt", "vtt", "txt"} : splitFormats(a.formats);
     eo.metadata = parseLrcMetadata(text);
     ExportResult r = exportOutputs(a.positional[0], segments, eo);
@@ -415,7 +420,7 @@ int runSingle(const std::string &audio, const Args &a, const Config &config) {
     }
     ExportOptions eo;
     eo.outputDir = a.out.empty() ? config.outputDir : a.out;
-    if (!a.out.empty()) eo.outputDir = a.out;
+    eo.overwrite = a.overwrite;
     eo.formats = a.formats.empty() ? config.formats : splitFormats(a.formats);
     eo.embedUslt = a.embed || a.embedUslt || config.embedUslt;
     eo.embedSylt = a.embed || a.embedSylt || config.embedSylt;
@@ -425,6 +430,7 @@ int runSingle(const std::string &audio, const Args &a, const Config &config) {
     ExportResult er = exportOutputs(audio, tr.segments, eo);
     if (!er.ok) {
         std::cerr << "导出失败: " << er.error << "\n";
+        for (const auto &f : er.files) std::cerr << "  已生成: " << f << "\n";
         return 1;
     }
     double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -433,6 +439,7 @@ int runSingle(const std::string &audio, const Args &a, const Config &config) {
               << "  时长: " << tr.durationSeconds << "s | 分段: " << tr.segments.size() << " | 分块: " << tr.chunkCount
               << " | 耗时: " << elapsed << "s\n";
     for (const auto &f : er.files) std::cout << "  输出: " << f << "\n";
+    if (!er.warning.empty()) std::cerr << er.warning << "\n";
     return 0;
 }
 
@@ -472,6 +479,11 @@ int runBatch(const std::string &folder, const Args &a, const Config &config) {
     qo.threads = !a.threads.empty() ? std::atoi(a.threads.c_str()) : config.threads;
     qo.maxSegmentChars = !a.maxChars.empty() ? std::atoi(a.maxChars.c_str()) : config.maxSegmentChars;
     qo.separationCommand = config.separationCommand;
+    qo.outputDir = a.out.empty() ? config.outputDir : a.out;
+    qo.inputRoot = folder;
+    qo.initialPrompt = a.prompt;
+    qo.offsetSeconds = a.offset.empty() ? config.offsetSeconds : std::atof(a.offset.c_str());
+    qo.overwrite = a.overwrite;
 
     TaskQueue queue;
     queue.setOptions(qo);
@@ -500,11 +512,12 @@ int runBatch(const std::string &folder, const Args &a, const Config &config) {
     for (const auto &t : finalSnap.tasks) {
         if (t.state == TaskState::Done) {
             std::cout << "✔ " << fs::u8path(t.inputPath).filename().u8string() << " — " << t.segments.size() << " 句\n";
-            for (const auto &f : t.outputFiles) std::cout << "    " << f << "\n";
+            if (!t.warning.empty()) std::cerr << "    " << t.warning << "\n";
         } else {
             ++failed;
             std::cout << "✘ " << fs::u8path(t.inputPath).filename().u8string() << " — " << t.error << "\n";
         }
+        for (const auto &f : t.outputFiles) std::cout << "    " << f << "\n";
     }
     std::cout << "批量识别结束: 成功 " << finalSnap.completed << "，失败 " << failed << "\n";
     return failed == 0 ? 0 : 1;
@@ -514,6 +527,18 @@ int runBatch(const std::string &folder, const Args &a, const Config &config) {
 
 int main(int argc, char **argv) {
     enableUtf8Console();
+#ifdef _WIN32
+    // Windows 的窄字符 argv 使用系统代码页，改从命令行保留路径的 Unicode。
+    auto *wideArgs = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!wideArgs) return 2;
+    std::vector<std::string> utf8Args;
+    for (int i = 0; i < argc; ++i) utf8Args.push_back(fs::path(wideArgs[i]).u8string());
+    LocalFree(wideArgs);
+    std::vector<char *> utf8Argv;
+    for (auto &arg : utf8Args) utf8Argv.push_back(arg.data());
+    utf8Argv.push_back(nullptr);
+    argv = utf8Argv.data();
+#endif
     // 本地日志默认关闭：仅当配置文件 logging=true（`echolrc config set logging=true`）或显式设置 ECHOLRC_LOG_DIR 时才写出日志文件
     {
         // 只有设置项 logging=true 才写日志；ECHOLRC_LOG_DIR 仅覆盖日志目录，不再隐式开启日志

@@ -9,6 +9,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import androidx.core.app.NotificationCompat;
@@ -40,7 +42,8 @@ public class RecognizeService extends Service {
     private static volatile boolean cancelRequested = false;
     private static long nextId = 1;
     private static boolean loaded = false;
-    private static Thread worker;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private int lastStartId;  // main thread
     private static TaskOptions options = new TaskOptions();
 
     public static final class TaskOptions {
@@ -138,15 +141,20 @@ public class RecognizeService extends Service {
     }
 
     public static void resumeService(Context ctx) {
-        paused = false;
+        synchronized (GLOBAL) {
+            paused = false;
+            GLOBAL.notifyAll();
+        }
         broadcast(ctx);
         start(ctx);
     }
 
     public static void cancelAll(Context ctx) {
         ensureLoaded(ctx);
-        cancelRequested = true;
         synchronized (GLOBAL) {
+            cancelRequested = true;
+            paused = false;
+            GLOBAL.notifyAll();
             for (TaskModel t : tasks) {
                 synchronized (t.lock) {
                     if (TaskModel.STATE_PENDING.equals(t.state)) {
@@ -377,16 +385,18 @@ public class RecognizeService extends Service {
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        lastStartId = startId;
         startForeground(NOTIFY_ID, buildNotification("准备离线识别…"));
+        if (running.compareAndSet(false, true)) startWorker(startId);
+        // 进程重启没有当前 UI 的模型参数；加载时把中断任务留给用户重试。
+        return START_NOT_STICKY;
+    }
+
+    private void startWorker(int startId) {
         synchronized (GLOBAL) {
-            if (!running.get()) cancelRequested = false;
+            cancelRequested = false;
         }
-        if (!running.get()) {
-            running.set(true);
-            worker = new Thread(this::workLoop, "echolrc-worker");
-            worker.start();
-        }
-        return START_STICKY;
+        new Thread(() -> workLoop(startId), "echolrc-worker").start();
     }
 
     @Override
@@ -394,19 +404,13 @@ public class RecognizeService extends Service {
         return null;
     }
 
-    private void workLoop() {
+    private void workLoop(int startId) {
         try {
             while (!cancelRequested) {
                 if (paused) {
                     updateNotification("已暂停 · 回到应用点击继续");
                     synchronized (GLOBAL) {
-                        while (paused && !cancelRequested) {
-                            try {
-                                GLOBAL.wait(400);
-                            } catch (InterruptedException e) {
-                                break;
-                            }
-                        }
+                        while (paused && !cancelRequested) GLOBAL.wait();
                     }
                     continue;
                 }
@@ -427,22 +431,19 @@ public class RecognizeService extends Service {
                     opts = options;
                 }
                 if (task == null) break;
-                if (cancelRequested) {
-                    synchronized (task.lock) {
-                        task.state = TaskModel.STATE_CANCELLED;
-                        task.message = "已取消";
-                    }
-                    break;
-                }
+                if (cancelTaskIfRequested(task)) break;
+                persist();  // RUNNING 必须先落盘；未完成的任务在进程重启时可重试
                 broadcastFromService();
                 try {
                     process(task, opts);
-                } catch (Throwable error) {
-                    fail(task, "识别过程异常：" + error.getMessage());
+                } catch (Exception | LinkageError error) {
+                    if (!cancelTaskIfRequested(task)) fail(task, "识别过程异常：" + error.getMessage());
                 }
                 persist();
                 broadcastFromService();
             }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } finally {
             synchronized (GLOBAL) {
                 for (TaskModel t : tasks) {
@@ -456,12 +457,43 @@ public class RecognizeService extends Service {
                 }
             }
             persist();
+            // 与 onStartCommand 在主线程串行，避免退出时吃掉新一轮开始请求。
+            mainHandler.post(() -> finishWorker(startId));
+        }
+    }
+
+    private void finishWorker(int completedStartId) {
+        synchronized (GLOBAL) {
+            if (lastStartId != completedStartId) {
+                for (TaskModel task : tasks) {
+                    synchronized (task.lock) {
+                        if (TaskModel.STATE_PENDING.equals(task.state)) {
+                            startWorker(lastStartId);
+                            return;
+                        }
+                    }
+                }
+            }
             running.set(false);
             cancelRequested = false;
-            broadcastFromService();
-            updateNotification("空闲");
-            stopForeground(STOP_FOREGROUND_DETACH);
-            stopSelf();
+        }
+        broadcastFromService();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        stopSelfResult(lastStartId);
+    }
+
+    private boolean cancelTaskIfRequested(TaskModel task) {
+        if (!cancelRequested) return false;
+        markCancelled(task);
+        return true;
+    }
+
+    private void markCancelled(TaskModel task) {
+        synchronized (task.lock) {
+            task.state = TaskModel.STATE_CANCELLED;
+            task.message = "已取消";
+            task.error = "";
+            task.progress = 0;
         }
     }
 
@@ -473,8 +505,10 @@ public class RecognizeService extends Service {
             if (rawIn == null) return null;
             byte[] buf = new byte[1024 * 1024];
             int n;
-            while ((n = rawIn.read(buf)) > 0) out.write(buf, 0, n);
-            return dest.getAbsolutePath();
+            while (!cancelRequested && (n = rawIn.read(buf)) != -1) {
+                if (n > 0) out.write(buf, 0, n);
+            }
+            return cancelRequested ? null : dest.getAbsolutePath();
         } catch (Exception e) {
             Log.w(TAG, "copy audio failed", e);
             return null;
@@ -483,103 +517,122 @@ public class RecognizeService extends Service {
 
     private void process(TaskModel task, TaskOptions opts) {
         String ext = task.displayName.contains(".")
-                ? task.displayName.substring(task.displayName.lastIndexOf('.') + 1).toLowerCase() : "audio";
+                ? task.displayName.substring(task.displayName.lastIndexOf('.') + 1).toLowerCase(java.util.Locale.ROOT) : "audio";
+        if (!ext.matches("[a-z0-9]{1,12}")) ext = "audio";
         File dir = new File(getFilesDir(), "work/" + task.id);
-        if (!dir.exists()) dir.mkdirs();
+        File outputDir = new File(getFilesDir(), "output/" + task.id);
+        if ((!dir.mkdirs() && !dir.isDirectory()) || (!outputDir.mkdirs() && !outputDir.isDirectory())) {
+            fail(task, "无法创建任务目录");
+            return;
+        }
         File source = new File(dir, "source." + ext);
-        task.outputDir = new File(getFilesDir(), "output/" + task.id).getAbsolutePath();
-        new File(task.outputDir).mkdirs();
-
-        String input = copyToPrivate(task.sourceUri, source);
-        if (input == null) {
-            fail(task, "无法读取音频文件（请重新选择文件，确认应用有访问权限）");
-            return;
-        }
-        task.audioPath = input;
-        if (task.isMp3) {
-            task.mp3Path = input;
-            task.mp3Uri = task.sourceUri;
-        }
-        setProgress(task, 5, "解码音频（libffmpeg）…");
         File wav = new File(dir, "standard.wav");
-        String convErr = MediaBridge.convertToWav(input, wav.getAbsolutePath());
-        if (!convErr.isEmpty()) {
-            fail(task, convErr);
-            return;
-        }
-        task.duration = WavInfo.durationSeconds(wav);
-        if (task.title == null || task.title.isEmpty()) task.title = LrcUtils.sanitizeFileName(task.displayName);
-        setProgress(task, 8, "加载本地模型…");
-
-        final TaskModel taskRef = task;
-        NativeCore.ProgressListener listener = (percent, message) -> {
-            int mapped = 10 + (int) (Math.max(0, Math.min(85, percent)) * 0.87);
-            setProgress(taskRef, mapped, message);
-        };
-        String result = NativeCore.transcribeWavV2(wav.getAbsolutePath(), opts.modelPath, opts.engine, opts.language,
-                opts.threads, false, opts.maxChars, opts.offset, listener);
-        JSONObject r = NativeCore.parseJson(result);
-        if (!r.optBoolean("ok", false)) {
-            fail(task, r.optString("error", "识别失败"));
-            return;
-        }
-        JSONArray arr = r.optJSONArray("segments");
-        List<LrcUtils.Segment> segs = LrcUtils.fromJson(arr);
-        if (segs.isEmpty()) {
-            fail(task, "没有识别到语音内容（可能音频为静音或模型不匹配）");
-            return;
-        }
-        task.language = r.optString("language", opts.language);
-        task.engine = r.optString("engine", "whisper.cpp");
-        task.lrcText = LrcUtils.toLrc(segs, task.title);
-        task.formats = opts.formats;
-        task.embedMp3 = opts.embedUslt || opts.embedSylt;
-        task.embedUslt = opts.embedUslt;
-        task.embedSylt = opts.embedSylt;
-        task.backup = opts.backup;
-        synchronized (task.lock) {
-            task.state = TaskModel.STATE_DONE;
-            task.progress = 100;
-        }
-        persist();
-        setProgress(task, 93, "写入歌词与字幕文件…");
-        persist();
-        JSONObject exp = NativeCore.parseJson(NativeCore.exportFormats(task.lrcText, task.title, task.outputDir, opts.formats, 0));
-        if (!exp.optBoolean("ok", false)) {
-            fail(task, "导出失败：" + exp.optString("error", ""));
-            return;
-        }
-        task.embedResult = "";
-        if (opts.embedUslt || opts.embedSylt) {
-            if (task.isMp3 && task.mp3Path != null && !task.mp3Path.isEmpty()) {
-                String tags = (opts.embedUslt ? "USLT" : "") + (opts.embedUslt && opts.embedSylt ? "+" : "") + (opts.embedSylt ? "SYLT" : "");
-                setProgress(task, 96, "写入 MP3 ID3v2 歌词标签（" + tags + "）…");
-                JSONObject emb = NativeCore.parseJson(NativeCore.writeMp3LyricsEx(task.mp3Path, task.lrcText, opts.backup, opts.embedUslt, opts.embedSylt));
-                if (emb.optBoolean("ok", false)) {
-                    task.embedResult = "MP3 内嵌歌词：已写入 " + tags + "（私有目录副本；点击“导出到文件夹”可保存带标签的 MP3）";
-                } else {
-                    task.embedResult = "MP3 内嵌失败：" + emb.optString("error", "");
-                }
-            } else {
-                task.embedResult = "MP3 内嵌歌词仅支持 MP3 文件（当前：" + task.displayName + "），已跳过。";
+        try {
+            String input = copyToPrivate(task.sourceUri, source);
+            if (cancelTaskIfRequested(task)) return;
+            if (input == null) {
+                fail(task, "无法读取音频文件（请重新选择文件，确认应用有访问权限）");
+                return;
             }
+            synchronized (task.lock) {
+                task.audioPath = input;
+                task.outputDir = outputDir.getAbsolutePath();
+                if (task.isMp3) {
+                    task.mp3Path = input;
+                    task.mp3Uri = task.sourceUri;
+                }
+            }
+            setProgress(task, 5, "解码音频（libffmpeg）…");
+            String convErr = MediaBridge.convertToWavCancellable(input, wav.getAbsolutePath(), () -> cancelRequested);
+            if (cancelTaskIfRequested(task)) return;
+            if (!convErr.isEmpty()) {
+                fail(task, convErr);
+                return;
+            }
+            synchronized (task.lock) {
+                task.duration = WavInfo.durationSeconds(wav);
+                if (task.title == null || task.title.isEmpty()) task.title = LrcUtils.sanitizeFileName(task.displayName);
+            }
+            setProgress(task, 8, "加载本地模型…");
+            JSONObject result = NativeCore.parseJson(NativeCore.transcribeWavCancellable(wav.getAbsolutePath(),
+                    opts.modelPath, opts.engine, opts.language, opts.threads, false, opts.maxChars, opts.offset,
+                    (percent, message) -> setProgress(task, 10 + Math.max(0, Math.min(100, percent)) * 81 / 100, message),
+                    () -> cancelRequested));
+            if (result.optBoolean("cancelled", false)) {
+                markCancelled(task);
+                return;
+            }
+            if (cancelTaskIfRequested(task)) return;
+            if (!result.optBoolean("ok", false)) {
+                fail(task, result.optString("error", "识别失败"));
+                return;
+            }
+            List<LrcUtils.Segment> segments = LrcUtils.fromJson(result.optJSONArray("segments"));
+            if (segments.isEmpty()) {
+                fail(task, "没有识别到语音内容（可能音频为静音或模型不匹配）");
+                return;
+            }
+            final String lrcText = LrcUtils.toLrc(segments, task.title);
+            setProgress(task, 93, "写入歌词与字幕文件…");
+            if (cancelTaskIfRequested(task)) return;
+            JSONObject exp = NativeCore.parseJson(NativeCore.exportFormats(lrcText, task.title, task.outputDir, opts.formats, 0));
+            if (cancelTaskIfRequested(task)) return;
+            if (!exp.optBoolean("ok", false)) {
+                fail(task, "导出失败：" + exp.optString("error", ""));
+                return;
+            }
+            String embedResult = "";
+            boolean embedFailed = false;
+            if (opts.embedUslt || opts.embedSylt) {
+                if (task.isMp3) {
+                    String tags = (opts.embedUslt ? "USLT" : "") + (opts.embedUslt && opts.embedSylt ? "+" : "") + (opts.embedSylt ? "SYLT" : "");
+                    setProgress(task, 96, "写入 MP3 ID3v2 歌词标签（" + tags + "）…");
+                    if (cancelTaskIfRequested(task)) return;
+                    JSONObject emb = NativeCore.parseJson(NativeCore.writeMp3LyricsEx(input, lrcText, opts.backup, opts.embedUslt, opts.embedSylt));
+                    embedFailed = !emb.optBoolean("ok", false);
+                    embedResult = embedFailed ? "MP3 内嵌失败：" + emb.optString("error", "")
+                            : "MP3 内嵌歌词：已写入 " + tags + "（私有目录副本；点击“导出到文件夹”可保存带标签的 MP3）";
+                } else {
+                    embedResult = "已跳过 MP3 内嵌歌词（输入不是 MP3）";
+                }
+            }
+            synchronized (task.lock) {
+                task.language = result.optString("language", opts.language);
+                task.engine = result.optString("engine", "whisper.cpp");
+                task.lrcText = lrcText;
+                task.formats = opts.formats;
+                task.embedMp3 = opts.embedUslt || opts.embedSylt;
+                task.embedUslt = opts.embedUslt;
+                task.embedSylt = opts.embedSylt;
+                task.backup = opts.backup;
+                task.embedResult = embedResult;
+                task.message = embedFailed ? "歌词已导出，但 MP3 内嵌失败" : "完成";
+                task.state = TaskModel.STATE_DONE;
+                task.progress = 100;
+                task.error = "";
+            }
+            AppLog.info("service", "任务 #" + task.id + " 完成: " + task.displayName);
+            AppLog.syncToDownload(this);
+        } finally {
+            // 播放使用 source 文件；标准 WAV 仅供推理。
+            if (wav.exists() && !wav.delete()) Log.w(TAG, "Unable to delete temporary WAV");
+            if (cancelRequested && !TaskModel.STATE_DONE.equals(task.state) && source.exists() && !source.delete())
+                Log.w(TAG, "Unable to delete cancelled input copy");
         }
-        AppLog.info("service", "任务 #" + task.id + " 完成: " + task.displayName);
-        AppLog.syncToDownload(this);
-        task.message = "完成";
-        task.state = TaskModel.STATE_DONE;
-        task.progress = 100;
-        task.error = "";
     }
 
     private void setProgress(TaskModel task, int progress, String message) {
+        final String status = message == null ? "" : message;
+        final int shownProgress;
         synchronized (task.lock) {
-            task.progress = progress;
-            task.message = message == null ? "" : message;
+            shownProgress = Math.max(task.progress, Math.min(99, progress));
+            if (task.progress == shownProgress && status.equals(task.message)) return;
+            task.progress = shownProgress;
+            task.message = status;
         }
-        persist();
+        // 进度仅供 UI；持久化在阶段状态转换时执行。
         broadcastFromService();
-        updateNotification(task.displayName + " · " + progress + "% · " + task.message);
+        updateNotification(task.displayName + " · " + shownProgress + "% · " + status);
     }
 
     private void fail(TaskModel task, String error) {

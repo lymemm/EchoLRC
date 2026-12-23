@@ -49,7 +49,8 @@ void normalizeSegments(std::vector<Segment> &segments, double audioDuration = 0.
 std::vector<Segment> splitLongSegments(const std::vector<Segment> &segments, std::size_t maxChars);
 
 std::string trim(const std::string &text);
-bool writeTextFile(const std::string &path, const std::string &content, std::string *error = nullptr);
+bool writeTextFile(const std::string &path, const std::string &content, std::string *error = nullptr,
+                   bool overwrite = true);
 std::string readTextFile(const std::string &path, bool *ok = nullptr);
 
 // ---------------------------------------------------------------- 模型与引擎
@@ -214,11 +215,13 @@ struct ExportOptions {
     bool backup = true;
     std::string baseName;                       // 空则使用音频文件主名
     LrcMetadata metadata;
+    bool overwrite = false;  // false: 旧文件保留原名，新产物使用编号
 };
 struct ExportResult {
     std::vector<std::string> files;
     bool ok = false;
     std::string error;
+    std::string warning;
 };
 std::string escapeVtt(const std::string &text);
 ExportResult exportOutputs(const std::string &audioPath, const std::vector<Segment> &segments,

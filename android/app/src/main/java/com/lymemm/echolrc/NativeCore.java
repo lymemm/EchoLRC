@@ -9,6 +9,10 @@ public final class NativeCore {
         void onProgress(int percent, String message);
     }
 
+    public interface CancelListener {
+        boolean isCancelled();
+    }
+
     static {
         System.loadLibrary("ffmpeg");
         // 内置 sherpa-onnx 引擎：先加载共享 C++ 运行时与依赖，再加载 C API（libasrcore 通过 dlopen 使用）
@@ -34,6 +38,10 @@ public final class NativeCore {
     public static native String transcribeWavV2(String wavPath, String modelPath, String engine, String language,
                                                 int threads, boolean useGpu, int maxChars,
                                                 double offset, ProgressListener listener);
+
+    public static native String transcribeWavCancellable(String wavPath, String modelPath, String engine, String language,
+                                                        int threads, boolean useGpu, int maxChars, double offset,
+                                                        ProgressListener listener, CancelListener cancellation);
 
     /** 把 LRC 文本转换为其他格式文件，返回 {ok, files[], error}。 */
     public static native String exportFormats(String lrcText, String audioName, String outDir,

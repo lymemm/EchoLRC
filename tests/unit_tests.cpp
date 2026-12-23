@@ -1,7 +1,15 @@
 ﻿// EchoLRC 核心单元测试（无第三方测试框架，返回非零表示失败）
 #include "echolrc/echolrc.h"
+#include "core/file_transaction.h"
+#include "core/standard_wav.h"
+#include "task_queue.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <fstream>
+#include <mutex>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -255,34 +263,149 @@ void testModels() {
 }
 
 void testExport() {
-    fs::path dir = fs::current_path() / "test-tmp-export";
-    fs::create_directories(dir);
-    fs::path wav = dir / "sample.wav";
-    writeTextFile(wav.u8string(), "fake audio");
+    std::error_code ec;
+    detail::ScratchDirectory tmp;
+    CHECK(tmp.create(fs::current_path(), ec));
+    if (tmp.path.empty()) return;
+    const auto wav = tmp.path / "sample.wav";
+    const auto out = tmp.path / fs::u8path("歌词 导出 🎵");
     ExportOptions eo;
-    eo.outputDir = (dir / "out").u8string();
+    eo.outputDir = out.u8string();
     eo.formats = {"lrc", "srt", "vtt", "txt"};
     eo.metadata.title = "测试歌曲";
-    auto r = exportOutputs(wav.u8string(), sample(), eo);
-    CHECK(r.ok);
-    CHECK(r.files.size() == 4);
-    for (const auto &f : r.files) CHECK(fs::exists(fs::u8path(f)));
-    bool ok = false;
-    std::string lrc = readTextFile((fs::path(eo.outputDir) / "sample.lrc").u8string(), &ok);
-    CHECK(ok);
-    CHECK(lrc.find("[ti:测试歌曲]") != std::string::npos);
-    CHECK(lrc.find("今天天氣很好") != std::string::npos);
-    CHECK(toTxt(sample()).substr(0, 3) == "\xEF\xBB\xBF");  // TXT 带 UTF-8 BOM，便于 Windows 记事本
+    const auto original = out / "sample.lrc";
+    CHECK(writeTextFile(original.u8string(), "手工校对"));
+    CHECK(!writeTextFile(original.u8string(), "不能替换", nullptr, false));
+    const auto first = exportOutputs(wav.u8string(), sample(), eo);
+    CHECK(first.ok && first.files.size() == 4);
+    CHECK(readTextFile(original.u8string()) == "手工校对");
+    CHECK(readTextFile((out / "sample (2).lrc").u8string()).find("[ti:测试歌曲]") != std::string::npos);
+    CHECK(fs::exists(out / "sample (2).srt"));
 
-    // 非 MP3 要求内嵌歌词应报错
-    ExportOptions embedOpts = eo;
-    embedOpts.embedMp3 = true;
-    auto bad = exportOutputs(wav.u8string(), sample(), embedOpts);
-    CHECK(!bad.ok);
-    CHECK(bad.error.find("MP3") != std::string::npos);
+    const auto second = exportOutputs((tmp.path / "sample.flac").u8string(), sample(), eo);
+    CHECK(second.ok && fs::exists(out / "sample (3).lrc"));
+    CHECK(readTextFile(original.u8string()) == "手工校对");
 
+    eo.overwrite = true;
+    eo.embedMp3 = true;
+    const auto explicitOverwrite = exportOutputs(wav.u8string(), sample(), eo);
+    CHECK(explicitOverwrite.ok && explicitOverwrite.warning.find("MP3") != std::string::npos);
+    CHECK(readTextFile(original.u8string()).find("今天天氣很好") != std::string::npos);
+    CHECK(toTxt(sample()).substr(0, 3) == "\xEF\xBB\xBF");
+    CHECK(!writeTextFile(out.u8string(), "目录不得被替换"));
+    CHECK(fs::is_directory(out));
+}
+
+void testMp3Commit() {
+    if (!diagnostics().taglibEnabled) return;
     std::error_code ec;
-    fs::remove_all(dir, ec);
+    detail::ScratchDirectory tmp;
+    CHECK(tmp.create(fs::current_path(), ec));
+    if (tmp.path.empty()) return;
+    const auto mp3 = (tmp.path / fs::u8path("歌曲 🎵.mp3")).u8string();
+    fs::copy_file(fs::u8path(ECHOLRC_TEST_FIXTURES) / "speech-zh.mp3", fs::u8path(mp3), ec);
+    CHECK(!ec);
+    if (ec) return;
+    const auto original = readTextFile(mp3);
+    CHECK(!original.empty());
+    std::string error;
+    const auto initial = readMp3Lyrics(mp3, &error);
+    CHECK(writeMp3Lyrics(mp3, sample(), {}, true, &error, true, false));
+    auto tagged = readMp3Lyrics(mp3, &error);
+    CHECK(tagged.hasUslt && tagged.hasSylt == initial.hasSylt);
+    CHECK(tagged.syltSegments.size() == initial.syltSegments.size());
+    if (!initial.syltSegments.empty() && !tagged.syltSegments.empty())
+        CHECK(tagged.syltSegments[0].text == initial.syltSegments[0].text);
+    const auto text = tagged.usltText;
+    CHECK(readTextFile(mp3 + ".bak") == original);
+    CHECK(writeMp3Lyrics(mp3, sample(), {}, false, &error, false, true));
+    tagged = readMp3Lyrics(mp3, &error);
+    CHECK(tagged.hasSylt && tagged.syltSegments.size() == sample().size());
+    CHECK(tagged.hasUslt && tagged.usltText == text);
+
+    // 内含 NUL 的 SYLT 文本无法以 NUL 结尾的帧字段无损回读。
+    const auto beforeFailure = readTextFile(mp3);
+    CHECK(!writeMp3Lyrics(mp3, {{0, 1, std::string("left\0right", 10)}}, {}, true, &error, false, true));
+    CHECK(readTextFile(mp3) == beforeFailure);
+    CHECK(!fs::exists(fs::u8path(mp3 + ".bak2")));
+    CHECK(!error.empty());
+}
+
+void testQueuePauseAndResume() {
+    std::error_code ec;
+    detail::ScratchDirectory tmp;
+    CHECK(tmp.create(fs::current_path(), ec));
+    if (tmp.path.empty()) return;
+    const auto audio = (tmp.path / "queued.wav").u8string();
+    CHECK(writeTextFile(audio, "fixture"));
+    TaskQueue queue;
+    QueueOptions options;
+    options.ffmpegPath = (tmp.path / "no-ffmpeg").u8string();
+    queue.setOptions(options);
+    std::mutex doneMutex;
+    std::condition_variable done;
+    bool finished = false;
+    std::atomic<unsigned> notified{0};
+    queue.setListener([&](const QueueSnapshot &snapshot) {
+        (void)queue.snapshot();  // 回调可以读队列，不能在队列锁内执行
+        ++notified;
+        if (snapshot.failed == 1) {
+            std::lock_guard<std::mutex> lock(doneMutex);
+            finished = true;
+            done.notify_all();
+        }
+    });
+    queue.pause();
+    CHECK(queue.addFile(audio));
+    queue.start();
+    const auto paused = queue.snapshot();
+    CHECK(paused.paused && paused.pending == 1 && paused.active == 0);
+    if (paused.tasks.size() == 1) {
+        const auto id = paused.tasks[0].id;
+        queue.cancelAll();
+        CHECK(queue.snapshot().tasks[0].state == TaskState::Cancelled);
+        CHECK(queue.retryTask(id));
+        CHECK(queue.snapshot().pending == 1);
+    }
+    queue.resume();
+    {
+        std::unique_lock<std::mutex> lock(doneMutex);
+        CHECK(done.wait_for(lock, std::chrono::seconds(10), [&] { return finished; }));
+    }
+    CHECK(notified.load() > 2);
+    queue.setListener({});
+    queue.clear();
+    CHECK(queue.snapshot().total == 0);
+}
+
+void testStandardWavRanges() {
+    std::error_code ec;
+    detail::ScratchDirectory tmp;
+    CHECK(tmp.create(fs::current_path(), ec));
+    if (tmp.path.empty()) return;
+    const auto audio = tmp.path / "long.wav";
+    constexpr unsigned boundary = 16000 * 300;
+    constexpr unsigned frames = boundary + 2;
+    std::ofstream f(audio, std::ios::binary);
+    auto writeInteger = [&](unsigned value, unsigned bytes) {
+        for (unsigned i = 0; i < bytes; ++i) f.put(static_cast<char>((value >> (8 * i)) & 255));
+    };
+    f.write("RIFF", 4); writeInteger(46 + 2 * frames, 4); f.write("WAVEfmt ", 8);
+    writeInteger(16, 4); writeInteger(1, 2); writeInteger(1, 2);
+    writeInteger(16000, 4); writeInteger(32000, 4); writeInteger(2, 2); writeInteger(16, 2);
+    f.write("JUNK", 4); writeInteger(1, 4); f.put('x'); f.put(0);  // 奇数长度 chunk 有一个填充字节
+    f.write("data", 4); writeInteger(frames * 2, 4);
+    f.seekp(54 + 2 * (boundary - 1));
+    writeInteger(16384, 2); writeInteger(32768, 2); writeInteger(0, 2);
+    f.close();
+    detail::StandardWav wav(audio.u8string());
+    CHECK(wav.frameCount() == frames);
+    std::vector<float> data;
+    CHECK(wav.readFrames(boundary - 1, 1, data));
+    CHECK(data == std::vector<float>{0.5f});
+    CHECK(wav.readFrames(boundary, 2, data));
+    CHECK(data.size() == 2 && data[0] == -1.0f && data[1] == 0.0f);
+    CHECK(!wav.readFrames(boundary, 3, data));
 }
 
 void testDiagnostics() {
@@ -302,6 +425,9 @@ int main() {
     testEditing();
     testModels();
     testExport();
+    testMp3Commit();
+    testQueuePauseAndResume();
+    testStandardWavRanges();
     testDiagnostics();
     if (g_failures == 0) {
         std::cout << "全部单元测试通过\n";

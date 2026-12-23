@@ -464,8 +464,8 @@ DeviceRecommendation recommendForDevice() {
 
 std::string defaultConfigPath() {
 #ifdef _WIN32
-    const char *appdata = std::getenv("APPDATA");
-    fs::path base = (appdata && *appdata) ? fs::u8path(appdata) / "EchoLRC" : fs::current_path() / ".echolrc";
+    const wchar_t *appdata = _wgetenv(L"APPDATA");
+    fs::path base = (appdata && *appdata) ? fs::path(appdata) / "EchoLRC" : fs::current_path() / ".echolrc";
 #elif defined(__ANDROID__)
     fs::path base = fs::temp_directory_path() / "echolrc";  // Android 由 Java 层传入私有目录
 #else

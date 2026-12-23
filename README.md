@@ -146,7 +146,8 @@ echolrc --version
 | `--engine <id>` | `whisper.cpp` (built in), `sherpa-onnx` (built in), `faster-whisper` (built-in embedded Python/CTranslate2 runtime) |
 | `--language <lang>` | `zh`, `en`, `yue`, `ja`, `ko`, … or `auto` |
 | `--formats <list>` | `lrc,srt,vtt,txt` or `all` (default: all four) |
-| `--out <dir>` | output directory (default: next to the audio) |
+| `--out <dir>` | output directory (default: next to the audio); `batch` preserves input subdirectories |
+| `--overwrite` | explicitly replace existing text outputs; otherwise a shared numbered suffix preserves them |
 | `--embed` | also embed lyrics into MP3 (auto `.bak` backup) |
 | `--no-backup` | skip the `.bak` copy when writing MP3 tags |
 | `--offset <seconds>` | global timeline shift (may be negative) |
@@ -174,6 +175,8 @@ echolrc lrc lyrics/song.lrc --out lyrics/subs --formats srt,vtt,txt
 echolrc embed "song.mp3" lyrics/song.lrc
 echolrc inspect "song.mp3"
 ```
+
+When MP3 embedding is enabled, non-MP3 inputs still export lyrics and subtitles and report that tagging was skipped. MP3 tags are edited and read back on a temporary copy before the original is replaced. The desktop Pause button pauses after the current task. On Android, Cancel now requests interruption of the current copy, decode, or inference; a task is not marked complete before its outputs are written.
 
 Config file: `%APPDATA%\EchoLRC\config.json` on Windows, `$XDG_CONFIG_HOME/echolrc/config.json` or `~/.config/echolrc/config.json` on Linux. Example: `echolrc config set threads=8 embedMp3=true language=zh formats=lrc,srt`. Model lookup order: next to the executable (`models/`), `resources/models/`, share directory, current directory, config directory.
 
