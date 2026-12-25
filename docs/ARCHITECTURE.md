@@ -114,7 +114,7 @@
 
 ## 8. 桌面 GUI（`src/gui`）
 
-- 引擎列表（v0.6.1）：whisper.cpp / qwen3-asr / sherpa-onnx / faster-whisper。`qwen3-asr` 由 `src/core/qwen3_asr.cpp` 实现：transcribe.cpp 共享运行时 + Silero VAD（VAD 段为句级边界，段内按标点/字符比例分时），不读取 `useGpu`、`translate`；GPU 仅 whisper.cpp Vulkan。
+- 引擎列表（v0.6.2）：whisper.cpp / qwen3-asr / sherpa-onnx / faster-whisper。`qwen3-asr` 由 `src/core/qwen3_asr.cpp` 实现：transcribe.cpp 共享运行时 + Silero VAD（VAD 段为句级边界，段内按标点/字符比例分时），不读取 `useGpu`、`translate`；GPU 仅 whisper.cpp Vulkan。
 - `MainWindow`：QMainWindow + 六个 QDockWidget 工具窗口（项目/任务队列/识别参数/播放器/时间轴/歌词校对），默认左列项目+队列、右列四块；可停靠/合并标签/浮动，`ui/dockState` 持久化。模型按引擎 family 与「模型分级」过滤；任务队列支持自动识别/失败重试/移除运行中任务。
 - `TimelineView`：自绘 QWidget（QPainter），两条 lane 交错排布字幕块，悬停/点击事件，选中同步表格行；绘刻度尺（根据总时长自适应 1/5/15/60/300 秒步长）。
 - 参数控件（v0.5.1）：引擎/本地模型/模型分级/语言/CPU 线程，格式 LRC/SRT/VTT/TXT、SYLT/USLT 独立内嵌开关、备份/GPU/翻译；降噪/响度归一化已从界面移除；`QListWidget` 任务列表、可编辑 `QTableWidget`、`QMediaPlayer + QAudioOutput` 本地试听。

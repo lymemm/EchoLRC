@@ -125,10 +125,12 @@ QHeaderView { background: $PanelAlt; }
 QHeaderView::section { background: $PanelAlt; color: $TextMuted; border: none; border-bottom: 1px solid $Border; padding: 7px 8px; font-weight: 600; font-size: 12px; }
 QProgressBar { background: $PanelAlt; border: 1px solid $Border; border-radius: 6px; text-align: center; color: $TextMuted; min-height: 16px; max-height: 16px; font-size: 11px; }
 QProgressBar::chunk { border-radius: 5px; background: $Accent; }
-QSlider::groove:horizontal { height: 4px; background: $Border; border-radius: 2px; }
-QSlider::handle:horizontal { background: $Accent; width: 12px; margin: -5px 0; border-radius: 6px; }
+/* v0.6.2 播放器进度条：加粗轨道/加大滑块，命中更舒适；宽度由工具条布局自适应 */
+QSlider::groove:horizontal { height: 6px; background: $Border; border-radius: 3px; }
+QSlider::handle:horizontal { background: $Accent; width: 14px; margin: -4px 0; border-radius: 7px; }
 QSlider::handle:horizontal:hover { background: $AccentHover; }
-QSlider::sub-page:horizontal { background: $Accent; border-radius: 2px; }
+QSlider::handle:horizontal:pressed { background: $AccentHover; }
+QSlider::sub-page:horizontal { background: $Accent; border-radius: 3px; }
 QScrollArea { border: none; background: transparent; }
 QScrollBar:vertical { background: transparent; width: 10px; margin: 0; }
 QScrollBar::handle:vertical { background: $ScrollHandle; border-radius: 4px; min-height: 28px; margin: 2px; }

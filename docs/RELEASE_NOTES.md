@@ -1,3 +1,45 @@
+# EchoLRC v0.6.2 发布说明
+
+发布日期：2026-12-25 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.2）
+
+仅桌面端播放器/首选项改动；识别、导出、模型与 v0.6.1 相同（Qwen3-ASR + Silero VAD 等）。
+
+### 播放器进度条
+
+- `SeekSlider`（`QSlider` 子类）重写鼠标事件：左键点击任意位置即按点击位置定位；按住拖动时持续调用 `player_->setPosition()`，松开完成；拖动期间 `isSliderDown()` 阻止定时 `positionChanged` 覆盖滑块。
+- QSS：轨道 6px（原 4px）、滑块 14px（原 12px），命中区域高度 24px；滑块设为 Expanding 并在工具条里 stretch 4:1（原 3:2）优先占用宽度——窗口越宽进度条越长，窄窗口自动缩短，文件名标签让位。
+- 时钟标签和 `timeline_` 仍由 `onPlayerPosition` 同步更新。
+
+### 左右方向键与长按倍速
+
+- 应用级 `eventFilter` 捕获 `Key_Left` / `Key_Right`（仅主窗口激活、已加载时长>0、且焦点不是 QLineEdit/QAbstractSpinBox/QTextEdit/QPlainTextEdit；首选项等对话框激活时不抢占）。Qt auto-repeat 事件被忽略，长按节奏由自己的 `QTimer` 控制。
+- 短按：`player_->setPosition(position ± seekStepSeconds*1000)`，夹紧到 `[0, duration]`，状态栏显示「快退/快进 N 秒」。
+- 长按：按下启动 450ms `seekHoldTimer_`；若首选项启用长按倍速，则进入倍速状态并每 500ms 触发一次 `seekByDirection(dir, true)`，每次步进 = `seekStepSeconds × longPressSpeedFactor`；状态栏显示「倍速快进/快退 2.00×（每步 10.0 秒）」。松开或窗口失活即停止定时器并显示「已退出倍速快进/快退」。**此处的倍速是快进/快退定位速度的倍数，不改变音频播放速率/音调。**
+- 新设置项（`Config`，JSON 持久化）：`seekStepSeconds` 默认 5（范围 1–120）、`longPressSpeed` 默认 true、`longPressSpeedFactor` 默认 2.0（范围 1.0–8.0）。首选项新增「播放器」分类页：步长 QSpinBox、长按倍速 QCheckBox + QDoubleSpinBox（勾选联动启用），改动即时 `saveConfig`；关闭窗口时调用 `saveCurrentConfig()` 保存全部设置。
+
+### 实测（`echolrc-gui.exe`，Windows Vulkan+Qwen 构建，2026-12-25）
+
+用 ffmpeg 将 `tests/fixtures/speech-zh.mp3` 循环拼为 63.684 秒的 `long.mp3`，通过自动化事件测试（播放→暂停后读 `player_->position()`）：
+
+| 操作 | 结果（ms） | 说明 |
+|---|---:|---|
+| 初始 | 1190 | 时长 63684 |
+| 点击进度条中点 | 31778（slider 499） | 约 50% 定位 |
+| →（默认步长 5s） | 36778 | +5000 |
+| ← | 31778 | −5000 |
+| 按住 → 1300ms（默认 2×） | 56778 | +5s +10s +10s（450ms 后每 500ms 一步） |
+| 松开 | 56778 | 不再变化 |
+| 从 25% 拖到 75% | 48017（slider 754） | 约 75.4%，拖动生效 |
+
+- 自定义配置 `seekStepSeconds=7, longPressSpeedFactor=3.0`：点击中点 31778 → 右 38778（+7000）；按住右 1300ms 到 63684（+7 +21 +21，夹紧时长末尾）；关闭后 config.json 仍为 7 / true / 3.0。
+- 自定义配置 `seekStepSeconds=7, longPressSpeed=false, factor=3.0`：按住右 1300ms 停在 38778（仅首次 7 秒），不进入倍速。
+- 首选项「播放器」页截图验证四个左侧分类与右侧控件正常渲染；主窗口截图验证进度条新样式/拉伸。
+- 以上为代码级/自动事件测试结果；未做人工鼠标拖动长按体验测试。
+
+---
+
 # EchoLRC v0.6.1 发布说明
 
 发布日期：2026-12-25 · 许可：GPL-3.0-or-later

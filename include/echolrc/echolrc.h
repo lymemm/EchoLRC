@@ -10,7 +10,7 @@
 
 namespace echolrc {
 
-inline constexpr const char *kVersion = "0.6.1";
+inline constexpr const char *kVersion = "0.6.2";
 inline constexpr const char *kAppName = "EchoLRC";
 
 // ---------------------------------------------------------------- 基础结构
@@ -126,6 +126,10 @@ struct Config {
     int threads = 0;
     double offsetSeconds = 0.0;
     int maxSegmentChars = 0;
+    // v0.6.2 播放器：左右方向键快退/快进步长（秒）与长按倍速快进/快退（不改音频音调，按倍速连续定位）
+    int seekStepSeconds = 5;
+    bool longPressSpeed = true;
+    double longPressSpeedFactor = 2.0;
     bool logging = false;      // 本地日志，默认关闭；在设置中显式开启后才写入日志文件
     int defaultsRevision = 3;  // 3 = v0.6.0 Qwen3-ASR 默认引擎（仅带 Qwen 运行时的构建）；旧配置自动迁移
 };

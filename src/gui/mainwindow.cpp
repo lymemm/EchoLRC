@@ -9,6 +9,7 @@
 #include "projectpanel.h"
 
 #include <QAbstractItemView>
+#include <QAbstractSpinBox>
 #include <QApplication>
 #include <QCoreApplication>
 #include <QIcon>
@@ -27,6 +28,8 @@
 #include <QDockWidget>
 #include <QEvent>
 #include <QMouseEvent>
+#include <QKeyEvent>
+#include <QStyleOptionSlider>
 #include <QCursor>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -173,6 +176,63 @@ QString diagnosticsTextEn() {
 
 }  // namespace
 
+
+namespace {
+// v0.6.2：播放器进度条——支持点击/拖动即时定位；高度加大的命中区域，宽度随布局伸缩。
+class SeekSlider : public QSlider {
+public:
+    explicit SeekSlider(Qt::Orientation orientation, QWidget *parent = nullptr) : QSlider(orientation, parent) {
+        setCursor(Qt::PointingHandCursor);
+        setMinimumHeight(24);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    }
+    std::function<void(int)> onSeek;
+
+protected:
+    int valueForX(int x) const {
+        QStyleOptionSlider opt;
+        initStyleOption(&opt);
+        const QRect groove = style()->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderGroove, this);
+        const QRect handle = style()->subControlRect(QStyle::CC_Slider, &opt, QStyle::SC_SliderHandle, this);
+        const int span = std::max(1, groove.width() - handle.width());
+        const int pos = std::clamp(x - groove.x() - handle.width() / 2, 0, span);
+        return QStyle::sliderValueFromPosition(minimum(), maximum(), pos, span);
+    }
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton && maximum() > minimum()) {
+            const int v = valueForX(static_cast<int>(e->position().x()));
+            setSliderDown(true);
+            setSliderPosition(v);
+            if (onSeek) onSeek(v);
+            e->accept();
+            return;
+        }
+        QSlider::mousePressEvent(e);
+    }
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (isSliderDown() && (e->buttons() & Qt::LeftButton) && maximum() > minimum()) {
+            const int v = valueForX(static_cast<int>(e->position().x()));
+            setSliderPosition(v);
+            if (onSeek) onSeek(v);
+            e->accept();
+            return;
+        }
+        QSlider::mouseMoveEvent(e);
+    }
+    void mouseReleaseEvent(QMouseEvent *e) override {
+        if (e->button() == Qt::LeftButton && isSliderDown() && maximum() > minimum()) {
+            const int v = valueForX(static_cast<int>(e->position().x()));
+            setSliderPosition(v);
+            setSliderDown(false);
+            if (onSeek) onSeek(v);
+            e->accept();
+            return;
+        }
+        QSlider::mouseReleaseEvent(e);
+    }
+};
+}  // namespace
+
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     setWindowTitle(ui::tr("EchoLRC · 离线音频转文字与歌词生成"));
     setWindowIcon(makeAppIcon());
@@ -203,6 +263,24 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     audioOutput_ = std::make_unique<QAudioOutput>(this);
     player_->setAudioOutput(audioOutput_.get());
     audioOutput_->setVolume(0.8f);
+
+    // v0.6.2：左右方向键快退/快进；长按按倍速连续快进/快退（选项与倍速在首选项）。
+    seekHoldTimer_ = new QTimer(this);
+    seekHoldTimer_->setSingleShot(true);
+    seekHoldTimer_->setInterval(450);
+    seekRepeatTimer_ = new QTimer(this);
+    seekRepeatTimer_->setInterval(500);
+    connect(seekHoldTimer_, &QTimer::timeout, this, [this]() {
+        if (seekKeyDirection_ == 0 || !longPressSpeedCheck_ || !longPressSpeedCheck_->isChecked()) return;
+        seekKeyAccelerating_ = true;
+        seekByDirection(seekKeyDirection_, true);
+        if (seekRepeatTimer_) seekRepeatTimer_->start();
+    });
+    connect(seekRepeatTimer_, &QTimer::timeout, this, [this]() {
+        if (seekKeyDirection_ == 0) { if (seekRepeatTimer_) seekRepeatTimer_->stop(); return; }
+        seekByDirection(seekKeyDirection_, true);
+    });
+    qApp->installEventFilter(this);
 
     {
         const Config startupCfg = loadConfig(defaultConfigPath());
@@ -659,9 +737,50 @@ void MainWindow::buildUi() {
     advancedPageLay->setSpacing(8);
     advancedPageLay->addWidget(advFlowHost);
     advancedPageLay->addStretch(1);
+    auto *playerPage = new QWidget();
+    auto *playerPageLay = new QGridLayout(playerPage);
+    playerPageLay->setContentsMargins(0, 0, 0, 0);
+    playerPageLay->setHorizontalSpacing(10);
+    playerPageLay->setVerticalSpacing(10);
+    auto *seekLabel = makeFieldLabel(ui::tr("快进/快退步长"));
+    seekStepSpin_ = new QSpinBox();
+    seekStepSpin_->setRange(1, 120);
+    seekStepSpin_->setValue(5);
+    seekStepSpin_->setSuffix(ui::tr(" 秒"));
+    seekStepSpin_->setMinimumWidth(110);
+    seekStepSpin_->setToolTip(ui::tr("播放时按一次 ←/→ 快退/快进的秒数"));
+    longPressSpeedCheck_ = new AppCheckBox(ui::tr("长按方向键倍速连续快进/快退"));
+    longPressSpeedCheck_->setChecked(true);
+    longPressSpeedCheck_->setToolTip(ui::tr("按住 ←/→ 约 0.45 秒后，按倍速连续定位（不改变音频音调）"));
+    auto *speedLabel = makeFieldLabel(ui::tr("长按倍速"));
+    longPressSpeedSpin_ = new QDoubleSpinBox();
+    longPressSpeedSpin_->setRange(1.0, 8.0);
+    longPressSpeedSpin_->setDecimals(2);
+    longPressSpeedSpin_->setSingleStep(0.25);
+    longPressSpeedSpin_->setValue(2.0);
+    longPressSpeedSpin_->setSuffix(QStringLiteral(" ×"));
+    longPressSpeedSpin_->setMinimumWidth(110);
+    longPressSpeedSpin_->setToolTip(ui::tr("长按时每一步的定位距离 = 快进/快退步长 × 倍速，每 0.5 秒重复"));
+    auto *playerHint = new QLabel(ui::tr("播放时按 ←/→ 快退/快进；按住约 0.45 秒后按「长按倍速」连续快进/快退。输入框聚焦时方向键仍用于移动光标。"));
+    playerHint->setObjectName("muted");
+    playerHint->setWordWrap(true);
+    playerPageLay->addWidget(seekLabel, 0, 0);
+    playerPageLay->addWidget(seekStepSpin_, 0, 1);
+    playerPageLay->addWidget(longPressSpeedCheck_, 1, 0, 1, 2);
+    playerPageLay->addWidget(speedLabel, 2, 0);
+    playerPageLay->addWidget(longPressSpeedSpin_, 2, 1);
+    playerPageLay->addWidget(playerHint, 3, 0, 1, 2);
+    playerPageLay->setColumnStretch(2, 1);
+    playerPageLay->setRowStretch(4, 1);
+    connect(longPressSpeedCheck_, &QCheckBox::toggled, longPressSpeedSpin_, &QWidget::setEnabled);
+    connect(seekStepSpin_, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int) { savePlayerSettings(); });
+    connect(longPressSpeedCheck_, &QCheckBox::toggled, this, [this](bool) { savePlayerSettings(); });
+    connect(longPressSpeedSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { savePlayerSettings(); });
+
     prefsPages_ = new QStackedWidget();
     prefsPages_->addWidget(recognizePage);
     prefsPages_->addWidget(outputPage);
+    prefsPages_->addWidget(playerPage);
     prefsPages_->addWidget(advancedPage);
     settingsBodyLay->addWidget(prefsPages_, 1);
 
@@ -681,7 +800,7 @@ void MainWindow::buildUi() {
     prefsCategoryList_ = new QListWidget(prefsDialog_);
     prefsCategoryList_->setObjectName("prefsCategoryList");
     prefsCategoryList_->setFixedWidth(140);
-    prefsCategoryList_->addItems({ui::tr("识别"), ui::tr("导出与内嵌"), ui::tr("高级")});
+    prefsCategoryList_->addItems({ui::tr("识别"), ui::tr("导出与内嵌"), ui::tr("播放器"), ui::tr("高级")});
     connect(prefsCategoryList_, &QListWidget::currentRowChanged, this, [this](int row) {
         if (prefsPages_ && row >= 0) prefsPages_->setCurrentIndex(row);
     });
@@ -708,20 +827,28 @@ void MainWindow::buildUi() {
     nowPlayingLabel_->setMinimumWidth(40);
     nowPlayingLabel_->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
     nowPlayingLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    positionSlider_ = new QSlider(Qt::Horizontal);
+    auto *seekSlider = new SeekSlider(Qt::Horizontal);
+    positionSlider_ = seekSlider;
+    positionSlider_->setObjectName("positionSlider");
     positionSlider_->setRange(0, 1000);
-    positionSlider_->setMinimumWidth(50);
-    positionSlider_->setToolTip(ui::tr("拖动可跳转试听位置"));
-    connect(positionSlider_, &QSlider::sliderReleased, this, [this]() {
-        if (player_->duration() > 0) player_->setPosition(static_cast<qint64>(positionSlider_->value()) * player_->duration() / 1000);
-    });
+    positionSlider_->setSingleStep(10);
+    positionSlider_->setPageStep(50);
+    positionSlider_->setMinimumWidth(80);
+    positionSlider_->setMinimumHeight(24);
+    positionSlider_->setFocusPolicy(Qt::NoFocus);
+    positionSlider_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    positionSlider_->setToolTip(ui::tr("点击或拖动跳转播放位置；←/→ 快退/快进（步长与长按倍速可在「设置 → 首选项 → 播放器」调整）"));
+    seekSlider->onSeek = [this](int value) {
+        if (player_ && player_->duration() > 0)
+            player_->setPosition(static_cast<qint64>(value) * player_->duration() / 1000);
+    };
     auto *clockLabel = new QLabel(QStringLiteral("00:00 / 00:00"));
     clockLabel->setObjectName("clockLabel");
     clockLabel->setMinimumWidth(90);
     clockLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
     trLay->addWidget(playButton_);
-    trLay->addWidget(nowPlayingLabel_, 2);
-    trLay->addWidget(positionSlider_, 3);
+    trLay->addWidget(nowPlayingLabel_, 1);
+    trLay->addWidget(positionSlider_, 4);
     trLay->addWidget(clockLabel);
     dockTransport_ = makeDock(ui::tr("播放器"), QStringLiteral("dockTransport"), transport, 3);
     dockTransport_->setMinimumWidth(210);
@@ -902,8 +1029,87 @@ bool MainWindow::eventFilter(QObject *watched, QEvent *event) {
         const int cols = settingsBody_->width() < 470 ? 2 : 4;
         if (cols != settingsFormCols_) relayoutSettingsForm();
     }
+    // v0.6.2：窗口激活时左右方向键快退/快进（文本输入控件聚焦时不抢占，仍用于移动光标）。
+    if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
+        if (handlePlayerSeekKey(static_cast<QKeyEvent *>(event))) return true;
+    }
+    if (watched == this && event->type() == QEvent::WindowDeactivate) {
+        seekKeyDirection_ = 0;
+        stopSeekKeyHold();
+    }
     return QMainWindow::eventFilter(watched, event);
 }
+
+bool MainWindow::handlePlayerSeekKey(QKeyEvent *event) {
+    if (!event) return false;
+    const int key = event->key();
+    if (key != Qt::Key_Left && key != Qt::Key_Right) return false;
+    const bool press = event->type() == QEvent::KeyPress;
+    const bool release = event->type() == QEvent::KeyRelease;
+    if (!press && !release) return false;
+    if (press && (event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::MetaModifier))) return false;
+    // 仅在主窗口激活时生效；首选项/模型下载等对话框打开时不抢占方向键。
+    if (QWidget *active = QApplication::activeWindow(); active && active != this) return false;
+    if (!player_ || player_->duration() <= 0) {
+        if (release) { seekKeyDirection_ = 0; stopSeekKeyHold(); }
+        return false;
+    }
+    const QWidget *fw = QApplication::focusWidget();
+    if (fw && fw != this && (qobject_cast<const QLineEdit *>(fw) || qobject_cast<const QAbstractSpinBox *>(fw) ||
+                             fw->inherits("QTextEdit") || fw->inherits("QPlainTextEdit"))) {
+        if (release) { seekKeyDirection_ = 0; stopSeekKeyHold(); }
+        return false;
+    }
+    const int direction = (key == Qt::Key_Right) ? 1 : -1;
+    if (release) {
+        // 长按结束（忽略 Qt 的 auto-repeat 释放事件）
+        if (!event->isAutoRepeat() && seekKeyDirection_ == direction) {
+            seekKeyDirection_ = 0;
+            stopSeekKeyHold();
+        }
+        return true;
+    }
+    if (event->isAutoRepeat()) return true;  // 自己控制长按节奏，避免系统重复过快
+    if (seekKeyDirection_ != 0) return true;  // 已按着一个方向键
+    seekKeyDirection_ = direction;
+    seekKeyAccelerating_ = false;
+    seekByDirection(direction, false);
+    if (seekHoldTimer_) seekHoldTimer_->start();
+    return true;
+}
+
+void MainWindow::seekByDirection(int direction, bool accelerated) {
+    if (!player_ || player_->duration() <= 0) return;
+    const int step = seekStepSpin_ ? seekStepSpin_->value() : 5;
+    const double mult = accelerated && longPressSpeedSpin_ ? longPressSpeedSpin_->value() : 1.0;
+    const double seconds = static_cast<double>(step) * mult;
+    const qint64 target = std::clamp(static_cast<qint64>(player_->position() + static_cast<qint64>(direction * seconds * 1000.0)),
+                                       static_cast<qint64>(0), player_->duration());
+    player_->setPosition(target);
+    if (accelerated)
+        statusBar()->showMessage((direction > 0 ? ui::tr("倍速快进 %1×（每步 %2 秒）") : ui::tr("倍速快退 %1×（每步 %2 秒）"))
+                                     .arg(mult, 0, 'f', 2).arg(seconds, 0, 'f', 1), 1800);
+    else
+        statusBar()->showMessage((direction > 0 ? ui::tr("快进 %1 秒") : ui::tr("快退 %1 秒")).arg(step), 1500);
+}
+
+void MainWindow::stopSeekKeyHold() {
+    if (seekHoldTimer_) seekHoldTimer_->stop();
+    if (seekRepeatTimer_) seekRepeatTimer_->stop();
+    if (seekKeyAccelerating_) {
+        seekKeyAccelerating_ = false;
+        statusBar()->showMessage(ui::tr("已退出倍速快进/快退"), 1500);
+    }
+}
+
+void MainWindow::savePlayerSettings() {
+    Config cfg = loadConfig(defaultConfigPath());
+    if (seekStepSpin_) cfg.seekStepSeconds = seekStepSpin_->value();
+    if (longPressSpeedCheck_) cfg.longPressSpeed = longPressSpeedCheck_->isChecked();
+    if (longPressSpeedSpin_) cfg.longPressSpeedFactor = longPressSpeedSpin_->value();
+    saveConfig(defaultConfigPath(), cfg);
+}
+
 
 void MainWindow::applyDefaultDockLayout() {
     if (docks_.isEmpty()) return;
@@ -1109,6 +1315,9 @@ void MainWindow::applyConfigToUi() {
     if (idx >= 0) engineCombo_->setCurrentIndex(idx);
     languageCombo_->setCurrentText(QString::fromStdString(cfg.language.empty() ? "auto" : cfg.language));
     threadsSpin_->setValue(cfg.threads);
+    if (seekStepSpin_) seekStepSpin_->setValue(cfg.seekStepSeconds);
+    if (longPressSpeedCheck_) longPressSpeedCheck_->setChecked(cfg.longPressSpeed);
+    if (longPressSpeedSpin_) longPressSpeedSpin_->setValue(cfg.longPressSpeedFactor);
     fmtLrc_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "lrc") != cfg.formats.end());
     fmtSrt_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "srt") != cfg.formats.end());
     fmtVtt_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "vtt") != cfg.formats.end());
@@ -1405,6 +1614,7 @@ void MainWindow::rebuildUiForLanguage() {
     offsetSpin_ = nullptr; fmtLrc_ = nullptr; fmtSrt_ = nullptr; fmtVtt_ = nullptr; fmtTxt_ = nullptr;
     embedSyltCheck_ = nullptr; embedUsltCheck_ = nullptr; backupCheck_ = nullptr;
     gpuCheck_ = nullptr; translateCheck_ = nullptr;
+    seekStepSpin_ = nullptr; longPressSpeedCheck_ = nullptr; longPressSpeedSpin_ = nullptr;
     timeline_ = nullptr; segmentTable_ = nullptr; editorTitle_ = nullptr; editorMeta_ = nullptr;
     detailLabel_ = nullptr; engineHint_ = nullptr; recommendLabel_ = nullptr; queueSummary_ = nullptr;
     currentTaskId_ = 0; lastSnapshot_ = QueueSnapshot{};
@@ -1417,6 +1627,9 @@ void MainWindow::rebuildUiForLanguage() {
         if (idx >= 0) engineCombo_->setCurrentIndex(idx);
         languageCombo_->setCurrentText(QString::fromStdString(cfg.language.empty() ? "auto" : cfg.language));
         threadsSpin_->setValue(cfg.threads);
+    if (seekStepSpin_) seekStepSpin_->setValue(cfg.seekStepSeconds);
+    if (longPressSpeedCheck_) longPressSpeedCheck_->setChecked(cfg.longPressSpeed);
+    if (longPressSpeedSpin_) longPressSpeedSpin_->setValue(cfg.longPressSpeedFactor);
         fmtLrc_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "lrc") != cfg.formats.end());
         fmtSrt_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "srt") != cfg.formats.end());
         fmtVtt_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "vtt") != cfg.formats.end());
@@ -2459,6 +2672,78 @@ void MainWindow::prepareScreenshotForTest() {
     if (const int pauseMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_PAUSE_MS"); pauseMs > 0) {
         QTimer::singleShot(pauseMs, this, [this]() { onPauseResume(); });
     }
+    if (const int prefsTestMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_PREFS_MS"); prefsTestMs > 0) {
+        QTimer::singleShot(prefsTestMs, this, [this]() {
+            onPreferences();
+            if (prefsCategoryList_) prefsCategoryList_->setCurrentRow(2);
+            const QString shot = qEnvironmentVariable("ECHOLRC_UI_TEST_PREFS_SHOT");
+            if (!shot.isEmpty() && prefsDialog_) prefsDialog_->grab().save(shot);
+        });
+    }
+    // v0.6.2 自动化回归：选中匹配的音频→播放→暂停后测试进度条点击、→/← 步长、长按倍速连续定位（仅环境变量开启）
+    if (const int seekTestMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_SEEK_MS"); seekTestMs > 0) {
+        const QString seekOut = qEnvironmentVariable("ECHOLRC_UI_TEST_SEEK_OUT");
+        auto dumpSeek = [this, seekOut](const QString &tag) {
+            if (seekOut.isEmpty() || !player_ || !positionSlider_) return;
+            QFile f(seekOut);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) return;
+            QTextStream ts(&f);
+            ts << tag << " pos=" << player_->position() << " dur=" << player_->duration()
+               << " slider=" << positionSlider_->value() << " rate=" << player_->playbackRate()
+               << " state=" << int(player_->playbackState()) << " err=" << player_->errorString() << "\n";
+        };
+        QTimer::singleShot(seekTestMs, this, [this, dumpSeek]() {
+            const QString match = qEnvironmentVariable("ECHOLRC_UI_TEST_SEEK_MATCH", "long.mp3");
+            const auto snap = queue_.snapshot();
+            for (const auto &t : snap.tasks) {
+                const QString fn = QString::fromStdString(fs::u8path(t.inputPath).filename().u8string());
+                if (fn.contains(match)) { currentTaskId_ = t.id; loadTaskIntoEditor(t.id); break; }
+            }
+            if (currentTaskId_ == 0) { dumpSeek(QStringLiteral("no_task")); return; }
+            onPlayPause();
+            QTimer::singleShot(1200, this, [this, dumpSeek]() {
+                if (!player_ || player_->duration() <= 0 || !positionSlider_) { dumpSeek(QStringLiteral("no_duration")); return; }
+                player_->pause();
+                dumpSeek(QStringLiteral("initial"));
+                const QPointF c(positionSlider_->width() / 2.0, positionSlider_->height() / 2.0);
+                QMouseEvent press(QEvent::MouseButtonPress, c, positionSlider_->mapToGlobal(c.toPoint()), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(positionSlider_, &press);
+                QMouseEvent release(QEvent::MouseButtonRelease, c, positionSlider_->mapToGlobal(c.toPoint()), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                QApplication::sendEvent(positionSlider_, &release);
+                QTimer::singleShot(500, this, [this, dumpSeek]() {
+                    dumpSeek(QStringLiteral("after_click_center"));
+                    QKeyEvent rp(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier); QApplication::sendEvent(this, &rp);
+                    QKeyEvent rr(QEvent::KeyRelease, Qt::Key_Right, Qt::NoModifier); QApplication::sendEvent(this, &rr);
+                    QTimer::singleShot(400, this, [this, dumpSeek]() {
+                        dumpSeek(QStringLiteral("after_right"));
+                        QKeyEvent lp(QEvent::KeyPress, Qt::Key_Left, Qt::NoModifier); QApplication::sendEvent(this, &lp);
+                        QKeyEvent lr(QEvent::KeyRelease, Qt::Key_Left, Qt::NoModifier); QApplication::sendEvent(this, &lr);
+                        QTimer::singleShot(400, this, [this, dumpSeek]() {
+                            dumpSeek(QStringLiteral("after_left"));
+                            QKeyEvent hp(QEvent::KeyPress, Qt::Key_Right, Qt::NoModifier); QApplication::sendEvent(this, &hp);
+                            QTimer::singleShot(1300, this, [this, dumpSeek]() {
+                                dumpSeek(QStringLiteral("holding_right_1300ms"));
+                                QKeyEvent hr(QEvent::KeyRelease, Qt::Key_Right, Qt::NoModifier); QApplication::sendEvent(this, &hr);
+                                QTimer::singleShot(300, this, [this, dumpSeek]() {
+                                    dumpSeek(QStringLiteral("released"));
+                                    // 拖动进度条：从 25% 拖到 75%，松开后位置应约为 75%
+                                    const qreal w = positionSlider_->width(), h = positionSlider_->height();
+                                    const QPointF p1(w * 0.25, h / 2.0), p2(w * 0.75, h / 2.0);
+                                    QMouseEvent dp(QEvent::MouseButtonPress, p1, positionSlider_->mapToGlobal(p1.toPoint()), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                                    QApplication::sendEvent(positionSlider_, &dp);
+                                    QMouseEvent dm(QEvent::MouseMove, p2, positionSlider_->mapToGlobal(p2.toPoint()), Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+                                    QApplication::sendEvent(positionSlider_, &dm);
+                                    QMouseEvent dr(QEvent::MouseButtonRelease, p2, positionSlider_->mapToGlobal(p2.toPoint()), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+                                    QApplication::sendEvent(positionSlider_, &dr);
+                                    QTimer::singleShot(500, this, [this, dumpSeek]() { dumpSeek(QStringLiteral("after_drag_25_to_75")); });
+                                });
+                            });
+                        });
+                    });
+                });
+            });
+        });
+    }
     // 使用内置示例分段展示时间轴与编辑表的版式（不写任何文件）
     std::vector<Segment> demo = {
         {0.0, 2.6, "晚风轻轻吹过安静的街道"},
@@ -2497,6 +2782,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         }
     }
     if (layoutSaveTimer_) layoutSaveTimer_->stop();
+    saveCurrentConfig();
     saveLayoutState();
     if (player_) player_->stop();
     queue_.clear(true);

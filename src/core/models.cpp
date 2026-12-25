@@ -575,6 +575,11 @@ Config loadConfig(const std::string &path, std::string *error) {
         if (j.contains("threads")) config.threads = j.value("threads", 0);
         if (j.contains("offsetSeconds")) config.offsetSeconds = j.value("offsetSeconds", 0.0);
         if (j.contains("maxSegmentChars")) config.maxSegmentChars = j.value("maxSegmentChars", 0);
+        if (j.contains("seekStepSeconds")) config.seekStepSeconds = j.value("seekStepSeconds", 5);
+        if (j.contains("longPressSpeed")) config.longPressSpeed = j.value("longPressSpeed", true);
+        if (j.contains("longPressSpeedFactor")) config.longPressSpeedFactor = j.value("longPressSpeedFactor", 2.0);
+        config.seekStepSeconds = std::max(1, std::min(120, config.seekStepSeconds));
+        config.longPressSpeedFactor = std::max(1.0, std::min(8.0, config.longPressSpeedFactor));
         if (j.contains("logging")) config.logging = j.value("logging", false);
         config.defaultsRevision = std::max(rev, 1);
         if (rev < 2) {
@@ -631,6 +636,9 @@ bool saveConfig(const std::string &path, const Config &config, std::string *erro
     j["threads"] = config.threads;
     j["offsetSeconds"] = config.offsetSeconds;
     j["maxSegmentChars"] = config.maxSegmentChars;
+    j["seekStepSeconds"] = config.seekStepSeconds;
+    j["longPressSpeed"] = config.longPressSpeed;
+    j["longPressSpeedFactor"] = config.longPressSpeedFactor;
     j["logging"] = config.logging;
     return writeTextFile(path, j.dump(2) + "\n", error);
 }

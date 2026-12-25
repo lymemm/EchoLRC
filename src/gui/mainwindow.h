@@ -17,6 +17,7 @@ class QStackedWidget;
 class QShowEvent;
 class QCloseEvent;
 class QEvent;
+class QKeyEvent;
 class QGridLayout;
 class ProjectPanel;
 class AppComboBox;
@@ -117,6 +118,11 @@ private:
     void importEmbeddedLyrics();
     void autoStartAfterAdd();
     void updateOffsetRowHeights();
+    // v0.6.2 播放器：键盘快进/快退与长按倍速（连续定位）
+    bool handlePlayerSeekKey(QKeyEvent *event);
+    void seekByDirection(int direction, bool accelerated);
+    void stopSeekKeyHold();
+    void savePlayerSettings();
 
     void applyTheme(const QString &theme);
     void setUiLanguage(const QString &lang);
@@ -200,6 +206,13 @@ private:
     AppCheckBox *backupCheck_ = nullptr;
     AppCheckBox *gpuCheck_ = nullptr;
     AppCheckBox *translateCheck_ = nullptr;
+    QSpinBox *seekStepSpin_ = nullptr;
+    AppCheckBox *longPressSpeedCheck_ = nullptr;
+    QDoubleSpinBox *longPressSpeedSpin_ = nullptr;
+    int seekKeyDirection_ = 0;
+    bool seekKeyAccelerating_ = false;
+    QTimer *seekHoldTimer_ = nullptr;
+    QTimer *seekRepeatTimer_ = nullptr;
 
     TimelineView *timeline_ = nullptr;
     QTableWidget *segmentTable_ = nullptr;
