@@ -62,6 +62,8 @@ local resources (user models, audio files, output files)
 - **Fixed crash on Play**: `onPlayerPosition` called `centralWidget()->findChild(...)` although no central widget is set (null pointer). The first position update crashed in Qt6Core.dll `qt_qFindChild_helper` at offset 0xc5404. It now calls `findChild` on the MainWindow itself.
 - Version bumped to **0.6.1** (Android versionCode 10); features are the same as 0.6.0 (Qwen3-ASR Q8_0/Q4_K_M + Silero VAD sentence timing). The 0.6.0 release was withdrawn; use 0.6.1.
 
+- UI: per-task checkboxes + Select All (Start runs checked tasks only; checks locked while running); new Stop button; Remove applies to checked tasks (Clear button removed); recognition settings moved to Settings → Preferences (two-pane dialog, instant apply, disabled while running); player docked at the bottom-right in the default layout; Help → Model downloads… page.
+
 ## v0.6.0 update (2026-12-25)
 
 - **New built-in Qwen3-ASR-0.6B engine `qwen3-asr`** (transcribe.cpp / ggml, MIT): Windows desktop bundles Q8_0 (850 MB), Android bundles Q4_K_M (590 MB); simplified Chinese + punctuation, 30-language auto detection.

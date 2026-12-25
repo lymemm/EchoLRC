@@ -12,6 +12,15 @@
 2. **底部「暂停」现在真正暂停**：此前 `TaskQueue::pause()` 只把 `paused_=true`（不再领取新任务），正在运行的 whisper.cpp / Qwen3-ASR 识别并不会停，所以只有一个任务时看起来完全无效。现在任务运行时的取消检查同时看 `cancelActive_` 与 `paused_`；暂停会通过取消回调中止当前推理，在 `processTaskById` 中把该任务退回 `Pending`、进度清 0、消息「已暂停」，不算取消/失败；点「继续」后 worker 从头重新执行该任务（不是断点续算）。`cancelAll()` 仍优先标记 Cancelled。
 3. **修复点击「播放」闪退（访问冲突 0xc0000005）**：Windows 事件日志与崩溃 dump 指向 `Qt6Core.dll` 的 `qt_qFindChild_helper`（RVA 0xc5404 / 导出 `_Z20qt_qFindChild_helper...`）。根因是 `onPlayerPosition()` 中 `centralWidget()->findChild<QLabel *>("clockLabel")`：本窗口从未调用 `setCentralWidget`，`centralWidget()` 恒为 nullptr，QMediaPlayer 一发出 `positionChanged` 就崩溃（0.5.1 已有此问题）。现改为 `this->findChild<QLabel *>("clockLabel")`。同时暂停按钮 tooltip 更新为「中止当前任务并挂起队列；继续时从头重新识别」。
 
+### 界面交互改进（同一 v0.6.1）
+
+- **任务列表勾选**：每个任务前有勾选框（点选/取消）；列表上方有「全选」三态复选框；「开始识别」只处理已勾选的 Pending/Failed/Cancelled 任务（未勾选不启动）。识别进行中勾选框会回退并提示，服务层 `setTaskChecked/setAllChecked` 也拒绝在存在 Running/exporting 任务时修改。
+- **停止按钮**：队列按钮区新增「停止」——若正在识别，会挂起队列并取消当前推理，当前任务为「已取消」，其余已勾选待处理任务保留；可再次点击「开始识别」继续（已取消且仍勾选的任务会被重试）。「暂停」保持为可断点前挂起（重试从头）。
+- **移除按勾选批量生效**：原「移除」改为「移除勾选」，删除所有已勾选任务；移除旧「清空」按钮（`onClear` 实现保留未使用）。
+- **首选项对话框**：右侧上半部分的识别参数整体移入「设置 → 首选项…」(Ctrl+,)：`QDialog` 左栏分类（识别 / 导出与内嵌 / 高级），右栏对应页面。沿用原控件与信号，修改即时写入队列选项；有任务运行中（running/active）时页面整体禁用。设置 dock 不再存在；`面板` 菜单对应移除，布局改用新 key `ui/dockState_v062`。
+- **默认布局**：右侧自上而下为 时间轴 → 歌词校对 → 播放器，播放器固定在右侧最底端（原识别参数位置腾出）。
+- **帮助 → 模型下载…**：弹出页面（`QTextBrowser`，HTML 链接用系统浏览器打开），列有 Qwen3-ASR Q8_0/Q4_K_M、Silero VAD、上游 Qwen3-ASR、whisper.cpp GGUF、sherpa-onnx、faster-whisper 的说明与下载链接；应用自身不联网下载。
+
 ### 版本与打包
 
 - 版本统一 **0.6.1**：CMake、`kVersion`、`app.rc/app.res`（FileVersion/ProductVersion 均 0.6.1）、NSIS、Android `versionCode 10 / versionName 0.6.1`、Linux 脚本与文档。

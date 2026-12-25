@@ -66,6 +66,8 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 - **修复点击播放闪退**：`onPlayerPosition` 调用了恒为空指针的 `centralWidget()->findChild(...)`，播放一开始在 Qt6Core.dll `qt_qFindChild_helper`（偏移 0xc5404）访问冲突崩溃；现改为在 MainWindow 上 `findChild`。
 - 版本升至 **0.6.1**（Android versionCode 10）；功能与 0.6.0 相同（Qwen3-ASR Q8_0/Q4_K_M + Silero VAD 句级时间等）。0.6.0 的 Release 已撤回，请使用 0.6.1。
 
+- 界面：任务列表逐项勾选 + 全选（开始识别只跑勾选项，识别中禁止改勾选）；新增「停止」；「移除勾选」批量移除并去掉清空按钮；识别参数移入「设置 → 首选项…」左右分栏对话框（即时生效，运行中禁用）；默认布局播放器固定在右下；帮助 → 模型下载…页面。
+
 ## v0.6.0 更新（2026-12-25）
 
 - **新增内置 Qwen3-ASR-0.6B 引擎 `qwen3-asr`**（transcribe.cpp / ggml，MIT）：桌面 Windows 内置 **Q8_0**（850 MB），Android 内置 **Q4_K_M**（590 MB）；简体中文 + 标点，30 语种自动检测。

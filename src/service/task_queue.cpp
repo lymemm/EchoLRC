@@ -360,12 +360,39 @@ bool TaskQueue::retryTask(uint64_t id) {
 
 bool TaskQueue::findNextPendingLocked(std::size_t *index) {
     for (std::size_t i = 0; i < tasks_.size(); ++i) {
-        if (tasks_[i].state == TaskState::Pending) {
+        if (tasks_[i].state == TaskState::Pending && tasks_[i].checked) {
             *index = i;
             return true;
         }
     }
     return false;
+}
+
+bool TaskQueue::setTaskChecked(uint64_t id, bool checked) {
+    bool changed = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // 识别进行中禁止改动勾选（GUI 也会把勾选框置空/回退，这里是服务层兜底）
+        for (const auto &t : tasks_) if (t.state == TaskState::Running || t.exporting) return false;
+        for (auto &t : tasks_) {
+            if (t.id == id) { t.checked = checked; changed = true; break; }
+        }
+        if (changed && checked && !paused_) cv_.notify_all();
+    }
+    if (changed) notify();
+    return changed;
+}
+
+void TaskQueue::setAllChecked(bool checked) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        bool hasRunning = false;
+        for (const auto &t : tasks_) if (t.state == TaskState::Running || t.exporting) hasRunning = true;
+        if (hasRunning) return;
+        for (auto &t : tasks_) t.checked = checked;
+        if (checked && !paused_) cv_.notify_all();
+    }
+    notify();
 }
 
 QueueSnapshot TaskQueue::snapshotLocked() const {

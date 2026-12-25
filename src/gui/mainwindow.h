@@ -11,6 +11,9 @@
 
 class QAction;
 class QDockWidget;
+class QDialog;
+class QListWidgetItem;
+class QStackedWidget;
 class QShowEvent;
 class QCloseEvent;
 class QEvent;
@@ -53,6 +56,11 @@ private slots:
     void onAddFolder();
     void onStart();
     void onPauseResume();
+    void onStop();
+    void onSelectAllToggled(bool all);
+    void onTaskItemChanged(QListWidgetItem *item);
+    void onPreferences();
+    void onModelDownloads();
     void onClear();
     void onImportModel();
     void onImportModelFolder();
@@ -132,6 +140,11 @@ private:
     QPushButton *playButton_ = nullptr;
     QPushButton *startButton_ = nullptr;
     QPushButton *pauseButton_ = nullptr;
+    QPushButton *stopButton_ = nullptr;
+    QCheckBox *selectAllCheck_ = nullptr;
+    QDialog *prefsDialog_ = nullptr;
+    QStackedWidget *prefsPages_ = nullptr;
+    QListWidget *prefsCategoryList_ = nullptr;
     QProgressBar *currentProgress_ = nullptr;
     QSlider *positionSlider_ = nullptr;
     AppComboBox *engineCombo_ = nullptr;

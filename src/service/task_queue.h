@@ -18,6 +18,7 @@ enum class TaskState { Pending, Running, Done, Failed, Cancelled, Paused };
 
 struct TaskItem {
     uint64_t id = 0;
+    bool checked = true;  // v0.6.2 任务列表勾选框：开始识别只处理 checked 的 Pending 任务
     std::string inputPath;
     std::string outputDir;
     std::vector<std::string> formats;
@@ -102,6 +103,9 @@ public:
     void removeDone();
     void clear(bool cancelRunning = true);
     bool removeTask(uint64_t id);
+    // 任务勾选（仅当没有 Running 任务时允许修改；GUI 在识别期间禁用勾选）
+    bool setTaskChecked(uint64_t id, bool checked);
+    void setAllChecked(bool checked);
 
     // 编辑任务结果（GUI 时间轴校对）
     bool shiftTask(uint64_t id, double deltaSeconds);

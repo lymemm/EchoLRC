@@ -20,6 +20,10 @@
 #include <QCloseEvent>
 #include <QComboBox>
 #include <QDesktopServices>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QStackedWidget>
+#include <QTextBrowser>
 #include <QDockWidget>
 #include <QEvent>
 #include <QMouseEvent>
@@ -256,10 +260,10 @@ void MainWindow::buildMenu() {
     };
     panelActionProject_ = addPanelAction("项目目录", 0);
     panelActionQueue_ = addPanelAction("任务队列", 1);
-    panelActionSettings_ = addPanelAction("识别参数", 2);
-    panelActionTransport_ = addPanelAction("播放器", 3);
-    panelActionTimeline_ = addPanelAction("时间轴", 4);
-    panelActionEditor_ = addPanelAction("歌词校对", 5);
+    // v0.6.2：识别参数已移入「设置 → 首选项」对话框，不再是 dock
+    panelActionTransport_ = addPanelAction("播放器", 2);
+    panelActionTimeline_ = addPanelAction("时间轴", 3);
+    panelActionEditor_ = addPanelAction("歌词校对", 4);
     windowMenu->addSeparator();
     panelActionResetLayout_ = windowMenu->addAction(ui::tr("恢复默认布局"));
     connect(panelActionResetLayout_, &QAction::triggered, this, &MainWindow::resetLayout);
@@ -282,6 +286,7 @@ void MainWindow::buildMenu() {
         connect(a, &QAction::triggered, this, [this, d = pair.second]() { applyTheme(d); });
     }
     settings->addSeparator();
+    settings->addAction(ui::tr("首选项…"), this, &MainWindow::onPreferences, QKeySequence("Ctrl+,"));
     {
         const Config cfg = loadConfig(defaultConfigPath());
         logAction_ = settings->addAction(ui::tr("写入本地日志（默认关闭）"));
@@ -293,6 +298,7 @@ void MainWindow::buildMenu() {
     }
 
     QMenu *help = menuBar()->addMenu(ui::tr("帮助(&H)"));
+    help->addAction(ui::tr("模型下载…"), this, &MainWindow::onModelDownloads);
     help->addAction(ui::tr("环境诊断…"), this, &MainWindow::onDiagnostics);
     help->addAction(ui::tr("关于 EchoLRC…"), this, &MainWindow::onAbout);
     syncPanelActions();
@@ -428,9 +434,20 @@ void MainWindow::buildUi() {
         uint64_t id = selectedTaskId();
         if (id) loadTaskIntoEditor(id);
     });
+    connect(taskList_, &QListWidget::itemChanged, this, &MainWindow::onTaskItemChanged);
     {
         auto *listWrap = new QVBoxLayout();
         listWrap->setContentsMargins(0, 0, 0, 0);
+        // v0.6.2：任务勾选框（开始识别只处理勾选的任务）+ 全选
+        auto *selectRow = new QHBoxLayout();
+        selectAllCheck_ = new QCheckBox(ui::tr("全选"));
+        selectAllCheck_->setObjectName("selectAllTasks");
+        selectAllCheck_->setTristate(true);
+        selectAllCheck_->setToolTip(ui::tr("全选/取消全选；识别进行中不能改动勾选"));
+        connect(selectAllCheck_, &QCheckBox::stateChanged, this, [this](int st) { onSelectAllToggled(st == Qt::Checked); });
+        selectRow->addWidget(selectAllCheck_);
+        selectRow->addStretch(1);
+        listWrap->addLayout(selectRow);
         listWrap->addWidget(taskList_, 1);
         leftLay->addLayout(listWrap, 1);
     }
@@ -463,18 +480,21 @@ void MainWindow::buildUi() {
     pauseButton_ = new QPushButton(ui::tr("暂停"));
     pauseButton_->setObjectName("toolButton");
     pauseButton_->setToolTip(ui::tr("暂停：中止当前任务并挂起队列；再次点击继续（当前任务会从头重新识别）"));
-    auto *clearBtn = new QPushButton(ui::tr("清空"));
-    clearBtn->setObjectName("toolButton");
-    auto *removeBtn = new QPushButton(ui::tr("移除"));
+    // v0.6.2：新增「停止」（中止当前识别并挂起队列）；「清空」移除（移除按勾选项批量生效）。
+    stopButton_ = new QPushButton(ui::tr("停止"));
+    stopButton_->setObjectName("toolButton");
+    stopButton_->setToolTip(ui::tr("停止：中止当前正在进行的识别并挂起队列（其余勾选任务保持待处理）"));
+    auto *removeBtn = new QPushButton(ui::tr("移除勾选"));
     removeBtn->setObjectName("toolButton");
+    removeBtn->setToolTip(ui::tr("移除所有已勾选的任务"));
     connect(startButton_, &QPushButton::clicked, this, &MainWindow::onStart);
     connect(pauseButton_, &QPushButton::clicked, this, &MainWindow::onPauseResume);
-    connect(clearBtn, &QPushButton::clicked, this, &MainWindow::onClear);
+    connect(stopButton_, &QPushButton::clicked, this, &MainWindow::onStop);
     connect(removeBtn, &QPushButton::clicked, this, &MainWindow::onRemoveTask);
     ctrlRow->addWidget(startButton_);
     ctrlRow->addWidget(pauseButton_);
+    ctrlRow->addWidget(stopButton_);
     ctrlRow->addWidget(removeBtn);
-    ctrlRow->addWidget(clearBtn);
     footLay->addWidget(ctrlOuter);
 
     auto *tip = new QLabel(ui::tr("歌词为 AI 初稿，建议人工校对后再发布。原文件写入歌词前会自动备份（*.bak）。"));
@@ -571,7 +591,6 @@ void MainWindow::buildUi() {
     recommendRow_ = recWidget;
     settingsFormCols_ = 4;
     relayoutSettingsForm();
-    settingsBodyLay->addLayout(settingsGrid_);
 
     // 导出格式行（流式布局：窄窗口自动折行）
     auto *fmtFlowHost = new QWidget();
@@ -601,11 +620,9 @@ void MainWindow::buildUi() {
     embedUsltCheck_->setToolTip(ui::tr("把不带时间轴的纯文本歌词写入 MP3 的 ID3v2 USLT 标签；与 SYLT 可分别勾选"));
     fmtRow->addWidget(embedSyltCheck_);
     fmtRow->addWidget(embedUsltCheck_);
-    settingsBodyLay->addWidget(fmtFlowHost);
     auto *fmtHint = new QLabel(ui::tr("格式说明：LRC = 带时间标签歌词（可导入继续校对）；SRT = 视频字幕；VTT = 网页字幕；TXT = 纯文本歌词。"));
     fmtHint->setObjectName("muted");
     fmtHint->setWordWrap(true);
-    settingsBodyLay->addWidget(fmtHint);
 
     auto *advFlowHost = new QWidget();
     advFlowHost->setObjectName("thinToolbar");
@@ -622,8 +639,31 @@ void MainWindow::buildUi() {
     advRow->addWidget(backupCheck_);
     advRow->addWidget(gpuCheck_);
     advRow->addWidget(translateCheck_);
-    settingsBodyLay->addWidget(advFlowHost);
-    settingsBodyLay->addStretch(1);
+    // v0.6.2：识别参数移入「设置 → 首选项」对话框：左侧分类、右侧页面，控件沿用原对象（改动即时生效）。
+    auto *recognizePage = new QWidget();
+    auto *recognizePageLay = new QVBoxLayout(recognizePage);
+    recognizePageLay->setContentsMargins(0, 0, 0, 0);
+    recognizePageLay->setSpacing(8);
+    recognizePageLay->addLayout(settingsGrid_);
+    recognizePageLay->addStretch(1);
+    auto *outputPage = new QWidget();
+    auto *outputPageLay = new QVBoxLayout(outputPage);
+    outputPageLay->setContentsMargins(0, 0, 0, 0);
+    outputPageLay->setSpacing(8);
+    outputPageLay->addWidget(fmtFlowHost);
+    outputPageLay->addWidget(fmtHint);
+    outputPageLay->addStretch(1);
+    auto *advancedPage = new QWidget();
+    auto *advancedPageLay = new QVBoxLayout(advancedPage);
+    advancedPageLay->setContentsMargins(0, 0, 0, 0);
+    advancedPageLay->setSpacing(8);
+    advancedPageLay->addWidget(advFlowHost);
+    advancedPageLay->addStretch(1);
+    prefsPages_ = new QStackedWidget();
+    prefsPages_->addWidget(recognizePage);
+    prefsPages_->addWidget(outputPage);
+    prefsPages_->addWidget(advancedPage);
+    settingsBodyLay->addWidget(prefsPages_, 1);
 
     auto *settingsScroll = new QScrollArea();
     settingsScroll->setObjectName("settingsScroll");
@@ -631,8 +671,25 @@ void MainWindow::buildUi() {
     settingsScroll->setFrameShape(QFrame::NoFrame);
     settingsScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     settingsScroll->setWidget(settingsBody_);
-    dockSettings_ = makeDock(ui::tr("识别参数"), QStringLiteral("dockSettings"), settingsScroll, 2);
-    dockSettings_->setMinimumWidth(190);
+    prefsDialog_ = new QDialog(this);
+    prefsDialog_->setWindowTitle(ui::tr("首选项"));
+    prefsDialog_->setModal(false);
+    prefsDialog_->setWindowFlag(Qt::WindowContextHelpButtonHint, false);
+    auto *prefsOuter = new QHBoxLayout(prefsDialog_);
+    prefsOuter->setContentsMargins(8, 8, 8, 8);
+    prefsOuter->setSpacing(8);
+    prefsCategoryList_ = new QListWidget(prefsDialog_);
+    prefsCategoryList_->setObjectName("prefsCategoryList");
+    prefsCategoryList_->setFixedWidth(140);
+    prefsCategoryList_->addItems({ui::tr("识别"), ui::tr("导出与内嵌"), ui::tr("高级")});
+    connect(prefsCategoryList_, &QListWidget::currentRowChanged, this, [this](int row) {
+        if (prefsPages_ && row >= 0) prefsPages_->setCurrentIndex(row);
+    });
+    prefsOuter->addWidget(prefsCategoryList_);
+    prefsOuter->addWidget(settingsScroll, 1);
+    prefsDialog_->resize(760, 560);
+    prefsCategoryList_->setCurrentRow(0);
+    dockSettings_ = nullptr;
 
     // ============================================================
     // 3) 播放器（紧凑单行工具条：播放、文件名、进度滑块、时间）
@@ -783,7 +840,7 @@ void MainWindow::buildUi() {
     dockEditor_ = makeDock(ui::tr("歌词校对"), QStringLiteral("dockEditor"), editorBody, 5);
     dockEditor_->setMinimumHeight(150);
 
-    docks_ = {dockProject_, dockQueue_, dockSettings_, dockTransport_, dockTimeline_, dockEditor_};
+    docks_ = {dockProject_, dockQueue_, dockTransport_, dockTimeline_, dockEditor_};
     applyDefaultDockLayout();
 
     auto *offline = new QLabel(ui::tr("离线 · 无网络请求"));
@@ -863,11 +920,10 @@ void MainWindow::applyDefaultDockLayout() {
     // 左列：项目目录（上） + 任务队列（下）上下分栏
     addDockWidget(Qt::LeftDockWidgetArea, dockProject_);
     splitDockWidget(dockProject_, dockQueue_, Qt::Vertical);
-    // 右列：识别参数 / 播放器 / 时间轴 / 歌词校对
-    addDockWidget(Qt::RightDockWidgetArea, dockSettings_);
-    splitDockWidget(dockSettings_, dockTransport_, Qt::Vertical);
-    splitDockWidget(dockTransport_, dockTimeline_, Qt::Vertical);
+    // 右列（v0.6.2）：时间轴 / 歌词校对 / 播放器（默认播放器在最底端；识别参数已移入首选项）
+    addDockWidget(Qt::RightDockWidgetArea, dockTimeline_);
     splitDockWidget(dockTimeline_, dockEditor_, Qt::Vertical);
+    splitDockWidget(dockEditor_, dockTransport_, Qt::Vertical);
     for (QDockWidget *d : docks_) {
         if (d) d->show();
     }
@@ -876,7 +932,7 @@ void MainWindow::applyDefaultDockLayout() {
 }
 
 void MainWindow::applyDefaultLayoutSizes() {
-    if (docks_.size() < 6) return;
+    if (docks_.isEmpty()) return;
     // 只在面板处于停靠状态时设置尺寸（浮动的面板不参与 resizeDocks）
     bool allDocked = true;
     for (QDockWidget *d : docks_) if (!d || d->isFloating()) { allDocked = false; break; }
@@ -891,15 +947,14 @@ void MainWindow::applyDefaultLayoutSizes() {
     // 左列宽：常规 335px；窄窗口（<1080）缩为 280px；极窄 (<940) 为 250px
     int leftW = w >= 1080 ? 335 : (w >= 940 ? 280 : 250);
     const int rightW = std::max(480, w - leftW - 5);
-    resizeDocks({dockProject_, dockQueue_, dockSettings_, dockTransport_, dockTimeline_, dockEditor_},
-                {leftW, leftW, rightW, rightW, rightW, rightW}, Qt::Horizontal);
-    // 右列垂直分配：识别参数 ~25%，播放器 ~8%，时间轴 ~19%，歌词校对占剩余（最多）
-    const int hSettings = std::clamp(static_cast<int>(avail * 0.255), 196, 260);
+    resizeDocks({dockProject_, dockQueue_, dockTransport_, dockTimeline_, dockEditor_},
+                {leftW, leftW, rightW, rightW, rightW}, Qt::Horizontal);
+    // 右列垂直分配（v0.6.2）：时间轴、歌词校对占上方，播放器固定在右侧最底端
     const int hTransport = std::clamp(static_cast<int>(avail * 0.085), 56, 84);
-    const int hTimeline = std::clamp(static_cast<int>(avail * 0.185), 100, 172);
-    const int hEditor = std::max(110, avail - hSettings - hTransport - hTimeline - 15);
-    resizeDocks({dockSettings_, dockTransport_, dockTimeline_, dockEditor_},
-                {hSettings, hTransport, hTimeline, hEditor}, Qt::Vertical);
+    const int hTimeline = std::clamp(static_cast<int>(avail * 0.22), 110, 190);
+    const int hEditor = std::max(110, avail - hTransport - hTimeline - 12);
+    resizeDocks({dockTimeline_, dockEditor_, dockTransport_},
+                {hTimeline, hEditor, hTransport}, Qt::Vertical);
     // 左列：项目目录约 38%，任务队列约 62%（多留空间给队列）
     const int hProject = std::clamp(static_cast<int>(avail * 0.38), 120, 360);
     resizeDocks({dockProject_, dockQueue_}, {hProject, std::max(140, avail - hProject - 5)}, Qt::Vertical);
@@ -924,9 +979,8 @@ void MainWindow::addAudioPaths(const QStringList &files) {
         if (queue_.addFile(f.toUtf8().toStdString(), &err)) ++added;
         else statusBar()->showMessage(QString::fromStdString(err), 5000);
     }
-    if (added > 0) statusBar()->showMessage(ui::tr("已添加 %1 个音频文件").arg(added), 4000);
+    if (added > 0) statusBar()->showMessage(ui::tr("已添加 %1 个音频文件（勾选后点击「开始识别」）").arg(added), 4000);
     applySnapshot(queue_.snapshot());
-    if (added > 0) autoStartAfterAdd();
 }
 
 void MainWindow::addFolderPath(const QString &dir) {
@@ -936,9 +990,8 @@ void MainWindow::addFolderPath(const QString &dir) {
         statusBar()->showMessage(ui::tr("该文件夹内没有支持的音频文件（MP3/WAV/FLAC/M4A）"), 5000);
         return;
     }
-    statusBar()->showMessage(ui::tr("已从文件夹添加 %1 个音频文件").arg(files.size()), 4000);
+    statusBar()->showMessage(ui::tr("已从文件夹添加 %1 个音频文件（勾选后点击「开始识别」）").arg(files.size()), 4000);
     applySnapshot(queue_.snapshot());
-    autoStartAfterAdd();
 }
 
 bool MainWindow::panelVisible(int index) const {
@@ -968,8 +1021,8 @@ int MainWindow::visibleMask() const {
 }
 
 void MainWindow::syncPanelActions() {
-    QAction *acts[6] = {panelActionProject_, panelActionQueue_, panelActionSettings_, panelActionTransport_, panelActionTimeline_, panelActionEditor_};
-    for (int i = 0; i < 6; ++i) {
+    QAction *acts[5] = {panelActionProject_, panelActionQueue_, panelActionTransport_, panelActionTimeline_, panelActionEditor_};
+    for (int i = 0; i < 5; ++i) {
         if (acts[i]) {
             const QSignalBlocker b(acts[i]);
             acts[i]->setChecked(panelVisible(i));
@@ -978,7 +1031,7 @@ void MainWindow::syncPanelActions() {
 }
 
 void MainWindow::resetLayout() {
-    if (docks_.size() < 6) return;
+    if (docks_.isEmpty()) return;
     applyDefaultDockLayout();
     dockSizesPending_ = true;
     QTimer::singleShot(80, this, [this]() {
@@ -990,10 +1043,10 @@ void MainWindow::resetLayout() {
 }
 
 void MainWindow::saveLayoutState() {
-    if (restoringLayout_ || docks_.size() < 6) return;
+    if (restoringLayout_ || docks_.isEmpty()) return;
     const std::unique_ptr<QSettings> _settings(ui::appSettings());
     QSettings &settings = *_settings;
-    settings.setValue(QStringLiteral("ui/dockState"), saveState(1));
+    settings.setValue(QStringLiteral("ui/dockState_v062"), saveState(1));
     settings.setValue(QStringLiteral("ui/dockGeometry"), saveGeometry());
     settings.setValue(QStringLiteral("ui/panelVisible"), visibleMask());
     settings.remove(QStringLiteral("ui/mainSizes"));
@@ -1001,12 +1054,12 @@ void MainWindow::saveLayoutState() {
 }
 
 void MainWindow::restoreLayoutState() {
-    if (docks_.size() < 6) return;
+    if (docks_.isEmpty()) return;
     restoringLayout_ = true;
     const std::unique_ptr<QSettings> _settings(ui::appSettings());
     QSettings &settings = *_settings;
     bool restored = false;
-    const QByteArray st = settings.value(QStringLiteral("ui/dockState")).toByteArray();
+    const QByteArray st = settings.value(QStringLiteral("ui/dockState_v062")).toByteArray();
     if (!st.isEmpty()) restored = restoreState(st, 1);
     if (!st.isEmpty() && !restored) {
         // 旧版本保存的是 QSplitter 尺寸，不能直接迁移到 QDockWidget 布局：忽略并回到默认布局
@@ -1327,6 +1380,8 @@ void MainWindow::rebuildUiForLanguage() {
     // 保存布局与面板显隐到 QSettings，重建后恢复
     saveLayoutState();
     const QByteArray oldGeometry = saveGeometry();
+    // v0.6.2：销毁旧的首选项对话框（其内部持有原设置控件），随后重建
+    if (prefsDialog_) { prefsDialog_->hide(); prefsDialog_->deleteLater(); prefsDialog_ = nullptr; prefsPages_ = nullptr; prefsCategoryList_ = nullptr; }
     // 拆除旧的停靠工具窗口（此时菜单尚在，先清空菜单中引用旧 dock 的动作）
     menuBar()->clear();
     for (QDockWidget *d : docks_) {
@@ -1336,7 +1391,8 @@ void MainWindow::rebuildUiForLanguage() {
         d->deleteLater();
     }
     docks_.clear();
-    dockProject_ = dockQueue_ = dockSettings_ = dockTransport_ = dockTimeline_ = dockEditor_ = nullptr;
+    dockProject_ = dockQueue_ = dockTransport_ = dockTimeline_ = dockEditor_ = nullptr; dockSettings_ = nullptr;
+    stopButton_ = nullptr; selectAllCheck_ = nullptr;
     projectPanel_ = nullptr;  // widget 随 dock 一并销毁
     settingsBody_ = nullptr; queueContent_ = nullptr; editorBody_ = nullptr;
     settingsGrid_ = nullptr; engineLabel_ = modelLabel_ = tierLabel_ = languageLabel_ = threadsLabel_ = recommendRow_ = nullptr;
@@ -1412,13 +1468,17 @@ void MainWindow::onStart() {
         QMessageBox::information(this, ui::tr("需要与引擎匹配的本地模型"), detail);
         return;
     }
-    // v0.5.0：失败/取消的任务在点击“开始识别”时自动重新排队（此前失败后按钮被禁用，无法重试）
+    // v0.6.2：只处理已勾选的任务；已勾选的失败/取消任务自动重新排队
     for (const auto &t : queue_.snapshot().tasks) {
+        if (!t.checked) continue;
         if (t.state == TaskState::Failed || t.state == TaskState::Cancelled) queue_.retryTask(t.id);
     }
     const auto snap2 = queue_.snapshot();
-    if (snap2.pending == 0 && snap2.active == 0) {
-        statusBar()->showMessage(ui::tr("队列中没有待处理或失败的任务，请先添加音频"), 4000);
+    int checkedReady = 0;
+    for (const auto &t : snap2.tasks)
+        if (t.checked && t.state == TaskState::Pending) ++checkedReady;
+    if (checkedReady == 0 && snap2.active == 0) {
+        statusBar()->showMessage(ui::tr("没有勾选的待处理或失败任务：请先勾选任务，再点击「开始识别」"), 4000);
         applySnapshot(snap2);
         return;
     }
@@ -1457,6 +1517,105 @@ void MainWindow::onPauseResume() {
     applySnapshot(queue_.snapshot());
 }
 
+
+void MainWindow::onStop() {
+    // v0.6.2：「停止」= 挂起队列并取消当前正在进行的识别；其余勾选的待处理任务保持待处理。
+    const auto snap = queue_.snapshot();
+    if (!(snap.running || snap.active > 0)) return;
+    queue_.pause();
+    queue_.cancelActive();
+    applySnapshot(queue_.snapshot());
+    statusBar()->showMessage(ui::tr("已停止当前识别；可重新勾选任务后点击「开始识别」"), 5000);
+}
+
+void MainWindow::onSelectAllToggled(bool all) {
+    const auto snap = queue_.snapshot();
+    if (snap.running || snap.active > 0) {
+        statusBar()->showMessage(ui::tr("识别进行中，不能修改任务勾选；可先暂停或停止"), 4000);
+        applySnapshot(snap);
+        return;
+    }
+    queue_.setAllChecked(all);
+    applySnapshot(queue_.snapshot());
+}
+
+void MainWindow::onTaskItemChanged(QListWidgetItem *item) {
+    if (!item) return;
+    const auto snap = queue_.snapshot();
+    if (snap.running || snap.active > 0) {
+        statusBar()->showMessage(ui::tr("识别进行中，不能修改任务勾选；可先暂停或停止"), 4000);
+        QTimer::singleShot(0, this, [this]() { applySnapshot(queue_.snapshot()); });
+        return;
+    }
+    const uint64_t id = item->data(Qt::UserRole).toULongLong();
+    const bool checked = item->checkState() == Qt::Checked;
+    if (!queue_.setTaskChecked(id, checked)) {
+        QTimer::singleShot(0, this, [this]() { applySnapshot(queue_.snapshot()); });
+        return;
+    }
+    // 不要在 itemChanged 信号里同步 clear() 列表；推迟到事件循环下一拍刷新。
+    QTimer::singleShot(0, this, [this]() { applySnapshot(queue_.snapshot()); });
+}
+
+void MainWindow::onPreferences() {
+    if (!prefsDialog_) return;
+    const auto snap = queue_.snapshot();
+    if (prefsPages_) prefsPages_->setEnabled(!(snap.running || snap.active > 0));
+    prefsDialog_->show();
+    prefsDialog_->raise();
+    prefsDialog_->activateWindow();
+}
+
+void MainWindow::onModelDownloads() {
+    QDialog dlg(this);
+    dlg.setWindowTitle(ui::tr("模型下载与说明"));
+    dlg.resize(820, 620);
+    auto *lay = new QVBoxLayout(&dlg);
+    auto *browser = new QTextBrowser(&dlg);
+    browser->setOpenExternalLinks(true);
+    browser->setHtml(QStringLiteral(R"HTML(
+<h2>EchoLRC 本地模型下载</h2>
+<p>EchoLRC 完全离线，本身不联网下载模型；以下为官方/推荐的本地模型来源。点击链接会用系统浏览器打开，下载后请通过「文件 → 导入模型…」或直接把文件放到模型目录。</p>
+<h3>1. 内置首选：Qwen3-ASR-0.6B（transcribe.cpp GGUF）</h3>
+<p>简体中文+标点、30 语种自动检测；<b>没有原生时间戳</b>，EchoLRC 用 Silero VAD 做句级分段估算时间。<b>必须同时下载 silero-vad-v6.2-F32.gguf 并放在同一目录。</b></p>
+<ul>
+<li><a href="https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q8_0.gguf">Qwen3-ASR-0.6B-Q8_0.gguf — 桌面端内置推荐（约 850 MB，精度最高）</a></li>
+<li><a href="https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/main/Qwen3-ASR-0.6B-Q4_K_M.gguf">Qwen3-ASR-0.6B-Q4_K_M.gguf — 移动端/低配推荐（约 590 MB，体积更小）</a></li>
+<li><a href="https://huggingface.co/handy-computer/Qwen3-ASR-0.6B-gguf">模型仓库页面（含 Q6_K / Q5_K_M / Q8_0 / F16 等全部量化版本）</a></li>
+<li><a href="https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/main/silero-vad-v6.2-F32.gguf">silero-vad-v6.2-F32.gguf — Qwen3-ASR 必需的 VAD 分段模型（约 1.2 MB）</a></li>
+<li><a href="https://huggingface.co/Qwen/Qwen3-ASR-0.6B">Qwen3-ASR-0.6B 上游原始模型（Alibaba Qwen，Apache-2.0；原始权重需另行转换，不是 transcribe.cpp GGUF）</a></li>
+</ul>
+<p>模型目录示例：<code>%LOCALAPPDATA%\EchoLRC\models\</code> 或安装目录下的 <code>models\</code>（Windows）；Android 会从 APK 内置自动复制 Q4_K_M 到应用私有 models 目录，也可在「导入模型」中手动导入。</p>
+<h3>2. whisper.cpp GGUF（可选回退，自带逐句/词时间戳）</h3>
+<ul>
+<li><a href="https://huggingface.co/ggerganov/whisper.cpp">ggerganov/whisper.cpp — ggml-*.bin 模型仓库（tiny / base / small / medium / large-v3-turbo 等）</a></li>
+<li>推荐：<code>ggml-tiny-q5_1.bin</code>（约 31 MB，随安装包内置作为回退）；<code>ggml-small</code>/<code>medium</code> 精度更高但更慢更大。Windows 0.5.2+ whisper.cpp 支持 Vulkan GPU（需勾选 GPU 加速）。</li>
+</ul>
+<h3>3. sherpa-onnx（可选）</h3>
+<ul>
+<li><a href="https://github.com/k2-fsa/sherpa-onnx/releases">k2-fsa/sherpa-onnx Releases — SenseVoiceSmall / Paraformer / Whisper ONNX 等离线模型与说明</a></li>
+<li>需导入完整模型目录（含 model.onnx 或 model.int8.onnx + tokens.txt 等）。</li>
+</ul>
+<h3>4. faster-whisper / CTranslate2（桌面可选）</h3>
+<ul>
+<li><a href="https://huggingface.co/Systran">Systran Hugging Face 模型库 — faster-whisper 的 CTranslate2 模型目录（含 model.bin、config.json 等）</a></li>
+<li>在「文件 → 导入解压后的模型文件夹…」导入整个目录；需要安装包内嵌的 faster-whisper 运行环境（Windows 正式安装包已内置）。</li>
+</ul>
+<h3>模型选择建议</h3>
+<ul>
+<li>中文高精度首选 Qwen3-ASR-0.6B Q8_0（桌面）/ Q4_K_M（移动）；时间轴为 VAD 句级估算，可在时间轴/校对表调整。</li>
+<li>需要逐词级时间戳或翻译，选 whisper.cpp 系列。</li>
+<li>所有模型均只保存在本机；应用不上传音频/文本，也不含任何自动下载逻辑。</li>
+</ul>
+)HTML"));
+    lay->addWidget(browser, 1);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    lay->addWidget(buttons);
+    dlg.exec();
+}
+
 void MainWindow::onClear() {
     queue_.clear(true);
     currentTaskId_ = 0;
@@ -1469,14 +1628,24 @@ void MainWindow::onClear() {
 }
 
 void MainWindow::onRemoveTask() {
-    uint64_t id = selectedTaskId();
-    if (!id) return;
-    if (!queue_.removeTask(id)) {
-        statusBar()->showMessage(ui::tr("正在运行的任务不能移除，请先暂停或清空"), 4000);
-        return;
+    // v0.6.2：移除对所有已勾选任务生效（多选）；不再需要单独的「清空」按钮。
+    const auto before = queue_.snapshot();
+    int removed = 0, blocked = 0;
+    for (const auto &t : before.tasks) {
+        if (!t.checked) continue;
+        if (t.exporting) { ++blocked; continue; }
+        if (queue_.removeTask(t.id)) ++removed;
     }
-    if (currentTaskId_ == id) currentTaskId_ = 0;
-    applySnapshot(queue_.snapshot());
+    const auto after = queue_.snapshot();
+    bool currentStillThere = false;
+    for (const auto &t : after.tasks) if (t.id == currentTaskId_) currentStillThere = true;
+    if (!currentStillThere) currentTaskId_ = 0;
+    applySnapshot(after);
+    if (!currentStillThere) refreshEditor();
+    if (removed == 0)
+        statusBar()->showMessage(blocked ? ui::tr("勾选的任务正在提交产物，暂时不能移除") : ui::tr("没有勾选可移除的任务"), 4000);
+    else
+        statusBar()->showMessage(ui::tr("已移除勾选的 %1 个任务").arg(removed), 4000);
 }
 
 void MainWindow::onImportModel() {
@@ -1632,6 +1801,8 @@ void MainWindow::refreshTaskList(const QueueSnapshot &snap) {
         if (t.state == TaskState::Done) line2 = ui::tr("已完成 · %1 句 · 点击校对").arg(t.segments.size());
         auto *item = new QListWidgetItem(QStringLiteral("%1\n%2").arg(line1, line2));
         item->setData(Qt::UserRole, QVariant::fromValue<qulonglong>(t.id));
+        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        item->setCheckState(t.checked ? Qt::Checked : Qt::Unchecked);
         item->setSizeHint(QSize(10, 58));
         if (!t.warning.empty()) item->setToolTip(QString::fromStdString(t.warning));
         if (t.state == TaskState::Done) item->setForeground(ui::color(ui::Tone::SuccessText));
@@ -1641,9 +1812,26 @@ void MainWindow::refreshTaskList(const QueueSnapshot &snap) {
         if (t.id == selected) taskList_->setCurrentItem(item);
     }
     taskList_->blockSignals(false);
-    queueSummary_->setText(ui::tr("%1 个任务 · 完成 %2 · 失败 %3").arg(snap.total).arg(snap.completed).arg(snap.failed));
-    startButton_->setEnabled(snap.pending > 0 || snap.active > 0 || snap.failed > 0);
+    int checkedAll = 0, checkedReady = 0;
+    for (const auto &t : snap.tasks) {
+        if (!t.checked) continue;
+        ++checkedAll;
+        if (t.state == TaskState::Pending || t.state == TaskState::Failed || t.state == TaskState::Cancelled) ++checkedReady;
+    }
+    const bool busy = snap.running || snap.active > 0;
+    if (selectAllCheck_) {
+        const QSignalBlocker b(selectAllCheck_);
+        selectAllCheck_->setTristate(true);
+        selectAllCheck_->setCheckState(snap.total == 0 || checkedAll == 0 ? Qt::Unchecked
+                                      : (checkedAll == snap.total ? Qt::Checked : Qt::PartiallyChecked));
+        selectAllCheck_->setEnabled(!busy && snap.total > 0);
+    }
+    if (stopButton_) stopButton_->setEnabled(busy);
+    if (prefsPages_) prefsPages_->setEnabled(!busy);
+    queueSummary_->setText(ui::tr("%1 个任务 · 已勾选 %2 · 完成 %3 · 失败 %4").arg(snap.total).arg(checkedAll).arg(snap.completed).arg(snap.failed));
+    startButton_->setEnabled(snap.running || snap.active > 0 || checkedReady > 0);
     startButton_->setText(snap.failed > 0 ? ui::tr("▶ 开始识别 / 重试失败") : ui::tr("▶ 开始识别"));
+    startButton_->setToolTip(ui::tr("只识别/重试已勾选的任务"));
     pauseButton_->setText(snap.paused ? ui::tr("继续") : ui::tr("暂停"));
     pauseButton_->setEnabled(snap.running || snap.paused || snap.active > 0);
 }
