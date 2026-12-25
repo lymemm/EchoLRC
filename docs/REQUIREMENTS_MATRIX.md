@@ -1,5 +1,7 @@
 # 开发说明书需求对照
 
+> v0.6.0：新增 Qwen3-ASR-0.6B 引擎（Windows 内置 Q8_0 / Android 内置 Q4_K_M，transcribe.cpp + Silero VAD 句级估算时间）并设为带 Qwen 构建的默认引擎；whisper 仍为可选。详见 RELEASE_NOTES v0.6.0。
+>
 > v0.5.1 更新备注：已合并 PR #1（暂停死锁、导出不覆盖/原子写、MP3 事务写、Android 取消/完成语义、长音频 PCM 分块等）；默认中文/LRC+TXT/SYLT/GPU、模型分级过滤、USLT/SYLT 拆分见 RELEASE_NOTES。下表中部分旧验证状态未逐条重写。
 
 对应 `C:\Users\asus\Desktop\离线跨平台音频转文字&歌词生成软件_开发说明书.docx`。✅ 已实现；⚠️ 部分实现/预留；❌ 未实现。

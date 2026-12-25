@@ -45,8 +45,8 @@ void printUsage() {
         "  echolrc doctor                             显示环境信息（FFmpeg、核心库能力、线程数）\n"
         "  echolrc --version\n\n"
         "识别选项:\n"
-        "  --model <path>          本地模型路径（whisper.cpp 用 ggml-*.bin；sherpa-onnx 用模型目录；faster-whisper 用 CTranslate2 目录）\n"
-        "  --engine <id>           whisper.cpp（内置）| sherpa-onnx（内置）| faster-whisper（内置嵌入式运行环境适配器）\n"
+        "  --model <path>          本地模型路径（qwen3-asr 用 Qwen3-ASR-0.6B-*.gguf，同目录需 silero-vad-v6.2-F32.gguf；whisper.cpp 用 ggml-*.bin；sherpa-onnx 用模型目录；faster-whisper 用 CTranslate2 目录）\n"
+        "  --engine <id>           qwen3-asr（内置 Qwen3-ASR-0.6B GGUF + Silero VAD 句级时间）| whisper.cpp（内置）| sherpa-onnx（内置）| faster-whisper（内置嵌入式运行环境适配器）\n"
         "  --language <lang>       识别语言，如 zh / en / auto（v0.5.0 默认 zh 中文）\n"
         "  --formats <list>        输出格式：lrc,srt,vtt,txt 或 all（默认 lrc,srt,vtt,txt）\n"
         "  --out <dir>             输出目录（默认与音频同目录；批量保留输入子目录）\n"
@@ -140,6 +140,19 @@ std::string defaultModelInDir(const std::string &dir) {
         if (m.family == "whisper.cpp" && m.fileName.find("tiny") != std::string::npos) return m.path;
     for (const auto &m : models)
         if (m.family == "whisper.cpp") return m.path;
+    return {};
+}
+
+bool isQwenEngineId(const std::string &e) {
+    return e == "qwen3-asr" || e == "qwen3_asr" || e == "qwen3asr" || e == "qwen3" || e.rfind("qwen3-asr-", 0) == 0;
+}
+
+std::string defaultQwenModelInDir(const std::string &dir) {
+    auto models = scanModels(dir);
+    for (const auto &m : models)
+        if (m.family == "qwen3-asr" && m.fileName.find("q8_0") != std::string::npos) return m.path;
+    for (const auto &m : models)
+        if (m.family == "qwen3-asr") return m.path;
     return {};
 }
 
@@ -382,6 +395,9 @@ int runSingle(const std::string &audio, const Args &a, const Config &config) {
         opt.modelPath = "sense-voice";  // 内置默认 sherpa-onnx 中文模型（resolveSherpaModelDir 会解析到安装目录）
     } else if (opt.engine == "faster-whisper" || opt.engine == "faster_whisper" || opt.engine == "fasterwhisper") {
         opt.modelPath = "base";  // 内置默认 faster-whisper 模型目录名
+    } else if (isQwenEngineId(opt.engine)) {
+        opt.modelPath = defaultQwenModelInDir(defaultBundledModelsDir());
+        if (opt.modelPath.empty()) opt.modelPath = defaultQwenModelInDir(defaultUserModelsDir());
     } else {
         opt.modelPath = defaultModelInDir(defaultBundledModelsDir());
         if (opt.modelPath.empty()) opt.modelPath = defaultModelInDir(defaultUserModelsDir());
@@ -389,6 +405,10 @@ int runSingle(const std::string &audio, const Args &a, const Config &config) {
     if (opt.engine == "whisper.cpp" && opt.modelPath.empty()) {
         std::cerr << "未找到 whisper.cpp 模型。请用 --model 指定 ggml-*.bin，或执行: echolrc import <模型> --dir "
                   << modelsDir << "\n";
+        return 2;
+    }
+    if (isQwenEngineId(opt.engine) && opt.modelPath.empty()) {
+        std::cerr << "未找到 Qwen3-ASR 模型（Qwen3-ASR-0.6B-*.gguf，transcribe.cpp GGUF）。请用 --model 指定，并把 silero-vad-v6.2-F32.gguf 放在同目录。\n";
         return 2;
     }
     if (!a.threads.empty()) opt.threads = std::atoi(a.threads.c_str());
@@ -454,12 +474,19 @@ int runBatch(const std::string &folder, const Args &a, const Config &config) {
     }
     else if (engine == "sherpa-onnx" || engine == "sherpa" || engine == "sensevoice" || engine == "paraformer") model = "sense-voice";
     else if (engine == "faster-whisper" || engine == "faster_whisper" || engine == "fasterwhisper") model = "base";
-    else {
+    else if (isQwenEngineId(engine)) {
+        model = defaultQwenModelInDir(defaultBundledModelsDir());
+        if (model.empty()) model = defaultQwenModelInDir(defaultUserModelsDir());
+    } else {
         model = defaultModelInDir(defaultBundledModelsDir());
         if (model.empty()) model = defaultModelInDir(defaultUserModelsDir());
     }
     if (engine == "whisper.cpp" && model.empty()) {
         std::cerr << "未找到 whisper.cpp 模型。请用 --model 指定，或先导入模型。\n";
+        return 2;
+    }
+    if (isQwenEngineId(engine) && model.empty()) {
+        std::cerr << "未找到 Qwen3-ASR 模型（Qwen3-ASR-0.6B-*.gguf，transcribe.cpp GGUF）。请用 --model 指定，并把 silero-vad-v6.2-F32.gguf 放在同目录。\n";
         return 2;
     }
     QueueOptions qo;

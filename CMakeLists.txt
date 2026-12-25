@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(EchoLRC VERSION 0.5.2 LANGUAGES C CXX)
+project(EchoLRC VERSION 0.6.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -14,6 +14,9 @@ endif()
 option(ECHOLRC_WITH_WHISPER "Enable whisper.cpp local inference" ON)
 option(ECHOLRC_WITH_TAGLIB "Enable TagLib ID3v2 lyrics writing" ON)
 option(ECHOLRC_WITH_VULKAN "Enable ggml Vulkan backend for whisper.cpp" OFF)
+option(ECHOLRC_WITH_QWEN3_ASR "Enable Qwen3-ASR via transcribe.cpp shared runtime" OFF)
+set(ECHOLRC_TRANSCRIBE_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/transcribe/include" CACHE PATH "transcribe.cpp headers")
+set(ECHOLRC_TRANSCRIBE_LIBRARY "" CACHE FILEPATH "libtranscribe import/shared library to link")
 option(ECHOLRC_BUILD_TESTS "Build unit tests" ON)
 option(ECHOLRC_BUILD_CLI "Build the command line tool" ON)
 option(ECHOLRC_BUILD_GUI "Build the Qt desktop GUI" ON)
@@ -77,6 +80,7 @@ set(ASRCORE_SOURCES
   src/core/export.cpp
   src/core/external_engine.cpp
   src/core/sherpa_engine.cpp
+  src/core/qwen3_asr.cpp
   src/core/model_pack.cpp
   src/core/log.cpp
   third_party/miniz/miniz.c
@@ -107,12 +111,20 @@ target_include_directories(asrcore PUBLIC
 )
 target_compile_definitions(asrcore PRIVATE
   $<$<BOOL:${ECHOLRC_WITH_WHISPER}>:ECHOLRC_HAVE_WHISPER>
+  $<$<BOOL:${ECHOLRC_WITH_QWEN3_ASR}>:ECHOLRC_HAVE_QWEN3_ASR>
   $<$<BOOL:${ECHOLRC_WITH_TAGLIB}>:ECHOLRC_HAVE_TAGLIB>
   ECHOLRC_HAVE_JSON
   NOMINMAX
 )
 if(ECHOLRC_WITH_WHISPER)
   target_link_libraries(asrcore PUBLIC whisper)
+endif()
+if(ECHOLRC_WITH_QWEN3_ASR)
+  if(NOT ECHOLRC_TRANSCRIBE_LIBRARY)
+    message(FATAL_ERROR "ECHOLRC_WITH_QWEN3_ASR=ON requires -DECHOLRC_TRANSCRIBE_LIBRARY=<libtranscribe import lib/.so>")
+  endif()
+  target_include_directories(asrcore PUBLIC "${ECHOLRC_TRANSCRIBE_INCLUDE_DIR}")
+  target_link_libraries(asrcore PUBLIC "${ECHOLRC_TRANSCRIBE_LIBRARY}")
 endif()
 if(ECHOLRC_WITH_TAGLIB)
   target_link_libraries(asrcore PUBLIC tag)

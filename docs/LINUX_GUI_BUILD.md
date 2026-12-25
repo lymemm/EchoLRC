@@ -1,6 +1,6 @@
 # EchoLRC Linux 桌面版（Qt 6 GUI）中文编译与 Wayland 运行说明
 
-> 本文只提供中文版。EchoLRC 的 Linux GUI 基于 **Qt 6 Widgets + Qt 6 Multimedia**，与 Windows 桌面端共用同一套 `src/gui/` 源码（项目目录树、可停靠/浮动/标签化工具窗口、任务队列、播放器、时间轴自绘控件、歌词校对表、中/英文界面、深/浅主题）。v0.5.2 起桌面端不再有固定的品牌大顶栏：菜单栏只有「文件 / 编辑 / 窗口 / 设置 / 帮助」，「设置」里切换界面语言、外观主题（深/浅/跟随系统）与本地日志（默认关闭）；「窗口」里显隐六个工具窗口并可恢复默认布局。Project、Task queue、Transcription settings、Player、Timeline、Lyrics proofreading 都是 `QDockWidget`，可拖到任意停靠区或拖出主窗口浮动，拖到另一面板上合并为标签页。
+> 本文只提供中文版。EchoLRC 的 Linux GUI 基于 **Qt 6 Widgets + Qt 6 Multimedia**，与 Windows 桌面端共用同一套 `src/gui/` 源码（项目目录树、可停靠/浮动/标签化工具窗口、任务队列、播放器、时间轴自绘控件、歌词校对表、中/英文界面、深/浅主题）。v0.6.0 起桌面端不再有固定的品牌大顶栏：菜单栏只有「文件 / 编辑 / 窗口 / 设置 / 帮助」，「设置」里切换界面语言、外观主题（深/浅/跟随系统）与本地日志（默认关闭）；「窗口」里显隐六个工具窗口并可恢复默认布局。Project、Task queue、Transcription settings、Player、Timeline、Lyrics proofreading 都是 `QDockWidget`，可拖到任意停靠区或拖出主窗口浮动，拖到另一面板上合并为标签页。
 
 ## 1. 支持范围与前置条件
 
@@ -59,17 +59,17 @@ sudo pacman -S --needed base-devel cmake ninja pkgconf \
 
 ## 2.5 直接使用现成二进制（可选）
 
-Release 资产 `EchoLRC-0.5.2-linux-x64-gui` 是 CI 在 Ubuntu 24.04（Qt 6.4.2、GCC、glibc 2.39）上真实编译的 x86_64 ELF（约 4.5 MB）：
+Release 资产 `EchoLRC-0.6.0-linux-x64-gui` 是 CI 在 Ubuntu 24.04（Qt 6.4.2、GCC、glibc 2.39）上真实编译的 x86_64 ELF（约 4.5 MB）：
 
 ```bash
-chmod +x EchoLRC-0.5.2-linux-x64-gui
+chmod +x EchoLRC-0.6.0-linux-x64-gui
 # Ubuntu 24.04 运行库（若已装开发包则自带）
 sudo apt install libqt6widgets6 libqt6multimedia6 qt6-wayland ffmpeg fonts-noto-cjk
-./EchoLRC-0.5.2-linux-x64-gui
+./EchoLRC-0.6.0-linux-x64-gui
 # 指定深/浅主题与中/英文（不影响持久配置）：
-./EchoLRC-0.5.2-linux-x64-gui --ui-theme dark --ui-lang zh
+./EchoLRC-0.6.0-linux-x64-gui --ui-theme dark --ui-lang zh
 # 在 CI 同一方式做离屏截图自测（不需要显示器）：
-QT_QPA_PLATFORM=offscreen ./EchoLRC-0.5.2-linux-x64-gui --screenshot out.png
+QT_QPA_PLATFORM=offscreen ./EchoLRC-0.6.0-linux-x64-gui --screenshot out.png
 ```
 
 > 该可执行文件动态链接系统的 Qt 6（要求 ≥ 6.4，glibc ≥ 2.39）。Debian 12 / Ubuntu 22.04 等旧发行版请按第 3 节在本机源码编译；若需 AppImage 等自带 Qt 的分发形式，请自行用 linuxdeploy 打包。

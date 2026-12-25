@@ -10,7 +10,7 @@
         [--nfpm path/to/nfpm]
 
 将生成：
-    echolrc_0.5.2_amd64.deb
+    echolrc_0.6.0_amd64.deb
     echolrc_0.5.2_arm64.deb
     echolrc-0.5.2-1.x86_64.rpm
     echolrc-0.5.2-1.aarch64.rpm

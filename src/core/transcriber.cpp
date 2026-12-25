@@ -241,6 +241,16 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
         result.error = "构建时未启用 whisper.cpp（ECHOLRC_WITH_WHISPER=OFF）";
         return result;
 #endif
+    } else if (engineType == Engine::Qwen3Asr) {
+        TranscribeResult partial = runQwen3Asr(prep.wavPath, options.modelPath, options, progress, cancel);
+        if (!partial.ok) {
+            result.error = partial.error;
+            result.cancelled = partial.cancelled;
+            return result;
+        }
+        allSegments = std::move(partial.segments);
+        result.chunkCount = partial.chunkCount;
+        if (!partial.language.empty()) result.language = partial.language;
     } else if (engineType == Engine::SherpaOnnx) {
         result.chunkCount = 1;
         TranscribeResult partial = runSherpaEngine(prep.wavPath, options.modelPath, options, progress, cancel);

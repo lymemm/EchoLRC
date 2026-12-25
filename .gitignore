@@ -37,3 +37,10 @@ __pycache__/
 /dist-win/
 /third_party/ffmpeg-android/lib/libffmpeg-unstripped.so
 
+
+# v0.6.0 移动端内置大模型（590MB，构建 APK 前从本机复制到 assets；不入 git）
+/android/app/src/main/assets/models/Qwen3-ASR-*.gguf
+/android/app/src/main/assets/models/silero-vad-*.gguf
+
+# v0.6.0 桌面内置 Qwen3-ASR Q8_0（850MB，本地打包时复制，不入 git）
+/resources/models/Qwen3-ASR-*.gguf

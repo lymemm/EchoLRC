@@ -134,6 +134,7 @@ QString formatTime(double seconds) {
 QString engineDescriptionEn(const std::string &id) {
     if (id == "whisper.cpp") return QStringLiteral("MIT. Fully local C/C++ inference on CPU (optional Vulkan/CUDA acceleration); Windows / Linux / Android, sentence-level timestamps.");
     if (id == "sherpa-onnx") return QStringLiteral("Apache-2.0 / MIT. Built-in sherpa-onnx offline inference via the C API (dlopen). Supports SenseVoiceSmall, Paraformer and Whisper ONNX models on Windows / Linux / Android.");
+    if (id == "qwen3-asr") return QStringLiteral("transcribe.cpp (MIT, ggml). Qwen3-ASR-0.6B GGUF: simplifier Chinese with punctuation and 30-language auto detection. No native timestamps: Silero VAD splits speech pauses and assigns sentence-level estimates. Windows 0.6.0 ships Q8_0; Android ships Q4_K_M.");
     if (id == "faster-whisper") return QStringLiteral("Desktop only (Windows / Linux). CPU int8 (or GPU). Bundled embedded Python 3.12 with faster-whisper 1.2.1 / CTranslate2 4.9.4 / PyAV 15.1.0 and an adapter; not available on Android.");
     return QString();
 }
@@ -1125,6 +1126,7 @@ void MainWindow::rebuildModelCombo(bool keepSelection) {
             if (eng == "whisper.cpp" && low.find("tiny") != std::string::npos) chosen = row;
             else if (eng == "sherpa-onnx" && (low.find("sense") != std::string::npos || low.find("paraformer") != std::string::npos)) chosen = row;
             else if (eng == "faster-whisper" && low.find("base") != std::string::npos) chosen = row;
+            else if (eng == "qwen3-asr" && low.find("q8_0") != std::string::npos) chosen = row;
         }
     }
     if (modelCombo_->count() == 0) {
@@ -1133,6 +1135,8 @@ void MainWindow::rebuildModelCombo(bool keepSelection) {
             msg = ui::tr("（没有适用于 sherpa-onnx 的模型：请导入 SenseVoiceSmall / Paraformer-zh，需含 model.onnx 或 model.int8.onnx + tokens.txt）");
         else if (eng == "faster-whisper")
             msg = ui::tr("（没有适用于 faster-whisper 的模型：请导入含 model.bin 的 CTranslate2 模型目录）");
+        else if (eng == "qwen3-asr")
+            msg = ui::tr("（没有 Qwen3-ASR 模型：需要 Qwen3-ASR-0.6B-*.gguf（transcribe.cpp 格式）与同目录的 silero-vad-v6.2-F32.gguf）");
         else
             msg = ui::tr("（没有适用于 whisper.cpp 的模型：请点击“导入模型…”选择 ggml-*.bin 或模型包 ZIP）");
         modelCombo_->addItem(msg, QString());
@@ -1160,6 +1164,7 @@ QString MainWindow::defaultModelForEngine(Engine eng) const {
         if (eng == Engine::WhisperCpp && low.find("tiny") != std::string::npos) return QString::fromStdString(p);
         if (eng == Engine::SherpaOnnx && (low.find("sense") != std::string::npos || low.find("paraformer") != std::string::npos)) return QString::fromStdString(p);
         if (eng == Engine::FasterWhisper && low.find("base") != std::string::npos) return QString::fromStdString(p);
+        if (eng == Engine::Qwen3Asr && low.find("q8_0") != std::string::npos) return QString::fromStdString(p);
     }
     return first;
 }
@@ -1185,6 +1190,8 @@ void MainWindow::onEngineChanged() {
             hint += ui::tr("\n⚠ 未找到 sherpa-onnx 模型：请用「文件 → 导入解压后的模型文件夹…」导入 SenseVoiceSmall / Paraformer-zh（需包含 model.onnx 或 model.int8.onnx 与 tokens.txt）。");
         else if (eng == Engine::FasterWhisper)
             hint += ui::tr("\n⚠ 未找到 faster-whisper 模型：请导入包含 model.bin 的 CTranslate2 模型目录。");
+        else if (eng == Engine::Qwen3Asr)
+            hint += ui::tr("\n⚠ 未找到 Qwen3-ASR 模型：需要 Qwen3-ASR-0.6B-Q8_0.gguf（桌面）/ Q4_K_M（移动）以及 silero-vad-v6.2-F32.gguf。");
         else
             hint += ui::tr("\n⚠ 尚未有可用的 whisper.cpp 模型：请点击“导入模型…”选择本地 ggml-*.bin 模型。");
     }

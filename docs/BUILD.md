@@ -359,6 +359,39 @@ cmake --build E:\DSHWorkspace\_vkbuild_out --target echolrc-gui echolrc-cli -j 8
 - 运行日志若为 `device 0: CPU (type: 0)` / `no GPU found`，说明 exe 不是带 Vulkan 后端的构建或系统无 Vulkan 设备。
 - `.github/workflows/build.yml` 的 windows job 已加入 Vulkan SDK 安装并传 `-DECHOLRC_WITH_VULKAN=ON`，可用于对照。`ECHOLRC_WITH_VULKAN` 默认 OFF，非 Windows 构建/CI 的 Unix 作业无需 SDK。
 
+### 4.3.2 Qwen3-ASR（transcribe.cpp + Silero VAD）引擎（v0.6.0 起 Windows/Android 内置）
+
+Qwen3-ASR-0.6B 的 GGUF（`general.architecture=qwen3_asr`、`stt.*` 元数据）不能由 whisper.cpp/sherpa-onnx 加载，需 [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)（MIT，自带 ggml）。EchoLRC 通过 CMake 选项 `ECHOLRC_WITH_QWEN3_ASR=ON` 编译 `src/core/qwen3_asr.cpp` 并链接一个独立的 `libtranscribe` 共享库（避免它自带的 ggml 与 whisper.cpp 的 ggml 静态符号冲突）。仓库 `third_party/transcribe/` 已带 C 头文件（`include/transcribe.h`、`include/transcribe/vad.h` 等）、LICENSE/THIRD-PARTY-LICENSES 与 Windows 运行时；Android 用在 `jniLibs/arm64-v8a/` 的 `libtranscribe.so`、`libggml*.so`。
+
+模型（`resources/models/` 或安装包 `models/`）：`Qwen3-ASR-0.6B-Q8_0.gguf`（桌面 850MB）/ `Q4_K_M.gguf`（Android 590MB）+ `silero-vad-v6.2-F32.gguf`（1.2MB，VAD 分段必需；可从 handy-computer/silero-vad-v6.2-gguf 下载）。`ModelStore` 在 Android 首次启动时把 Q4 + VAD 从 assets 复制到 `files/models`。
+
+**运行时构建（Windows MinGW 13.1，transcribe.cpp 0.6.0）**：
+
+```powershell
+$env:PATH = "D:\Qt\Tools\mingw1310_64\bin;D:\Qt\Tools\CMake_64\bin;D:\Qt\Tools\Ninja;" + $env:PATH
+cmake -S <transcribe.cpp 源码> -B E:\DSHWorkspace\_deps\transcribe_build_mingw -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  -DTRANSCRIBE_BUILD_SHARED=ON -DTRANSCRIBE_BUILD_TESTS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=OFF -DTRANSCRIBE_VULKAN=OFF `
+  -DCMAKE_C_FLAGS="-D_WIN32_WINNT=0x0601 -DWINVER=0x0601" -DCMAKE_CXX_FLAGS="-D_WIN32_WINNT=0x0601 -DWINVER=0x0601"
+cmake --build E:\DSHWorkspace\_deps\transcribe_build_mingw -j 8
+# 产物：bin\libtranscribe.dll、bin\ggml.dll、bin\ggml-base.dll、bin\ggml-cpu.dll；导入库 src\libtranscribe.dll.a
+```
+
+> MinGW 13 头文件没有 `THREAD_POWER_THROTTLING_STATE`；用 `_WIN32_WINNT=0x0601` 让 ggml-cpu 跳过该线程节能 API 段（MSVC 可用默认设置构建 transcribe-cli 验证模型）。如果使用 MinGW 链接 EchoLRC，`-DECHOLRC_TRANSCRIBE_LIBRARY=` 必须指向**不含中文/& 的 ASCII 路径**的 `libtranscribe.dll.a`（否则 GNU ld 可能返回 116 无诊断；本机用 `E:/DSHWorkspace/_deps/transcribe_build_mingw/src/libtranscribe.dll.a`）。把四个 DLL 放在 exe 同目录。
+
+**EchoLRC 配置（在 Vulkan GUI 构建基础上）**：
+
+```powershell
+cmake -S <ASCII 联接路径> -B <build> ... -DECHOLRC_WITH_VULKAN=ON -DECHOLRC_WITH_QWEN3_ASR=ON `
+  -DECHOLRC_TRANSCRIBE_LIBRARY=E:/DSHWorkspace/_deps/transcribe_build_mingw/src/libtranscribe.dll.a
+cmake --build <build> --target echolrc-gui echolrc-cli -j 8
+# 验证（应自动选 qwen3-asr；或显式 --engine qwen3-asr --model models\Qwen3-ASR-0.6B-Q8_0.gguf）
+<pack>\echolrc-cli.exe transcribe tests\fixtures\speech-zh.mp3 --engine qwen3-asr --model resources\models\Qwen3-ASR-0.6B-Q8_0.gguf --language auto --out <out>
+```
+
+**Android NDK r27**：`cmake -S <transcribe.cpp> -B transcribe_build_android -G Ninja -DCMAKE_TOOLCHAIN_FILE=$NDK/build/cmake/android.toolchain.cmake -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-24 -DTRANSCRIBE_BUILD_SHARED=ON -DTRANSCRIBE_BUILD_TESTS=OFF -DTRANSCRIBE_BUILD_EXAMPLES=OFF -DTRANSCRIBE_VULKAN=OFF`，把 `src/libtranscribe.so` 与 `ggml/src/libggml{,-base,-cpu}.so` 放到 `android/app/src/main/jniLibs/arm64-v8a/`。`android/app/src/main/jni/CMakeLists.txt` 已设 `ECHOLRC_WITH_QWEN3_ASR=ON`、`ECHOLRC_TRANSCRIBE_LIBRARY`。`assets/models/Qwen3-ASR-0.6B-Q4_K_M.gguf` 590MB 不入 git（`.gitignore`），本地打包前从 `E:\模型\ASR` 复制；VAD 与 Q4 都在 assets/models。Gradle `noCompress += "gguf"`。
+
+**时间机制/限制**：Qwen3-ASR 不原生输出时间戳（官方使用另一个 Qwen3-ForcedAligner；transcribe.cpp 不支持）。`qwen3_asr.cpp` 用 Silero VAD 把 16k float PCM 切成语音段（`max_speech_ms=12000`，threshold 0.5、min_speech 250ms、silence 100ms、pad 30ms），逐段 `transcribe_run`；段内按句末标点拆句，时间按 UTF-8 码点比例分配（**句级估算**，非逐词）。若不想要 VAD 近似时间，请使用 whisper.cpp 引擎。`ECHOLRC_VAD_MODEL` 环境变量可指定 VAD 文件；否则在 Qwen 模型同目录或内置 models 目录找 `silero-vad-v6.2-F32.gguf`。transcribe.cpp 的 Windows 路径用 `fopen` 非宽字符，模型请放 ASCII 路径（应用模型库即可）。
+
 ### 4.4 Linux（原生或 Zig 交叉）
 
 见 §2.4 / §2.5。没有 Qt 时 `-DECHOLRC_BUILD_GUI=OFF`。Zig 交叉编译时 `-DCMAKE_TOOLCHAIN_FILE=<绝对路径>`（CMake 对相对路径在新版本会警告），并从 ASCII 路径复制工程后构建（本机做法）；ARM64 必须加 `-DGGML_CPU_REPACK=OFF`。

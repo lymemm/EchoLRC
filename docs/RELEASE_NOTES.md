@@ -1,3 +1,50 @@
+# EchoLRC v0.6.0 发布说明
+
+发布日期：2026-12-25 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.0）
+
+**主题：新增内置 Qwen3-ASR-0.6B 高精度引擎（transcribe.cpp + Silero VAD 句级时间），替代原先默认的 whisper tiny。**
+
+### 背景与模型
+
+- 桌面端内置 **Qwen3-ASR-0.6B-Q8_0.gguf**（850,423,456 字节）；Android 内置 **Qwen3-ASR-0.6B-Q4_K_M.gguf**（589,560,480 字节）。两者来自用户提供的 `E:\模型\ASR`，是 [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) 的 GGUF（`general.architecture=qwen3_asr`、`stt.*` 元数据），不能用 whisper.cpp/sherpa-onnx 加载。
+- 新增 **Silero VAD v6.2** 辅助模型 `silero-vad-v6.2-F32.gguf`（1,241,056 字节，transcribe.cpp 官方配套，MIT）。
+- **关于时间戳**：Qwen3-ASR 模型本身不输出时间轴；官方带时间戳需要另一个 `Qwen3-ForcedAligner-0.6B`（transcribe.cpp 目前不支持）。本版本按用户选择采用 **VAD 分段估算句级时间**：Silero VAD 按停顿切成语音段（最长约 12 秒一段；连续语音会在最长停顿处再切），每段交给 Qwen3-ASR 识别；段内再按句末标点 `。！？；;!?…` 分成句，句子的起止时间按该段内 UTF-8 码点数比例分配。时间为**句级估算**，不是逐词/逐字 forced alignment；VAD 边界来自实际语音停顿。
+
+### 实现
+
+- 新增 `src/core/qwen3_asr.cpp`：调用 transcribe.cpp 的 C API（`transcribe_model_load_file` / `transcribe_session_init` / `transcribe_run`）与 VAD API（`transcribe_model_load_file` 的 VAD 角色 / `transcribe_vad_run`）；16kHz mono float PCM 输入；支持取消回调、进度提示、自动语言检测、语言提示（zh/en/yue/ja/ko 等 30 种）。
+- 新引擎 id **`qwen3-asr`**：`Engine::Qwen3Asr`、`parseEngine`/`engineId`/`listEngines`、`classifyModel` 识别 `qwen3-asr` GGUF（`family="qwen3-asr"`，Silero 文件归为 `vad` 不显示为 ASR 模型）、CLI `--engine qwen3-asr` 与自动默认模型（桌面 Q8_0 优先）、GUI 引擎列表/英文描述/无模型提示；GUI 默认选 Q8_0，Android 默认选 Q4_K_M。
+- `Config.defaultsRevision = 3`：带 Qwen 运行时的构建，新配置默认 `engine="qwen3-asr"`；旧配置（revision<3）若模型库中确有 Qwen 模型且原引擎是 whisper.cpp，则迁移到 qwen3-asr；无 Qwen 模型（如 Linux 构建）保持原默认。
+- **Windows**：以 MinGW 13.1 将 transcribe.cpp 0.6.0 编成独立共享运行时（`libtranscribe.dll` + `ggml.dll` / `ggml-base.dll` / `ggml-cpu.dll`，静态隔离它自带的 ggml，避免与 whisper.cpp 的 ggml 符号冲突）；EchoLRC 以 `ECHOLRC_WITH_QWEN3_ASR=ON` 链接其导入库。Windows 0.5.2 的 Vulkan whisper 构建选项保留。transcribe.cpp 编译需 `_WIN32_WINNT=0x0601`（MinGW 13 头文件缺 `THREAD_POWER_THROTTLING_STATE`）；本仓库内 `third_party/transcribe/` 含其 C 头文件、LICENSE/THIRD-PARTY-LICENSES、Windows DLL 与导入库。Qwen3-ASR 引擎当前用 CPU（Q8_0 在 RTX 3060 环境 CPU 上 4.85s 样本约 0.86s，已足够快）；未给 transcribe.cpp 开 Vulkan。
+- **Android**：用 NDK r27 交叉编译 transcribe.cpp 0.6.0 为 arm64-v8a 共享库（`libtranscribe.so` 37.8MB + `libggml*.so` 共 12.7MB）放入 `jniLibs/arm64-v8a`；`libasrcore.so` / `libecholrc_jni.so` 已重编并链接。`android/app/src/main/assets/models/` 打包 Q4_K_M 590MB 与 Silero VAD（`noCompress "gguf"`）；首次启动 `ModelStore.ensureBuiltinModel` 把二者复制到 `files/models` 并写 marker（`.builtin_qwen3_model_installed`），老安装升级也会补装；`ModelEntry` 将 qwen 模型归到 `qwen3-asr`，默认模型下拉优先选 Q4_K_M；Silero VAD 文件不显示为识别模型。Q4_K_M 大模型不进 git（`.gitignore` 忽略，打包前从本机复制）。
+- `tests/unit_tests.cpp`：更新引擎数量为 4，新增 `parseEngine("qwen3-asr")` / `engineId` 断言。
+- 文档：中英 README 增加 v0.6.0 段；`docs/BUILD.md` 增加 Qwen3-ASR/transcribe.cpp 构建说明；`docs/ARCHITECTURE.md`/`docs/RELEASE.md` 等同步；`docs/RELEASE_NOTES.md` 本段。
+
+### 实测（Windows，本机 RTX 3060 / i7 级 CPU）
+
+- `echolrc-cli.exe transcribe tests\fixtures\speech-zh.mp3 --engine qwen3-asr --model resources\models\Qwen3-ASR-0.6B-Q8_0.gguf --language auto --formats lrc,txt --out …` → exit 0，1.29s（4.85s 音频），生成：
+  ```
+  [00:00.16]今天天气很好。
+  [00:02.02]我们一起去公园散步吧。
+  ```
+  （2 个 VAD/标点分段，简体中文 + 标点；Silero VAD 日志 `silero_vad: using cpu backend`，Qwen3-ASR 输出与官方 transcribe-cli 的整段文本一致）。
+- 不给 `--engine/--model` 的新配置（带 Qwen 运行时的 Windows 构建）自动选中 `qwen3-asr` 与 `Qwen3-ASR-0.6B-Q8_0.gguf`：英文样本 `speech-en.wav`（9.35s）1.75s，3 个句级分段（Hello world. / This is a local speech recognition test. / The quick brown fox jumps over the lazy dog.），时间来自 VAD。
+- 前端 transcribe-cli 单独对比（CPU，Q8_0）：4.85s 中文样本 `realtime: 6x (861.2 ms)`，输出 `今天天气很好，我们一起去公园散步吧。`、`detected-language: zh`；证明模型/运行时本身可用。
+
+### 已知限制（重要）
+
+- **Qwen3-ASR 的时间轴是 VAD 句级估算**，不是官方 ForcedAligner 的逐词时间；同一 VAD 段内多句按字符比例分时。背景音乐/连续唱腔可能让 VAD 边界偏移或整段兜底，需要校对；可修改 `qwen3_asr.cpp` 中的 `max_speech_ms` 等参数进一步调优。
+- Qwen3-ASR 当前仅 CPU；不读取 `useGpu`/翻译选项（模型不支持 translate；transcribe.cpp 的 Qwen3-ASR 文档注明不支持 streaming/VAD 自带的 timestamps 等）。whisper.cpp 仍保留原有 Vulkan GPU 路径和作为可选回退引擎（安装包仍含 ggml-tiny）。
+- Android 0.6.0 的 APK 仅做打包/签名/静态校验，**未在真机点测**（构建时 adb 无设备）；Q4_K_M + 4 个 JNI `.so` 的 Android 运行需要后续真机验证。仅 arm64-v8a。
+- Windows 安装包体积显著增加（+Q8_0 850MB + VAD 1.2MB + 运行时 DLL），Android APK 从约 61MB 增至 666MB（Q4_K_M 590MB+VAD+运行时）；安装/首次启动需要相应磁盘空间与复制时间。
+- transcribe.cpp 的模型路径在 Windows 用 `fopen` 系接口（非宽字符）；发布路径（安装目录/`files/models`）为 ASCII，正常；如把模型手动放到含中文的自定义路径可能加载失败，请用应用内导入（存到用户模型库）或英文路径。
+- Linux 发布包仍为 whisper/ONNX 引擎，不含 Qwen 运行时与 Qwen 模型；`ECHOLRC_WITH_QWEN3_ASR` 默认 OFF（`third_party/transcribe/windows` 仅 Windows 运行时）。
+- 其余既有局限见下文 v0.5.x 段。
+
+---
+
 # EchoLRC v0.5.2 发布说明
 
 发布日期：2026-12-25 · 许可：GPL-3.0-or-later

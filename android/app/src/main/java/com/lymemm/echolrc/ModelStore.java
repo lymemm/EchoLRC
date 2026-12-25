@@ -31,23 +31,46 @@ public final class ModelStore {
         return dir;
     }
 
-    /** 首次启动时从 assets/models 复制内置基础模型（若已被用户删除则不重复复制）。 */
-    public static File ensureBuiltinModel(Context context) {
-        File dest = new File(modelsDir(context), "ggml-tiny-q5_1.bin");
-        if (dest.exists() && dest.length() > 1024 * 1024) return dest;
-        File marker = new File(context.getFilesDir(), ".builtin_model_installed");
-        if (marker.exists()) return null;  // 用户主动删除内置模型后不再恢复
-        try (InputStream in = context.getAssets().open("models/ggml-tiny-q5_1.bin");
-             OutputStream out = new FileOutputStream(dest)) {
-            byte[] buf = new byte[1024 * 1024];
+    public static final String BUILTIN_QWEN_MODEL = "Qwen3-ASR-0.6B-Q4_K_M.gguf";
+    public static final String VAD_MODEL = "silero-vad-v6.2-F32.gguf";
+
+    private static boolean copyAsset(Context context, String asset, File dest) {
+        File tmp = new File(dest.getAbsolutePath() + ".part");
+        try (InputStream in = context.getAssets().open(asset);
+             OutputStream out = new FileOutputStream(tmp)) {
+            byte[] buf = new byte[4 * 1024 * 1024];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-            marker.createNewFile();
-            return dest;
-        } catch (Exception e) {
+            out.flush();
             if (dest.exists()) dest.delete();
-            return null;
+            return tmp.renameTo(dest);
+        } catch (Exception e) {
+            if (tmp.exists()) tmp.delete();
+            return false;
         }
+    }
+
+    /**
+     * 首次启动时从 assets/models 复制 v0.6.0 内置 Qwen3-ASR Q4_K_M 模型（590 MB）与 Silero VAD 分段模型。
+     * 若用户已删除内置模型（有 marker）则不重复复制；升级用户也会补装一次新内置模型。
+     */
+    public static File ensureBuiltinModel(Context context) {
+        File dir = modelsDir(context);
+        File dest = new File(dir, BUILTIN_QWEN_MODEL);
+        File marker = new File(context.getFilesDir(), ".builtin_qwen3_model_installed");
+        if (!(dest.exists() && dest.length() > 500L * 1024 * 1024)) {
+            if (marker.exists()) return null;
+            if (!copyAsset(context, "models/" + BUILTIN_QWEN_MODEL, dest)) return null;
+        }
+        File vad = new File(dir, VAD_MODEL);
+        if (!(vad.exists() && vad.length() > 1024 * 1024)) {
+            copyAsset(context, "models/" + VAD_MODEL, vad);
+        }
+        try {
+            if (!marker.exists()) marker.createNewFile();
+        } catch (Exception ignored) {
+        }
+        return dest;
     }
 
     public static class ModelEntry {
@@ -63,7 +86,11 @@ public final class ModelStore {
             this.name = file.getName();
             this.bytes = file.length();
             String lower = name.toLowerCase();
-            if (lower.contains("large")) {
+            if (lower.contains("qwen3-asr") || lower.contains("qwen3_asr")) {
+                engine = "qwen3-asr";
+                tier = "均衡级";
+                note = "Qwen3-ASR 0.6B（transcribe.cpp GGUF）：简体中文+标点、30 语种；VAD 分段估算句级时间（内置，移动端 Q4_K_M）。";
+            } else if (lower.contains("large")) {
                 tier = "高精度级（不推荐移动端）";
                 note = "large 系列：仅建议桌面高配设备；手机端可能内存不足，不作推荐。";
             } else if (lower.contains("medium")) {
@@ -139,6 +166,7 @@ public final class ModelStore {
             }
             if (!f.isFile()) continue;
             String lower = f.getName().toLowerCase();
+            if (lower.contains("silero") || lower.contains("-vad-") || lower.endsWith("-vad.gguf")) continue;  // VAD 是分段辅助模型，不作为 ASR 模型列出
             if (lower.equals("config.json") || lower.equals("tokenizer.json") || lower.equals("vocabulary.txt")
                     || lower.equals("preprocessor_config.json") || lower.equals("tokens.txt") || lower.endsWith("-tokens.txt")) continue;
             if (lower.endsWith(".bin") || lower.endsWith(".gguf") || lower.endsWith(".onnx")) {

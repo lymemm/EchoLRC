@@ -196,11 +196,14 @@ void testModels() {
     CHECK(parseEngine("whisper.cpp", &ok) == Engine::WhisperCpp && ok);
     CHECK(parseEngine("sherpa-onnx", &ok) == Engine::SherpaOnnx && ok);
     CHECK(parseEngine("faster-whisper", &ok) == Engine::FasterWhisper && ok);
+    CHECK(parseEngine("qwen3-asr", &ok) == Engine::Qwen3Asr && ok);
+    CHECK(engineId(Engine::Qwen3Asr) == "qwen3-asr");
     CHECK(parseEngine("unknown-engine", &ok) == Engine::WhisperCpp && !ok);
     CHECK(engineId(Engine::WhisperCpp) == "whisper.cpp");
     auto engines = listEngines();
-    CHECK(engines.size() == 3);
+    CHECK(engines.size() == 4);
     CHECK(engines[0].available);
+    CHECK(engines[1].id == "qwen3-asr");
 
     // 配置读写往返
     fs::path dir = fs::current_path() / "test-tmp-models";

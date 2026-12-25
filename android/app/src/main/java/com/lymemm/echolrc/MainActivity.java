@@ -465,6 +465,7 @@ public class MainActivity extends AppCompatActivity {
             if (preferredModelName != null && preferredModelName.equals(models.get(i).name)) { selectedIndex = i; break; }
             if ("base".equals(models.get(i).name) && "faster-whisper".equals(models.get(i).engine)) { selectedIndex = i; break; }
             if ("sense-voice".equals(models.get(i).name) && "sherpa-onnx".equals(models.get(i).engine)) { selectedIndex = i; break; }
+            if ("Qwen3-ASR-0.6B-Q4_K_M.gguf".equals(models.get(i).name)) { selectedIndex = i; break; }
             if ("ggml-tiny-q5_1.bin".equals(models.get(i).name)) { selectedIndex = i; break; }
         }
         if (!models.isEmpty()) spinnerModel.setSelection(selectedIndex);

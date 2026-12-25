@@ -11,8 +11,8 @@ android {
         applicationId = "com.lymemm.echolrc"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.5.2"
+        versionCode = 9
+        versionName = "0.6.0"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -79,7 +79,7 @@ android {
 
     androidResources {
         // 音频与模型通过 SAF 选择，应用不申请网络权限
-        noCompress += listOf("bin")
+        noCompress += listOf("bin", "gguf")
     }
 }
 

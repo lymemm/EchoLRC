@@ -48,6 +48,8 @@ Engine parseEngine(const std::string &id, bool *ok) {
         return Engine::SherpaOnnx;
     if (s == "faster-whisper" || s == "fasterwhisper" || s == "faster_whisper" || s == "whisperx")
         return Engine::FasterWhisper;
+    if (s == "qwen3-asr" || s == "qwen3_asr" || s == "qwen3asr" || s == "qwen3" || s.rfind("qwen3-asr-", 0) == 0)
+        return Engine::Qwen3Asr;
     if (ok) *ok = false;
     return Engine::WhisperCpp;
 }
@@ -57,6 +59,7 @@ std::string engineId(Engine engine) {
         case Engine::WhisperCpp: return "whisper.cpp";
         case Engine::SherpaOnnx: return "sherpa-onnx";
         case Engine::FasterWhisper: return "faster-whisper";
+        case Engine::Qwen3Asr: return "qwen3-asr";
     }
     return "whisper.cpp";
 }
@@ -69,6 +72,19 @@ std::vector<EngineInfo> listEngines() {
         e.name = "whisper.cpp（通用引擎）";
         e.description = "MIT 协议，C/C++ 全本地推理，支持 CPU 与 Vulkan/CUDA 加速；Windows / Linux / Android 通用，自带句级时间戳。";
         e.available = true;
+        list.push_back(e);
+    }
+    {
+        EngineInfo e;
+        e.id = "qwen3-asr";
+        e.name = "Qwen3-ASR（内置 · 中文/多语种高精度）";
+        e.description = "transcribe.cpp（MIT，ggml）推理 Qwen3-ASR-0.6B GGUF：简体中文+标点、30 语种自动检测。没有原生时间戳，用 Silero VAD 按停顿分段估算句级时间（非逐词）。Windows 0.6.0 内置 Q8_0；Android 内置 Q4_K_M。";
+#ifdef ECHOLRC_HAVE_QWEN3_ASR
+        e.available = true;
+#else
+        e.available = false;
+        e.unavailableReason = "此构建未启用 Qwen3-ASR（ECHOLRC_WITH_QWEN3_ASR=OFF）。";
+#endif
         list.push_back(e);
     }
     {
@@ -179,6 +195,23 @@ ModelInfo classifyModel(const std::string &path) {
         }
     }
 
+    if (name.find("silero") != std::string::npos) {
+        info.family = "vad";
+        info.tier = "other";
+        info.note = "Silero VAD 语音活动检测模型：Qwen3-ASR 分段辅助模型，不用于直接语音识别。";
+        return info;
+    }
+    if (name.find("qwen3-asr") != std::string::npos || name.find("qwen3_asr") != std::string::npos) {
+        info.family = "qwen3-asr";
+        info.tier = "balanced";
+        if (name.find("q8_0") != std::string::npos)
+            info.note = "Qwen3-ASR 0.6B Q8_0（transcribe.cpp GGUF）：Windows 桌面内置；简体+标点，VAD 句级时间。";
+        else if (name.find("q4_k_m") != std::string::npos)
+            info.note = "Qwen3-ASR 0.6B Q4_K_M（transcribe.cpp GGUF）：Android 内置；简体+标点，VAD 句级时间。";
+        else
+            info.note = "Qwen3-ASR 0.6B（transcribe.cpp GGUF）：用 Silero VAD 分段估算句级时间。";
+        return info;
+    }
     if (combined.find("sensevoice") != std::string::npos || combined.find("sense-voice") != std::string::npos || combined.find("paraformer") != std::string::npos) {
         info.family = "sherpa-onnx";
         info.tier = "chinese";
@@ -501,7 +534,13 @@ std::vector<std::string> splitFormats(const std::string &csv) {
 Config loadConfig(const std::string &path, std::string *error) {
     Config config;
     std::error_code ec;
-    if (!fs::exists(fs::u8path(path), ec)) return config;
+    if (!fs::exists(fs::u8path(path), ec)) {
+#ifdef ECHOLRC_HAVE_QWEN3_ASR
+        // v0.6.0：带 Qwen3-ASR 运行时的构建，无配置文件时默认使用 Qwen3-ASR（若无模型，GUI 会提示无可用模型）
+        config.engine = "qwen3-asr";
+#endif
+        return config;
+    }
     bool ok = false;
     std::string text = readTextFile(path, &ok);
     if (!ok) {
@@ -552,6 +591,19 @@ Config loadConfig(const std::string &path, std::string *error) {
             config.defaultsRevision = 2;
         }
         config.embedMp3 = config.embedUslt || config.embedSylt;
+        if (rev < 3) {
+            // v0.6.0：带 Qwen3-ASR 运行时且模型库里确实有 Qwen 模型时，把旧默认 whisper.cpp 迁到 qwen3-asr；
+            // 否则（如 Linux 构建未带 Qwen，或用户选择过 sherpa/faster）保持原引擎。
+#ifdef ECHOLRC_HAVE_QWEN3_ASR
+            try {
+                bool hasQwen = false;
+                for (const auto &mi : scanModelLibraries()) if (mi.family == "qwen3-asr") { hasQwen = true; break; }
+                if (hasQwen && (config.engine.empty() || config.engine == "whisper.cpp")) config.engine = "qwen3-asr";
+            } catch (...) {
+            }
+#endif
+            config.defaultsRevision = 3;
+        }
     } catch (const std::exception &ex) {
         if (error) *error = std::string("配置文件解析失败: ") + ex.what();
     }
@@ -570,7 +622,7 @@ bool saveConfig(const std::string &path, const Config &config, std::string *erro
     j["embedMp3"] = config.embedUslt || config.embedSylt;
     j["embedUslt"] = config.embedUslt;
     j["embedSylt"] = config.embedSylt;
-    j["defaultsRevision"] = 2;
+    j["defaultsRevision"] = 3;
     j["backup"] = config.backup;
     j["denoise"] = config.denoise;
     j["normalizeLoudness"] = config.normalizeLoudness;

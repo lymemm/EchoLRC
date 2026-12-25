@@ -10,7 +10,7 @@
 
 namespace echolrc {
 
-inline constexpr const char *kVersion = "0.5.2";
+inline constexpr const char *kVersion = "0.6.0";
 inline constexpr const char *kAppName = "EchoLRC";
 
 // ---------------------------------------------------------------- 基础结构
@@ -54,7 +54,7 @@ bool writeTextFile(const std::string &path, const std::string &content, std::str
 std::string readTextFile(const std::string &path, bool *ok = nullptr);
 
 // ---------------------------------------------------------------- 模型与引擎
-enum class Engine { WhisperCpp = 0, SherpaOnnx = 1, FasterWhisper = 2 };
+enum class Engine { WhisperCpp = 0, SherpaOnnx = 1, FasterWhisper = 2, Qwen3Asr = 3 };
 
 struct EngineInfo {
     std::string id;
@@ -127,7 +127,7 @@ struct Config {
     double offsetSeconds = 0.0;
     int maxSegmentChars = 0;
     bool logging = false;      // 本地日志，默认关闭；在设置中显式开启后才写入日志文件
-    int defaultsRevision = 2;  // 2 = v0.5.0 新默认值；旧配置(缺失/1)首次加载时自动迁移
+    int defaultsRevision = 3;  // 3 = v0.6.0 Qwen3-ASR 默认引擎（仅带 Qwen 运行时的构建）；旧配置自动迁移
 };
 std::string defaultConfigPath();
 Config loadConfig(const std::string &path, std::string *error = nullptr);
@@ -186,6 +186,10 @@ TranscribeResult transcribeStandardWav(const std::string &wavPath, const Transcr
 // 仅执行 whisper.cpp 推理，返回原始分段（不写文件）
 TranscribeResult runWhisperEngine(const std::string &wavPath, const std::string &modelPath,
                                   const TranscribeOptions &options, ProgressFn progress, CancelFn cancel);
+// Qwen3-ASR（transcribe.cpp）引擎：Silero VAD 分段 + Qwen3-ASR 逐段识别，返回句级估算时间（v0.6.0）
+TranscribeResult runQwen3Asr(const std::string &wavPath, const std::string &modelPath,
+                             const TranscribeOptions &options, ProgressFn progress = {}, CancelFn cancel = {});
+bool hasQwen3AsrSupport();
 // 从标准 WAV 读取时长
 double wavDurationSeconds(const std::string &wavPath);
 

@@ -7,7 +7,7 @@
 !include "LogicLib.nsh"
 
 !define APP_NAME "EchoLRC"
-!define APP_VERSION "0.5.2"
+!define APP_VERSION "0.6.0"
 !define APP_PUBLISHER "lymemm"
 !define APP_URL "https://github.com/lymemm"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\EchoLRC"
@@ -23,7 +23,7 @@ SetCompressor /SOLID lzma
 SetCompressorDictSize 64
 BrandingText "EchoLRC · 离线音频转文字与歌词生成"
 
-VIProductVersion "0.5.2.0"
+VIProductVersion "0.6.0.0"
 VIAddVersionKey "ProductName" "EchoLRC"
 VIAddVersionKey "CompanyName" "lymemm"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
@@ -52,10 +52,10 @@ VIAddVersionKey "LegalCopyright" "GPL-3.0-or-later"
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
-LangString DESC_SecApp ${LANG_SIMPCHINESE} "EchoLRC 桌面应用（Qt 界面 + 内置 whisper.cpp 本地识别）。完全离线，无需网络。"
-LangString DESC_SecApp ${LANG_ENGLISH} "EchoLRC desktop application (Qt UI + built-in whisper.cpp local inference). Fully offline."
-LangString DESC_SecModel ${LANG_SIMPCHINESE} "内置 whisper.cpp tiny Q5_1 模型（约 31 MB），开箱即用。取消后仍可在应用内手动导入其他模型。"
-LangString DESC_SecModel ${LANG_ENGLISH} "Built-in whisper.cpp tiny Q5_1 model (~31 MB) so the app works out of the box. You can import other local models later."
+LangString DESC_SecApp ${LANG_SIMPCHINESE} "EchoLRC 桌面应用（Qt 界面 + 内置 Qwen3-ASR-0.6B Q8_0 本地识别，VAD 句级时间；whisper.cpp 可选）。完全离线，无需网络。"
+LangString DESC_SecApp ${LANG_ENGLISH} "EchoLRC desktop application (Qt UI + built-in Qwen3-ASR-0.6B Q8_0 local inference with VAD sentence timing; whisper.cpp optional). Fully offline."
+LangString DESC_SecModel ${LANG_SIMPCHINESE} "内置 Qwen3-ASR-0.6B Q8_0（约 811 MiB）、Silero VAD（约 1.2 MB）与 whisper tiny Q5_1（约 31 MB）回退模型。"
+LangString DESC_SecModel ${LANG_ENGLISH} "Built-in Qwen3-ASR-0.6B Q8_0 (~811 MiB), Silero VAD (~1.2 MB) and the whisper tiny Q5_1 fallback (~31 MB)."
 LangString DESC_SecFFmpeg ${LANG_SIMPCHINESE} "内置 FFmpeg（GPL 共享构建），用于 MP3/WAV/FLAC/M4A 解码与 16kHz 单声道标准化。"
 LangString DESC_SecFFmpeg ${LANG_ENGLISH} "Bundled FFmpeg (GPL shared build) for decoding MP3/WAV/FLAC/M4A into 16 kHz mono PCM."
 LangString DESC_SecCli ${LANG_SIMPCHINESE} "命令行工具 echolrc-cli：批量识别、导出 LRC/SRT/VTT/TXT、写入 MP3 内嵌歌词。"
@@ -81,7 +81,7 @@ Section "EchoLRC 桌面应用 (必需) / Desktop app (required)" SEC_APP
   WriteRegStr HKLM "Software\Classes\*\shell\EchoLRC\command" "" "`$\"$INSTDIR\EchoLRC.exe`$\" `$\"%1`$\""
 SectionEnd
 
-Section "内置模型 tiny-Q5_1 / Built-in model" SEC_MODEL
+Section "内置模型 Qwen3-ASR Q8_0 + VAD (+ tiny) / Built-in models" SEC_MODEL
   SetOutPath "$INSTDIR\models"
   File "${ROOT}\resources\models\ggml-tiny-q5_1.bin"
 SectionEnd
