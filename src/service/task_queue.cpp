@@ -2,6 +2,7 @@
 #include "task_queue.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <exception>
 #include <filesystem>
@@ -451,6 +452,9 @@ void TaskQueue::processTaskById(uint64_t taskId) {
     to.separationCommand = opts.separationCommand;
 
     // 调用方持有 mutex_ 时才查找并使用任务指针。
+    // v0.6.1：暂停不仅要阻止领取新任务，还要中止当前正在进行的识别；
+    // 把当前任务退回 Pending（继续时从头重新识别）。
+    std::atomic<bool> pauseAborted{false};
     auto findTaskLocked = [this, taskId]() -> TaskItem * {
         for (auto &t : tasks_)
             if (t.id == taskId) return &t;
@@ -472,9 +476,14 @@ void TaskQueue::processTaskById(uint64_t taskId) {
             }
             notify();
         },
-        [this]() -> bool {
+        [this, &pauseAborted]() -> bool {
             std::lock_guard<std::mutex> lock(mutex_);
-            return cancelActive_;
+            if (cancelActive_) return true;
+            if (paused_) {
+                pauseAborted.store(true);
+                return true;
+            }
+            return false;
         });
 
     ExportOptions eo;
@@ -497,7 +506,20 @@ void TaskQueue::processTaskById(uint64_t taskId) {
         std::lock_guard<std::mutex> lock(mutex_);
         auto *task = findTaskLocked();
         if (!task) return;
-        if (cancelActive_ || tr.cancelled) {
+        if (cancelActive_) {
+            task->state = TaskState::Cancelled;
+            task->message = "已取消";
+            return;
+        }
+        if (pauseAborted.load() || (paused_ && tr.cancelled)) {
+            // 暂停中止：退回待处理，等「继续」时重新开始；不算失败/取消。
+            task->state = TaskState::Pending;
+            task->progress = 0;
+            task->error.clear();
+            task->message = paused_ ? "已暂停" : "等待继续";
+            return;
+        }
+        if (tr.cancelled) {
             task->state = TaskState::Cancelled;
             task->message = "已取消";
             return;

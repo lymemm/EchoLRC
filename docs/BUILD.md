@@ -359,13 +359,13 @@ cmake --build E:\DSHWorkspace\_vkbuild_out --target echolrc-gui echolrc-cli -j 8
 - 运行日志若为 `device 0: CPU (type: 0)` / `no GPU found`，说明 exe 不是带 Vulkan 后端的构建或系统无 Vulkan 设备。
 - `.github/workflows/build.yml` 的 windows job 已加入 Vulkan SDK 安装并传 `-DECHOLRC_WITH_VULKAN=ON`，可用于对照。`ECHOLRC_WITH_VULKAN` 默认 OFF，非 Windows 构建/CI 的 Unix 作业无需 SDK。
 
-### 4.3.2 Qwen3-ASR（transcribe.cpp + Silero VAD）引擎（v0.6.0 起 Windows/Android 内置）
+### 4.3.2 Qwen3-ASR（transcribe.cpp + Silero VAD）引擎（v0.6.1 起 Windows/Android 内置）
 
 Qwen3-ASR-0.6B 的 GGUF（`general.architecture=qwen3_asr`、`stt.*` 元数据）不能由 whisper.cpp/sherpa-onnx 加载，需 [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)（MIT，自带 ggml）。EchoLRC 通过 CMake 选项 `ECHOLRC_WITH_QWEN3_ASR=ON` 编译 `src/core/qwen3_asr.cpp` 并链接一个独立的 `libtranscribe` 共享库（避免它自带的 ggml 与 whisper.cpp 的 ggml 静态符号冲突）。仓库 `third_party/transcribe/` 已带 C 头文件（`include/transcribe.h`、`include/transcribe/vad.h` 等）、LICENSE/THIRD-PARTY-LICENSES 与 Windows 运行时；Android 用在 `jniLibs/arm64-v8a/` 的 `libtranscribe.so`、`libggml*.so`。
 
 模型（`resources/models/` 或安装包 `models/`）：`Qwen3-ASR-0.6B-Q8_0.gguf`（桌面 850MB）/ `Q4_K_M.gguf`（Android 590MB）+ `silero-vad-v6.2-F32.gguf`（1.2MB，VAD 分段必需；可从 handy-computer/silero-vad-v6.2-gguf 下载）。`ModelStore` 在 Android 首次启动时把 Q4 + VAD 从 assets 复制到 `files/models`。
 
-**运行时构建（Windows MinGW 13.1，transcribe.cpp 0.6.0）**：
+**运行时构建（Windows MinGW 13.1，transcribe.cpp 0.6.1）**：
 
 ```powershell
 $env:PATH = "D:\Qt\Tools\mingw1310_64\bin;D:\Qt\Tools\CMake_64\bin;D:\Qt\Tools\Ninja;" + $env:PATH

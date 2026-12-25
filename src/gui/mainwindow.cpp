@@ -462,7 +462,7 @@ void MainWindow::buildUi() {
     startButton_->setToolTip(ui::tr("开始处理队列。首次识别前请确认已选择本地模型"));
     pauseButton_ = new QPushButton(ui::tr("暂停"));
     pauseButton_->setObjectName("toolButton");
-    pauseButton_->setToolTip(ui::tr("暂停后不再领取新任务；再次点击继续"));
+    pauseButton_->setToolTip(ui::tr("暂停：中止当前任务并挂起队列；再次点击继续（当前任务会从头重新识别）"));
     auto *clearBtn = new QPushButton(ui::tr("清空"));
     clearBtn->setObjectName("toolButton");
     auto *removeBtn = new QPushButton(ui::tr("移除"));
@@ -2066,7 +2066,9 @@ void MainWindow::onPlayerPosition(qint64 position) {
     if (positionSlider_->isSliderDown()) return;
     const qint64 dur = player_->duration();
     if (dur > 0) positionSlider_->setValue(static_cast<int>(position * 1000 / dur));
-    if (auto *clock = centralWidget()->findChild<QLabel *>("clockLabel")) {
+    // v0.6.1：本窗口没有 setCentralWidget（centralWidget() 恒为 nullptr），原先在这里解引用空指针，
+    // 播放一开始触发 positionChanged 就在 qt_qFindChild_helper 崩溃（Qt6Core.dll 偏移 0xc5404）。
+    if (auto *clock = findChild<QLabel *>("clockLabel")) {
         clock->setText(QString("%1 / %2").arg(formatTime(position / 1000.0).left(5), formatTime(dur / 1000.0).left(5)));
     }
     // 更新播放头在时间轴的反向联动（仅选中，不改变用户编辑）
@@ -2139,9 +2141,9 @@ void MainWindow::dropEvent(QDropEvent *event) {
             if (queue_.addFile(p.toUtf8().toStdString(), &err)) ++added;
         }
     }
-    statusBar()->showMessage(ui::tr("拖入添加：%1 个音频文件%2").arg(added).arg(folders ? ui::tr("（来自 %1 个文件夹）").arg(folders) : QString()), 4000);
+    statusBar()->showMessage(ui::tr("拖入添加：%1 个音频文件%2（未自动开始，点击「开始识别」后再执行）").arg(added).arg(folders ? ui::tr("（来自 %1 个文件夹）").arg(folders) : QString()), 5000);
     applySnapshot(queue_.snapshot());
-    if (added > 0) autoStartAfterAdd();
+    // v0.6.1：拖入只加入队列，不自动开始识别（用户要求）；其它添加路径保持原行为。
     event->acceptProposedAction();
 }
 
@@ -2261,6 +2263,13 @@ void MainWindow::prepareScreenshotForTest() {
     }
     if (const int restart = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_RESTART_MS"); restart > 0) {
         QTimer::singleShot(restart, this, [this]() { onStart(); });
+    }
+    // v0.6.1 自动化回归钩子：点击底部播放（验证不再因 centralWidget()==nullptr 崩溃）、点击暂停（验证当前任务被挂起为 Pending）
+    if (const int playMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_PLAY_MS"); playMs > 0) {
+        QTimer::singleShot(playMs, this, [this]() { if (currentTaskId_ != 0) onPlayPause(); });
+    }
+    if (const int pauseMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_PAUSE_MS"); pauseMs > 0) {
+        QTimer::singleShot(pauseMs, this, [this]() { onPauseResume(); });
     }
     // 使用内置示例分段展示时间轴与编辑表的版式（不写任何文件）
     std::vector<Segment> demo = {

@@ -2,10 +2,10 @@
 
 本文档说明如何从源码构建 EchoLRC Android 版。**只提供中文版。**
 
-## 0. 发布产物与签名（v0.4.0 起；v0.6.0 为 versionCode 8）
+## 0. 发布产物与签名（v0.4.0 起；v0.6.1 为 versionCode 8）
 
 - **发布使用 release 正式签名 APK（非 debuggable）**：
-  `dist/android/EchoLRC-0.6.0-arm64-v8a-release.apk`
+  `dist/android/EchoLRC-0.6.1-arm64-v8a-release.apk`
   构建命令：`assembleRelease`（APK Signature Scheme v2/v3；证书 `CN=EchoLRC, OU=Release, O=EchoLRC, C=CN`，RSA 4096）。
 - `debug` 构建仅用于开发调试，**不再作为 Release 资产发布**。
 - 签名密钥库与口令**不提交到仓库**，放在仓库外，通过 Gradle 属性或环境变量传入：
@@ -49,9 +49,9 @@ java.exe -Xmx2048m -cp gradle\wrapper\gradle-wrapper.jar org.gradle.wrapper.Grad
 $bt = "$env:ANDROID_HOME\build-tools\36.0.0"
 & "$bt\apksigner.bat" verify --verbose --print-certs app\build\outputs\apk\release\app-release.apk   # v2/v3 true，非 v1；证书 DN 为 EchoLRC Release
 & "$bt\aapt.exe" dump badging app\build\outputs\apk\release\app-release.apk | Select-String "package:|sdkVersion|targetSdkVersion|uses-permission|native-code"   # 无 debuggable；无 INTERNET
-Copy-Item app\build\outputs\apk\release\app-release.apk ..\..\dist\android\EchoLRC-0.6.0-arm64-v8a-release.apk
+Copy-Item app\build\outputs\apk\release\app-release.apk ..\..\dist\android\EchoLRC-0.6.1-arm64-v8a-release.apk
 # 真机安装（HyperOS/MIUI 上 adb install 可能报 INSTALL_FAILED_USER_RESTRICTED，先推到 /data/local/tmp 再用 pm install）：
-adb push dist\android\EchoLRC-0.6.0-arm64-v8a-release.apk /data/local/tmp/echolrc.apk
+adb push dist\android\EchoLRC-0.6.1-arm64-v8a-release.apk /data/local/tmp/echolrc.apk
 adb shell pm install -r -t /data/local/tmp/echolrc.apk
 adb shell dumpsys package com.lymemm.echolrc | findstr /i "versionName versionCode"
 ```

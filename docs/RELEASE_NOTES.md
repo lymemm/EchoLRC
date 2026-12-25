@@ -1,3 +1,26 @@
+# EchoLRC v0.6.1 发布说明
+
+发布日期：2026-12-25 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.1）
+
+**v0.6.1 是 v0.6.0（Qwen3-ASR 引擎）的修复版；v0.6.0 的 Release 已撤回，请使用 v0.6.1。**
+
+### 三项修复
+
+1. **拖入任务队列不再自动开始识别**：`dropEvent()` 去掉 `autoStartAfterAdd()`。拖入文件/文件夹只加入队列并提示「未自动开始，点击『开始识别』后再执行」。通过「添加音频文件…/添加文件夹…」对话框添加的路径保持原有自动开始行为（如希望全部手动，可再调整）。
+2. **底部「暂停」现在真正暂停**：此前 `TaskQueue::pause()` 只把 `paused_=true`（不再领取新任务），正在运行的 whisper.cpp / Qwen3-ASR 识别并不会停，所以只有一个任务时看起来完全无效。现在任务运行时的取消检查同时看 `cancelActive_` 与 `paused_`；暂停会通过取消回调中止当前推理，在 `processTaskById` 中把该任务退回 `Pending`、进度清 0、消息「已暂停」，不算取消/失败；点「继续」后 worker 从头重新执行该任务（不是断点续算）。`cancelAll()` 仍优先标记 Cancelled。
+3. **修复点击「播放」闪退（访问冲突 0xc0000005）**：Windows 事件日志与崩溃 dump 指向 `Qt6Core.dll` 的 `qt_qFindChild_helper`（RVA 0xc5404 / 导出 `_Z20qt_qFindChild_helper...`）。根因是 `onPlayerPosition()` 中 `centralWidget()->findChild<QLabel *>("clockLabel")`：本窗口从未调用 `setCentralWidget`，`centralWidget()` 恒为 nullptr，QMediaPlayer 一发出 `positionChanged` 就崩溃（0.5.1 已有此问题）。现改为 `this->findChild<QLabel *>("clockLabel")`。同时暂停按钮 tooltip 更新为「中止当前任务并挂起队列；继续时从头重新识别」。
+
+### 版本与打包
+
+- 版本统一 **0.6.1**：CMake、`kVersion`、`app.rc/app.res`（FileVersion/ProductVersion 均 0.6.1）、NSIS、Android `versionCode 10 / versionName 0.6.1`、Linux 脚本与文档。
+- 功能同 v0.6.0：新增 Qwen3-ASR-0.6B 引擎（transcribe.cpp + Silero VAD 句级时间；Windows Q8_0、Android Q4_K_M），Windows whisper.cpp Vulkan GPU 后端保留，whisper tiny 仍为可选回退。v0.6.0 的全部资产已重新构建为 0.6.1。
+- 回归：MSVC 核心/CLI 单元测试通过；MinGW Vulkan+Qwen GUI/CLI 编译通过；Android 0.6.1 APK 重新签名构建（versionCode 10），Linux 4 包与 GUI 重新生成；本机实测 CLI `qwen3-asr`（中文 4.85s 样本约 1.3s）与英文样本句级时间正常。
+- 已知限制同 v0.6.0（VAD 句级估算非逐词；Qwen 仅 CPU；Android 0.6.1 仅静态校验，构建时 adb 无设备；Windows 安装包约 977 MiB，APK 约 666 MB）。
+
+---
+
 # EchoLRC v0.6.0 发布说明
 
 发布日期：2026-12-25 · 许可：GPL-3.0-or-later

@@ -10,7 +10,7 @@
 
 namespace echolrc {
 
-inline constexpr const char *kVersion = "0.6.0";
+inline constexpr const char *kVersion = "0.6.1";
 inline constexpr const char *kAppName = "EchoLRC";
 
 // ---------------------------------------------------------------- 基础结构
