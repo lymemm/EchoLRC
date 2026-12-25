@@ -74,12 +74,26 @@ jobs:
           python -m pip install --upgrade pip aqtinstall
           python -m aqt install-qt windows desktop 6.8.3 win64_mingw -m qtmultimedia -O C:\Qt
           python -m aqt install-tool windows desktop tools_mingw1310 -O C:\Qt
-      - name: 编译 GUI
+      - name: 安装 Vulkan SDK（whisper.cpp Vulkan 后端）
+        shell: pwsh
+        run: |
+          $ver = '1.4.370.0'
+          $installer = Join-Path $env:RUNNER_TEMP "vulkan-sdk-$ver.exe"
+          Invoke-WebRequest -Uri "https://sdk.lunarg.com/sdk/download/$ver/windows/vulkan-sdk-$ver.exe" -OutFile $installer
+          $sdk = "C:\VulkanSDK\$ver"
+          $p = Start-Process -FilePath $installer -ArgumentList @('--root', $sdk, '--accept-licenses', '--default-answer', '--confirm-command', 'install') -PassThru -Wait
+          if ($p.ExitCode -ne 0 -or -not (Test-Path "$sdk\Bin\glslc.exe") -or -not (Test-Path "$sdk\Include\vulkan\vulkan.h")) { throw "Vulkan SDK install failed exit=$($p.ExitCode)" }
+          "VULKAN_SDK=$sdk" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$sdk\Bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          & "$sdk\Bin\glslc.exe" --version
+      - name: 编译 GUI（含 Vulkan GPU 后端）
         shell: pwsh
         run: |
           $env:Path = "C:\Qt\Tools\mingw1310_64\bin;C:\Qt\6.8.3\mingw_64\bin;" + $env:Path
-          cmake -S . -B build-gui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/mingw_64 -DECHOLRC_BUILD_TESTS=OFF
+          cmake -S . -B build-gui -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=C:/Qt/6.8.3/mingw_64 -DECHOLRC_BUILD_TESTS=OFF -DECHOLRC_WITH_VULKAN=ON
+          if ($LASTEXITCODE) { throw "cmake configure failed" }
           cmake --build build-gui --target echolrc-gui echolrc-cli -j 8
+          if ($LASTEXITCODE) { throw "cmake build failed" }
       - name: 暂存 + windeployqt
         id: windows_stage
         shell: pwsh

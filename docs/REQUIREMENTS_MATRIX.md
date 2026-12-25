@@ -69,7 +69,7 @@
 | 要求 | 状态 | 说明 |
 |---|---|---|
 | whisper.cpp 默认通用引擎，全平台 | ✅ | 内置；MIT 源码内嵌；CPU 后端已实测 |
-| 支持 Vulkan/CUDA 加速 | ⚠️ | `ECHOLRC_WITH_VULKAN` 开关、`--gpu`；本机未编译/未测试 GPU；CUDA 未内置 |
+| 支持 Vulkan/CUDA 加速 | ✅/⚠️ | Windows 0.5.2 发布包启用 ggml Vulkan（`-DECHOLRC_WITH_VULKAN=ON`），本机 RTX 3060 实测 `using Vulkan0 backend`、GPU 显存有活动、相同样本比 CPU 快约 4–80×（冷/热缓存）；CUDA 未内置、其他平台/其他引擎未验证 |
 | whisper.cpp 量化模型/自带时间戳 | ✅ | ggml Q5_1 等通用；`whisper_full_get_segment_t0/t1` 10ms，`token_timestamps=true` |
 | sherpa-onnx（中文增强）全平台 | ⚠️ | 适配器协议+状态检测；示例脚本；未内置运行时/未实测 |
 | faster-whisper/WhisperX 桌面 N 卡 | ⚠️ | 外部适配器（仅桌面，Android 标记不可用）；示例脚本；未实测 |
@@ -104,7 +104,7 @@
 |---|---|---|
 | Windows MSVC/MinGW、x64 | ✅ | MSVC 14.44 + MinGW 13.1 均构建成功 |
 | N 卡 CUDA（faster-whisper） | ⚠️ | 外部适配器示例（device="auto"）；未测试 CUDA |
-| whisper.cpp CPU/Vulkan | ✅/⚠️ | CPU 实测；Vulkan 开关未实测 |
+| whisper.cpp CPU/Vulkan | ✅ | CPU 实测（0.5.1 回退）；Windows 0.5.2 启用 Vulkan 并实测 RTX 3060 GPU 推理成功、日志/显存/耗时三项证据见 RELEASE_NOTES |
 | Linux GCC+CMake，x64/ARM64 | ⚠️→✅ x64 / ⚠️ ARM64 | Zig 交叉构建 CLI；x86_64 版本在 Debian 13（GCC 实际运行，非在该机编译）实测安装与功能；ARM64 仅 ELF/包结构校验 |
 | Linux 全引擎兼容 | ⚠️ | whisper.cpp 静态编译进 ELF；外部适配器为平台无关的 shell 调用（Linux `sh -c`）；未在 Linux 实测 |
 | Android Java UI + JNI、arm64-v8a | ✅ | 构建通过、静态校验 |
@@ -120,7 +120,7 @@
 | 阶段 1 CLI MVP | ✅ | 全部命令、批量、模型、进度、备份；Linux deb/rpm 打包 |
 | 阶段 2 Qt 桌面正式版 | ✅ Windows | GUI 全部功能；时间轴可视化/校对面板；Windows 安装包；Linux 源码支持 |
 | 阶段 3 Android | ✅ 构建 / ⚠️ 未设备实测 | JNI 库移植打包、前台服务、SAF、歌词编辑导出；APK 构建成功 |
-| 阶段 4 高级功能 | ⚠️ 部分 | 人声分离钩子、whisper.cpp token 时间戳、prompt 热词、Vulkan 构建开关、模型管理；词级对齐/GPU 实测/ONNX Android 运行时未完成 |
+| 阶段 4 高级功能 | ⚠️ 部分 | 人声分离钩子、whisper.cpp token 时间戳、prompt 热词、Vulkan 构建开关（Windows 0.5.2 已启用并实机验证）、模型管理；词级对齐/其他平台 GPU/ONNX Android 运行时未完成 |
 
 ## 8. 开源与合规
 

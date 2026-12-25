@@ -1,3 +1,46 @@
+# EchoLRC v0.5.2 发布说明
+
+发布日期：2026-12-25 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.5.2）
+
+**主题：Windows 版 whisper.cpp 启用 Vulkan GPU 后端，修复「勾选 GPU 加速但仍由 CPU 推理」。**
+
+### 根因
+
+- v0.5.1 及更早的 Windows 发布包在 CMake 配置时 `ECHOLRC_WITH_VULKAN=OFF`、`GGML_VULKAN=OFF`，**没有编译任何 whisper.cpp GPU 后端**。
+- GUI 勾选「GPU 加速」只是把 `TranscribeOptions.useGpu=true` → `whisper_context_params.use_gpu=true` 传入；whisper.cpp 的 `whisper_backend_init_gpu()` 只枚举到 CPU，日志为 `device 0: CPU (type: 0)` / `no GPU found`，随后 `whisper_backend_init()` 仍加入 CPU 后端完成推理（静默回退）。CLI `--gpu` 同样无效。
+- 该复选框只对 whisper.cpp 引擎生效；sherpa-onnx / faster-whisper 不读取 `useGpu`。
+
+### 修复与变更
+
+- Windows GUI/CLI 现在以 **Vulkan SDK 1.4.370.0**、`-DECHOLRC_WITH_VULKAN=ON` 重新构建，ggml Vulkan 后端（含 SPIR-V 着色器）静态链接进 `echolrc-gui.exe` / `echolrc-cli.exe`。可执行文件约 50 MB（此前约 32 MB）。
+- Windows CI 增加「安装 Vulkan SDK」步骤，并在 GUI 配置时传入 `-DECHOLRC_WITH_VULKAN=ON`（所以 CI 的 Windows 便携产物也带 Vulkan 后端）。
+- CMake 选项默认值仍为 OFF（Linux/ARM/Android 与普通桌面构建不强制要求 Vulkan SDK）；正式 Windows 发布包显式 ON。
+- `docs/BUILD.md` 新增「Windows GPU（Vulkan）构建」：Vulkan SDK 所需文件、为什么源码/构建路径必须是纯 ASCII（ggml-vulkan 的着色器生成命令在含 `&` / 中文的路径下会被 cmd 拆坏：`'歌词生成软件_开发说明书' is not recognized` / `Error opening file ... (Invalid argument)`，可用 `mklink /J` 建 ASCII 目录联接）、完整命令和验证方法。
+- 版本升至 **0.5.2**（Android `versionCode 8 / versionName 0.5.2`）；功能/修复与 0.5.1 相同（合并 PR #1：暂停死锁、防覆盖+原子导出、MP3 事务写、Android 取消/完成语义、长音频 PCM 分块，以及维护者跟进）。
+
+### 实机验证（Windows，RTX 3060 Laptop / NVIDIA 576.88 / Vulkan 1.4.x）
+
+- 用启用 Vulkan 的 `echolrc-cli.exe transcribe tests\fixtures\speech-zh.mp3 --model ggml-tiny-q5_1.bin --language zh --gpu`（在临时副本上）运行，stderr 出现：
+  - `ggml_vulkan: Found 2 Vulkan devices:` → `0 = NVIDIA GeForce RTX 3060 Laptop GPU`、`1 = Intel(R) Iris(R) Xe Graphics`
+  - `whisper_model_load: Vulkan0 total size = 31.57 MB`
+  - `whisper_backend_init_gpu: using Vulkan0 backend`
+- 同一 4.85 秒样本：v0.5.1（CPU，45.33s）→ v0.5.2 Vulkan 冷启动（含着色器缓存初始化）11.16s → 缓存复用 0.55s。CPU 与 Vulkan 的 LRC 文本/时间戳一致（仅标题来自文件名不同）。
+- 12 秒真实歌曲片段：`--gpu` 总耗时约 1.1s；其间 `nvidia-smi` 采样显示显存 526→738 MiB，GPU 利用率有活动。
+- 没有 Vulkan 设备时，whisper.cpp 会打印 `no GPU found` 并回退 CPU（不会再假装使用 GPU）。需安装可用的 GPU/Vulkan 驱动；无需另行安装 SDK。
+- 本地 MSVC 核心/CLI/测试、Qt Vulkan GUI/CLI 编译通过；完整单元测试通过（含 PR 新增测试）；Android/ Linux 产物按 0.5.2 重新打包。
+
+### 已知限制
+
+- `useGpu` 仍只影响 whisper.cpp；sherpa-onnx / faster-whisper 的 GPU 路径未实现/未验证。
+- GPU 设备由 whisper.cpp 默认选第 0 个 Vulkan 设备（本机为 RTX 3060 独显）；暂不提供设备选择 UI。
+- Vulkan 首次运行需要编译/缓存着色器（本机约 11s，之后约 0.55s 同一样本）。
+- 仅 Windows 发布包启用 Vulkan；Linux 发行包、Android 仍为原后端。
+- Android 0.5.2 APK 仅静态校验（签名 v2/v3、versionCode 8、versionName 0.5.2、arm64-v8a、无 INTERNET）；真机交互/多引擎/GPU 仍待人工确认。
+
+---
+
 # EchoLRC v0.5.1 发布说明
 
 发布日期：2026-12-23 · 许可：GPL-3.0-or-later

@@ -135,7 +135,7 @@
 | 本地人声分离 | `Config.separationCommand` / `--separation` 对应配置项 `separationCommand`：执行用户提供的命令，将 `{output}` 作为人声 WAV 输出并送入识别；成功使用，失败回退原音频。未内置 Demucs/MDX/UVR |
 | 词级精准对齐 | whisper.cpp `token_timestamps=true`（用于提高时间戳精度）；未暴露词级界面与 WhisperX 对齐 |
 | 自定义热词 | CLI `--prompt` 透传 whisper.cpp initial_prompt（用于领域词汇/上下文提示）；未做本地词典文件管理 |
-| GPU 加速 | CMake `-DECHOLRC_WITH_VULKAN=ON`（ggml Vulkan）与 `--gpu`；CUDA 通过 faster-whisper 外部适配器；本机无 GPU 构建未验证 |
+| GPU 加速 | CMake `-DECHOLRC_WITH_VULKAN=ON`（ggml Vulkan，默认 OFF；**Windows 0.5.2 发布包已启用**并实测 NVIDIA RTX 3060 `Vulkan0 backend`，见 RELEASE_NOTES）；`--gpu`/`useGpu` 只传 `whisper_context_params.use_gpu`，无 GPU 后端时 whisper.cpp 打 `no GPU found` 回退 CPU；CUDA 未内置 |
 | 完整模型管理 | 模型分级、目录导入、重名保护、设备建议、GUI/Android 模型列表；无联网下载 |
 
 ## 11. 构建系统（`CMakeLists.txt`）

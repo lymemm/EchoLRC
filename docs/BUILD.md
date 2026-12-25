@@ -69,7 +69,7 @@ CMake 选项（完整）：
 |---|---|---|
 | `ECHOLRC_WITH_WHISPER` | ON | 编译 whisper.cpp/ggml 并启用内置推理。OFF 可加快只做时间轴/标签的构建 |
 | `ECHOLRC_WITH_TAGLIB` | ON | 编译 TagLib 并支持 MP3 USLT/SYLT。OFF 时相关函数返回明确错误 |
-| `ECHOLRC_WITH_VULKAN` | OFF | ggml Vulkan 后端（需要 Vulkan SDK / GLSL 编译器；Windows/Linux x64） |
+| `ECHOLRC_WITH_VULKAN` | OFF（Windows 0.5.2 发布包为 ON） | ggml Vulkan 后端（需要 Vulkan SDK：头文件、vulkan-1.lib、glslc；Windows/Linux x64）。Windows 正式 GUI/CLI 0.5.2 起带 Vulkan 后端，见 §4.3.1 |
 | `ECHOLRC_BUILD_TESTS` | ON | 构建 `echolrc-tests`（仅在非 Android） |
 | `ECHOLRC_BUILD_CLI` | ON | 构建 `echolrc-cli` |
 | `ECHOLRC_BUILD_GUI` | ON | 找到 Qt6 ≥ 6.5（Widgets + Multimedia）时构建 `echolrc-gui`；未找到时只打印提示并跳过 |
@@ -222,7 +222,7 @@ JNI 原生库（`android/app/src/main/jniLibs/arm64-v8a/` 下 4 个 `.so`）的�
 | `denoise` | bool | false | FFmpeg `afftdn=nf=-25` |
 | `normalizeLoudness` | bool | false | FFmpeg `loudnorm=I=-16:TP=-1.5:LRA=11` |
 | `translate` | bool | false | whisper.cpp 翻译为英文 |
-| `useGpu` | bool | true（v0.5.0 起） | whisper.cpp `use_gpu`（需 GPU 构建；其他引擎忽略） |
+| `useGpu` | bool | true（v0.5.0 起） | whisper.cpp `use_gpu`；仅当以 `-DECHOLRC_WITH_VULKAN=ON` 构建且系统有 Vulkan GPU 时生效（Windows 0.5.2 发布包已含 Vulkan 后端，实测 RTX 3060），否则回退 CPU；其他引擎忽略 |
 | `threads` | int | 0 | 0 = 全部逻辑线程 |
 | `offsetSeconds` | number | 0 | 全局时间轴偏移 |
 | `maxSegmentChars` | int | 0 | 0 = 不拆分；>0 超过 n 个 UTF-8 码点的句子按时间比例切分 |
@@ -336,6 +336,28 @@ windres -I resources\windows resources\windows\app.rc -O coff -o resources\windo
 ```
 
 `app.rc` 包含版本资源（当前 FILEVERSION 0.5.1.0，产品名 EchoLRC，GPL-3.0-or-later）与图标 `IDI_ICON1 ICON "app.ico"`。重新生成后请确认 `(Get-Item build-gui\src\gui\echolrc-gui.exe).VersionInfo.FileVersion` 为 0.5.1，否则说明资源未链接进 exe。
+
+### 4.3.1 Windows GPU（Vulkan）构建（v0.5.2 起发布包启用）
+
+Windows 0.5.2 的 GUI/CLI 以 ggml Vulkan 后端发布；仅设置配置里的 `useGpu=true` 或 CLI `--gpu` 不会让 CPU-only 构建产生 GPU 计算（whisper.cpp 会打印 `no GPU found` 然后回退 CPU）。
+
+需要（已验证 Vulkan SDK **1.4.370.0**）：`Include/vulkan/vulkan.h`（及 `Include/spirv-headers`）、`Lib/vulkan-1.lib`、`Bin/glslc.exe`、`Lib/cmake/SPIRV-Headers/SPIRV-HeadersConfig.cmake`。正常安装 LunarG SDK 后设置 `VULKAN_SDK` 并把 `%VULKAN_SDK%\Bin` 加入 `PATH` 即可；受限环境也可以直接从 SDK 安装包提取这些目录（无需写注册表/PATH）。
+
+> **路径必须是纯 ASCII 且不含 `&`**：ggml-vulkan 的着色器生成器会把命令拼进 `cmd.exe`，源码/构建目录含 `&` 或中文时会报 `'歌词生成软件_开发说明书' is not recognized`、`Error opening file ... (Invalid argument)` 等。可在 ASCII 路径建目录联接后用该路径配置/构建，例如：
+
+```powershell
+New-Item -ItemType Junction -Path E:\DSHWorkspace\_vkbuild_src -Target <仓库目录>
+$env:VULKAN_SDK = "<VulkanSDK>"; $env:PATH = "$env:VULKAN_SDK\Bin;D:\Qt\Tools\mingw1310_64\bin;D:\Qt\6.11.2\mingw_64\bin;D:\Qt\Tools\CMake_64\bin;D:\Qt\Tools\Ninja;" + $env:PATH
+cmake -S E:\DSHWorkspace\_vkbuild_src -B E:\DSHWorkspace\_vkbuild_out -G Ninja -DCMAKE_BUILD_TYPE=Release `
+  -DCMAKE_PREFIX_PATH=D:/Qt/6.11.2/mingw_64 -DECHOLRC_BUILD_GUI=ON -DECHOLRC_BUILD_TESTS=OFF -DECHOLRC_WITH_VULKAN=ON
+cmake --build E:\DSHWorkspace\_vkbuild_out --target echolrc-gui echolrc-cli -j 8
+# 验证（stderr 应出现 ggml_vulkan: Found ... Vulkan devices / whisper_backend_init_gpu: using Vulkan0 backend）
+& E:\DSHWorkspace\_vkbuild_out\echolrc-cli.exe transcribe <音频副本> --model resources\models\ggml-tiny-q5_1.bin --language zh --gpu --out <输出目录>
+```
+
+- CMake 配置阶段应显示 `Found Vulkan: .../vulkan-1.lib ... found components: glslc glslangValidator`、`Including Vulkan backend`；生成的 exe 会明显变大（约 50 MB，0.5.1 CPU 版约 32 MB）。
+- 运行日志若为 `device 0: CPU (type: 0)` / `no GPU found`，说明 exe 不是带 Vulkan 后端的构建或系统无 Vulkan 设备。
+- `.github/workflows/build.yml` 的 windows job 已加入 Vulkan SDK 安装并传 `-DECHOLRC_WITH_VULKAN=ON`，可用于对照。`ECHOLRC_WITH_VULKAN` 默认 OFF，非 Windows 构建/CI 的 Unix 作业无需 SDK。
 
 ### 4.4 Linux（原生或 Zig 交叉）
 
