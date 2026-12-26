@@ -30,6 +30,7 @@
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QStyleOptionSlider>
+#include <QSysInfo>
 #include <QCursor>
 #include <QDir>
 #include <QDoubleSpinBox>
@@ -284,7 +285,10 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
 
     {
         const Config startupCfg = loadConfig(defaultConfigPath());
-        if (startupCfg.logging) openDefaultLog("gui"); else Logger::instance().close();
+        if (startupCfg.logging) {
+            openDefaultLog("gui");
+            if (qEnvironmentVariableIsEmpty("ECHOLRC_LOG_LEVEL")) Logger::instance().setLevel(echolrc::LogLevel::Debug);
+        } else Logger::instance().close();
     }
     buildUi();
     buildMenu();
@@ -300,6 +304,8 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     connect(player_.get(), &QMediaPlayer::durationChanged, this, &MainWindow::onPlayerDuration);
     updateTransport();
     if (pendingStartupTheme_) applyTheme(uiTheme_);
+    logRuntimeSummary(QStringLiteral("startup"));
+    logInfo("gui", "主窗口初始化完成，进入事件循环");
     statusBar()->showMessage(ui::tr("就绪 · 完全离线运行，不上传任何音频或文本"));
 }
 
@@ -314,8 +320,7 @@ void MainWindow::buildMenu() {
     file->addAction(ui::tr("添加文件夹…"), this, &MainWindow::onAddFolder, QKeySequence("Ctrl+Shift+O"));
     file->addAction(ui::tr("导入 LRC 继续校对…"), this, &MainWindow::onLoadLrc);
     file->addSeparator();
-    file->addAction(ui::tr("从本地导入模型…"), this, &MainWindow::onImportModel);
-    file->addAction(ui::tr("导入解压后的模型文件夹…"), this, &MainWindow::onImportModelFolder);
+    // v0.6.3：导入模型入口移到「设置」菜单
     file->addAction(ui::tr("导出当前结果到文件夹…"), this, &MainWindow::onExportToDir);
     file->addAction(ui::tr("重新导出当前文件…"), this, &MainWindow::onExportFile);
     file->addSeparator();
@@ -365,15 +370,10 @@ void MainWindow::buildMenu() {
     }
     settings->addSeparator();
     settings->addAction(ui::tr("首选项…"), this, &MainWindow::onPreferences, QKeySequence("Ctrl+,"));
-    {
-        const Config cfg = loadConfig(defaultConfigPath());
-        logAction_ = settings->addAction(ui::tr("写入本地日志（默认关闭）"));
-        logAction_->setCheckable(true);
-        logAction_->setChecked(cfg.logging);
-        logAction_->setToolTip(ui::english() ? QStringLiteral("When enabled, writes daily diagnostic logs to the desktop EchoLRC-Logs folder. Off by default; the app stays completely local.")
-                                             : QStringLiteral("开启后才会在桌面 EchoLRC-Logs 目录按天写入诊断日志；默认关闭，日志仅保存在本机。"));
-        connect(logAction_, &QAction::toggled, this, &MainWindow::onToggleLogging);
-    }
+    settings->addSeparator();
+    // v0.6.3：导入模型与写入日志的入口统一移到设置/首选项
+    settings->addAction(ui::tr("导入模型…"), this, &MainWindow::onImportModel);
+    settings->addAction(ui::tr("导入解压后的模型文件夹…"), this, &MainWindow::onImportModelFolder);
 
     QMenu *help = menuBar()->addMenu(ui::tr("帮助(&H)"));
     help->addAction(ui::tr("模型下载…"), this, &MainWindow::onModelDownloads);
@@ -487,16 +487,12 @@ void MainWindow::buildUi() {
     addFilesBtn->setObjectName("primaryCompact");
     auto *addFolderBtn = new QPushButton(ui::tr("▤ 文件夹"));
     addFolderBtn->setObjectName("toolButton");
-    auto *importBtnTop = new QPushButton(ui::tr("导入模型…"));
-    importBtnTop->setObjectName("toolButton");
     addFilesBtn->setToolTip(ui::tr("添加 MP3 / WAV / FLAC / M4A 文件，也可以直接拖入窗口"));
     addFolderBtn->setToolTip(ui::tr("递归添加文件夹内所有支持的音频"));
     connect(addFilesBtn, &QPushButton::clicked, this, &MainWindow::onAddFiles);
     connect(addFolderBtn, &QPushButton::clicked, this, &MainWindow::onAddFolder);
-    connect(importBtnTop, &QPushButton::clicked, this, &MainWindow::onImportModel);
     toolRow->addWidget(addFilesBtn);
     toolRow->addWidget(addFolderBtn);
-    toolRow->addWidget(importBtnTop);
     toolRow->addStretch(1);
     leftLay->addLayout(toolRow);
 
@@ -522,7 +518,10 @@ void MainWindow::buildUi() {
         selectAllCheck_->setObjectName("selectAllTasks");
         selectAllCheck_->setTristate(true);
         selectAllCheck_->setToolTip(ui::tr("全选/取消全选；识别进行中不能改动勾选"));
-        connect(selectAllCheck_, &QCheckBox::stateChanged, this, [this](int st) { onSelectAllToggled(st == Qt::Checked); });
+        // v0.6.3：三态 QCheckBox 的用户点击顺序是 Checked→Unchecked→PartiallyChecked→Checked。
+        // 只有点击后变为 Unchecked 才表示取消全选；从 Unchecked→PartiallyChecked 的点击必须按“全选”处理，
+        // 否则“取消全选后再点全选”会因 st==PartiallyChecked 被判成取消而毫无变化。
+        connect(selectAllCheck_, &QCheckBox::stateChanged, this, [this](int st) { onSelectAllToggled(st != Qt::Unchecked); });
         selectRow->addWidget(selectAllCheck_);
         selectRow->addStretch(1);
         listWrap->addLayout(selectRow);
@@ -777,11 +776,38 @@ void MainWindow::buildUi() {
     connect(longPressSpeedCheck_, &QCheckBox::toggled, this, [this](bool) { savePlayerSettings(); });
     connect(longPressSpeedSpin_, QOverload<double>::of(&QDoubleSpinBox::valueChanged), this, [this](double) { savePlayerSettings(); });
 
+    // v0.6.3：日志页——「写入本地日志」从设置菜单移入首选项；开启后使用 Debug 级详细日志。
+    auto *logPage = new QWidget();
+    auto *logPageLay = new QVBoxLayout(logPage);
+    logPageLay->setContentsMargins(0, 0, 0, 0);
+    logPageLay->setSpacing(10);
+    logCheck_ = new AppCheckBox(ui::tr("写入详细本地日志（默认关闭）"));
+    logCheck_->setObjectName("logCheck");
+    logCheck_->setToolTip(ui::tr("开启后按天写入 EchoLRC-Logs/echolrc-YYYYMMDD.log（仅本机，默认关闭）"));
+    connect(logCheck_, &QCheckBox::toggled, this, &MainWindow::onToggleLogging);
+    auto *logHint = new QLabel(ui::tr("开启后按天写入 EchoLRC-Logs/echolrc-YYYYMMDD.log（仅保存在本机，默认关闭，最多保留 14 天）。\n"
+                                      "详细日志包含：启动环境（版本/Qt/系统/路径/所选模型）、界面操作、任务状态变化、进度、引擎与模型、识别耗时与分段统计、导出文件/错误、Qt 消息、未处理异常与崩溃地址/栈回溯。\n"
+                                      "环境变量 ECHOLRC_LOG_LEVEL 可覆盖默认的 Debug 级别（如 info/warn/error）；ECHOLRC_LOG_DIR 可覆盖日志目录。"));
+    logHint->setObjectName("muted");
+    logHint->setWordWrap(true);
+    logHint->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    auto *openLogDirBtn = new QPushButton(ui::tr("打开日志文件夹"));
+    openLogDirBtn->setObjectName("toolButton");
+    connect(openLogDirBtn, &QPushButton::clicked, this, []() {
+        const QString dir = QString::fromStdString(echolrc::defaultLogDirectory());
+        if (!dir.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(dir));
+    });
+    logPageLay->addWidget(logCheck_);
+    logPageLay->addWidget(logHint);
+    logPageLay->addWidget(openLogDirBtn, 0, Qt::AlignLeft);
+    logPageLay->addStretch(1);
+
     prefsPages_ = new QStackedWidget();
     prefsPages_->addWidget(recognizePage);
     prefsPages_->addWidget(outputPage);
     prefsPages_->addWidget(playerPage);
     prefsPages_->addWidget(advancedPage);
+    prefsPages_->addWidget(logPage);
     settingsBodyLay->addWidget(prefsPages_, 1);
 
     auto *settingsScroll = new QScrollArea();
@@ -800,7 +826,7 @@ void MainWindow::buildUi() {
     prefsCategoryList_ = new QListWidget(prefsDialog_);
     prefsCategoryList_->setObjectName("prefsCategoryList");
     prefsCategoryList_->setFixedWidth(140);
-    prefsCategoryList_->addItems({ui::tr("识别"), ui::tr("导出与内嵌"), ui::tr("播放器"), ui::tr("高级")});
+    prefsCategoryList_->addItems({ui::tr("识别"), ui::tr("导出与内嵌"), ui::tr("播放器"), ui::tr("高级"), ui::tr("日志")});
     connect(prefsCategoryList_, &QListWidget::currentRowChanged, this, [this](int row) {
         if (prefsPages_ && row >= 0) prefsPages_->setCurrentIndex(row);
     });
@@ -1086,6 +1112,8 @@ void MainWindow::seekByDirection(int direction, bool accelerated) {
     const qint64 target = std::clamp(static_cast<qint64>(player_->position() + static_cast<qint64>(direction * seconds * 1000.0)),
                                        static_cast<qint64>(0), player_->duration());
     player_->setPosition(target);
+    logDebug("player", std::string("方向键") + (accelerated ? "长按倍速" : "") + (direction > 0 ? "快进" : "快退") + ": step=" + std::to_string(step) +
+                          "s mult=" + std::to_string(mult) + " target=" + std::to_string(target) + "ms duration=" + std::to_string(player_->duration()) + "ms");
     if (accelerated)
         statusBar()->showMessage((direction > 0 ? ui::tr("倍速快进 %1×（每步 %2 秒）") : ui::tr("倍速快退 %1×（每步 %2 秒）"))
                                      .arg(mult, 0, 'f', 2).arg(seconds, 0, 'f', 1), 1800);
@@ -1182,9 +1210,10 @@ void MainWindow::addAudioPaths(const QStringList &files) {
     int added = 0;
     for (const QString &f : files) {
         std::string err;
-        if (queue_.addFile(f.toUtf8().toStdString(), &err)) ++added;
-        else statusBar()->showMessage(QString::fromStdString(err), 5000);
+        if (queue_.addFile(f.toUtf8().toStdString(), &err)) { ++added; logInfo("gui", "添加音频成功: " + f.toStdString()); }
+        else { logWarn("gui", "添加音频失败: " + f.toStdString() + " 原因: " + err); statusBar()->showMessage(QString::fromStdString(err), 5000); }
     }
+    logInfo("gui", "用户添加音频完成: 请求=" + std::to_string(files.size()) + " 成功=" + std::to_string(added));
     if (added > 0) statusBar()->showMessage(ui::tr("已添加 %1 个音频文件（勾选后点击「开始识别」）").arg(added), 4000);
     applySnapshot(queue_.snapshot());
 }
@@ -1197,6 +1226,7 @@ void MainWindow::addFolderPath(const QString &dir) {
         return;
     }
     statusBar()->showMessage(ui::tr("已从文件夹添加 %1 个音频文件（勾选后点击「开始识别」）").arg(files.size()), 4000);
+    logInfo("gui", "用户添加文件夹: " + dir.toStdString() + " 音频数=" + std::to_string(files.size()));
     applySnapshot(queue_.snapshot());
 }
 
@@ -1318,6 +1348,7 @@ void MainWindow::applyConfigToUi() {
     if (seekStepSpin_) seekStepSpin_->setValue(cfg.seekStepSeconds);
     if (longPressSpeedCheck_) longPressSpeedCheck_->setChecked(cfg.longPressSpeed);
     if (longPressSpeedSpin_) longPressSpeedSpin_->setValue(cfg.longPressSpeedFactor);
+    if (logCheck_) { const QSignalBlocker lb(logCheck_); logCheck_->setChecked(cfg.logging); }
     fmtLrc_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "lrc") != cfg.formats.end());
     fmtSrt_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "srt") != cfg.formats.end());
     fmtVtt_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "vtt") != cfg.formats.end());
@@ -1504,6 +1535,10 @@ void MainWindow::saveCurrentConfig() {
     cfg.normalizeLoudness = false;
     cfg.useGpu = gpuCheck_ && gpuCheck_->isChecked();
     cfg.translate = translateCheck_ && translateCheck_->isChecked();
+    if (seekStepSpin_) cfg.seekStepSeconds = seekStepSpin_->value();
+    if (longPressSpeedCheck_) cfg.longPressSpeed = longPressSpeedCheck_->isChecked();
+    if (longPressSpeedSpin_) cfg.longPressSpeedFactor = longPressSpeedSpin_->value();
+    if (logCheck_) cfg.logging = logCheck_->isChecked();
     cfg.formats.clear();
     if (fmtLrc_ && fmtLrc_->isChecked()) cfg.formats.push_back("lrc");
     if (fmtSrt_ && fmtSrt_->isChecked()) cfg.formats.push_back("srt");
@@ -1541,6 +1576,7 @@ void MainWindow::onToggleLogging(bool enabled) {
     std::string err;
     if (!saveConfig(defaultConfigPath(), cfg, &err)) {
         QMessageBox::warning(this, ui::english() ? QStringLiteral("Settings") : QStringLiteral("设置"), QString::fromStdString(err));
+        if (logCheck_) { const QSignalBlocker b(logCheck_); logCheck_->setChecked(!enabled); }
         return;
     }
     if (enabled) {
@@ -1549,17 +1585,54 @@ void MainWindow::onToggleLogging(bool enabled) {
                                                     : QStringLiteral("无法打开日志目录：") + QString::fromStdString(Logger::instance().lastError()), 6000);
             cfg.logging = false;
             saveConfig(defaultConfigPath(), cfg);
-            if (logAction_) { const QSignalBlocker b(logAction_); logAction_->setChecked(false); }
+            if (logCheck_) { const QSignalBlocker b(logCheck_); logCheck_->setChecked(false); }
             return;
         }
-        logInfo("gui", "本地日志已由用户在设置中开启");
+        if (qEnvironmentVariableIsEmpty("ECHOLRC_LOG_LEVEL")) Logger::instance().setLevel(echolrc::LogLevel::Debug);
+        logInfo("gui", "本地详细日志已由用户在「首选项 → 日志」开启；level=" + std::string(logLevelName(Logger::instance().level())) + " file=" + Logger::instance().filePath());
+        logRuntimeSummary(QStringLiteral("logging-enabled"));
         statusBar()->showMessage(ui::english() ? QStringLiteral("Local logging enabled: ") + QString::fromStdString(Logger::instance().filePath())
                                                 : QStringLiteral("已开启本地日志：") + QString::fromStdString(Logger::instance().filePath()), 6000);
     } else {
-        logInfo("gui", "本地日志已由用户在设置中关闭");
+        logInfo("gui", "本地日志已由用户在「首选项 → 日志」关闭；file=" + Logger::instance().filePath());
         Logger::instance().close();
         statusBar()->showMessage(ui::english() ? QStringLiteral("Local logging disabled") : QStringLiteral("已关闭本地日志"), 4000);
     }
+}
+
+void MainWindow::logRuntimeSummary(const QString &trigger) {
+    if (!Logger::instance().isOpen()) return;
+    logInfo("gui", "===== EchoLRC 运行环境 [" + trigger.toStdString() + "] =====");
+    const QString head = QStringLiteral("version=%1 qt=%2 os=%3 kernel=%4 arch=%5 pid=%6")
+                             .arg(QString::fromLatin1(kVersion), QString::fromLatin1(qVersion()), QSysInfo::prettyProductName(),
+                                  QSysInfo::kernelVersion(), QSysInfo::currentCpuArchitecture())
+                             .arg(QCoreApplication::applicationPid());
+    logInfo("gui", head.toStdString());
+    logInfo("gui", "exe=" + QCoreApplication::applicationFilePath().toStdString() + " cwd=" + QDir::currentPath().toStdString() +
+                       " config=" + defaultConfigPath() + " log=" + Logger::instance().filePath());
+    logInfo("gui", "modelsDir=" + modelsDir() + " bundledModelsDir=" + defaultBundledModelsDir() + " userModelsDir=" + defaultUserModelsDir());
+    QStringList formats;
+    for (AppCheckBox *c : {fmtLrc_, fmtSrt_, fmtVtt_, fmtTxt_}) if (c && c->isChecked()) {
+        if (c == fmtLrc_) formats << QStringLiteral("lrc"); else if (c == fmtSrt_) formats << QStringLiteral("srt");
+        else if (c == fmtVtt_) formats << QStringLiteral("vtt"); else formats << QStringLiteral("txt");
+    }
+    const QString eng = engineCombo_ ? engineCombo_->currentData().toString() : QString();
+    const QString lang = languageCombo_ ? languageCombo_->currentText() : QString();
+    const QString cfgline = QStringLiteral("engine=%1 model=%2 language=%3 threads=%4 gpu=%5 translate=%6 formats=%7 formatsCount=%8 logLevel=%9")
+                                .arg(eng, QString::fromStdString(defaultModelPath()), lang)
+                                .arg(threadsSpin_ ? threadsSpin_->value() : 0)
+                                .arg(gpuCheck_ && gpuCheck_->isChecked() ? 1 : 0)
+                                .arg(translateCheck_ && translateCheck_->isChecked() ? 1 : 0)
+                                .arg(formats.join(QLatin1Char(',')), QString::number(formats.size()))
+                                .arg(QString::fromLatin1(logLevelName(Logger::instance().level())));
+    logInfo("gui", cfgline.toStdString());
+    logInfo("gui", QStringLiteral("player: seekStep=%1s longPressSpeed=%2 factor=%3")
+                       .arg(seekStepSpin_ ? seekStepSpin_->value() : 5)
+                       .arg(longPressSpeedCheck_ && longPressSpeedCheck_->isChecked() ? 1 : 0)
+                       .arg(QString::number(longPressSpeedSpin_ ? longPressSpeedSpin_->value() : 2.0, 'f', 2)).toStdString());
+    logInfo("gui", QStringLiteral("queue: total=%1 pending=%2 active=%3 done=%4 failed=%5")
+                       .arg(lastSnapshot_.total).arg(lastSnapshot_.pending).arg(lastSnapshot_.active)
+                       .arg(lastSnapshot_.completed).arg(lastSnapshot_.failed).toStdString());
 }
 
 void MainWindow::setUiLanguage(const QString &lang) {
@@ -1614,7 +1687,7 @@ void MainWindow::rebuildUiForLanguage() {
     offsetSpin_ = nullptr; fmtLrc_ = nullptr; fmtSrt_ = nullptr; fmtVtt_ = nullptr; fmtTxt_ = nullptr;
     embedSyltCheck_ = nullptr; embedUsltCheck_ = nullptr; backupCheck_ = nullptr;
     gpuCheck_ = nullptr; translateCheck_ = nullptr;
-    seekStepSpin_ = nullptr; longPressSpeedCheck_ = nullptr; longPressSpeedSpin_ = nullptr;
+    seekStepSpin_ = nullptr; longPressSpeedCheck_ = nullptr; longPressSpeedSpin_ = nullptr; logCheck_ = nullptr;
     timeline_ = nullptr; segmentTable_ = nullptr; editorTitle_ = nullptr; editorMeta_ = nullptr;
     detailLabel_ = nullptr; engineHint_ = nullptr; recommendLabel_ = nullptr; queueSummary_ = nullptr;
     currentTaskId_ = 0; lastSnapshot_ = QueueSnapshot{};
@@ -1630,6 +1703,7 @@ void MainWindow::rebuildUiForLanguage() {
     if (seekStepSpin_) seekStepSpin_->setValue(cfg.seekStepSeconds);
     if (longPressSpeedCheck_) longPressSpeedCheck_->setChecked(cfg.longPressSpeed);
     if (longPressSpeedSpin_) longPressSpeedSpin_->setValue(cfg.longPressSpeedFactor);
+    if (logCheck_) { const QSignalBlocker lb(logCheck_); logCheck_->setChecked(cfg.logging); }
         fmtLrc_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "lrc") != cfg.formats.end());
         fmtSrt_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "srt") != cfg.formats.end());
         fmtVtt_->setChecked(std::find(cfg.formats.begin(), cfg.formats.end(), "vtt") != cfg.formats.end());
@@ -1669,7 +1743,14 @@ void MainWindow::onAddFolder() {
 
 void MainWindow::onStart() {
     syncOptionsToQueue();
+    {
+        const auto s0 = queue_.snapshot();
+        logInfo("gui", "用户点击「开始识别」: total=" + std::to_string(s0.total) + " pending=" + std::to_string(s0.pending) +
+                           " active=" + std::to_string(s0.active) + " running=" + (s0.running ? "1" : "0") + " paused=" + (s0.paused ? "1" : "0") +
+                           " engine=" + engineCombo_->currentData().toString().toStdString() + " model=" + defaultModelPath());
+    }
     if (defaultModelPath().empty() || !selectedModelCompatible()) {
+        logWarn("gui", "开始识别被拒绝：没有与所选引擎匹配的模型");
         const Engine eng = selectedEngine();
         QString detail;
         if (eng == Engine::SherpaOnnx)
@@ -1702,6 +1783,7 @@ void MainWindow::onStart() {
     }());
     queue_.resume();
     queue_.start();
+    logInfo("gui", "队列 start/resume 已调用: 待处理已勾选=" + std::to_string(checkedReady));
     applySnapshot(queue_.snapshot());
 }
 
@@ -1725,6 +1807,7 @@ void MainWindow::autoStartAfterAdd() {
 
 void MainWindow::onPauseResume() {
     auto snap = queue_.snapshot();
+    logInfo("gui", std::string("用户点击「") + (snap.paused ? "继续" : "暂停") + "」: active=" + std::to_string(snap.active) + " pending=" + std::to_string(snap.pending) + " paused=" + (snap.paused ? "1" : "0"));
     if (snap.paused) queue_.resume();
     else queue_.pause();
     applySnapshot(queue_.snapshot());
@@ -1734,7 +1817,8 @@ void MainWindow::onPauseResume() {
 void MainWindow::onStop() {
     // v0.6.2：「停止」= 挂起队列并取消当前正在进行的识别；其余勾选的待处理任务保持待处理。
     const auto snap = queue_.snapshot();
-    if (!(snap.running || snap.active > 0)) return;
+    if (snap.active <= 0) return;
+    logInfo("gui", "用户点击「停止」: active=" + std::to_string(snap.active) + " pending=" + std::to_string(snap.pending));
     queue_.pause();
     queue_.cancelActive();
     applySnapshot(queue_.snapshot());
@@ -1743,7 +1827,8 @@ void MainWindow::onStop() {
 
 void MainWindow::onSelectAllToggled(bool all) {
     const auto snap = queue_.snapshot();
-    if (snap.running || snap.active > 0) {
+    logInfo("gui", std::string("全选复选框触发: ") + (all ? "全选" : "取消全选") + " active=" + std::to_string(snap.active));
+    if (snap.active > 0) {
         statusBar()->showMessage(ui::tr("识别进行中，不能修改任务勾选；可先暂停或停止"), 4000);
         applySnapshot(snap);
         return;
@@ -1755,13 +1840,14 @@ void MainWindow::onSelectAllToggled(bool all) {
 void MainWindow::onTaskItemChanged(QListWidgetItem *item) {
     if (!item) return;
     const auto snap = queue_.snapshot();
-    if (snap.running || snap.active > 0) {
+    if (snap.active > 0) {
         statusBar()->showMessage(ui::tr("识别进行中，不能修改任务勾选；可先暂停或停止"), 4000);
         QTimer::singleShot(0, this, [this]() { applySnapshot(queue_.snapshot()); });
         return;
     }
     const uint64_t id = item->data(Qt::UserRole).toULongLong();
     const bool checked = item->checkState() == Qt::Checked;
+    logInfo("gui", "任务勾选变更: task=" + std::to_string(id) + " checked=" + (checked ? "1" : "0"));
     if (!queue_.setTaskChecked(id, checked)) {
         QTimer::singleShot(0, this, [this]() { applySnapshot(queue_.snapshot()); });
         return;
@@ -1772,8 +1858,9 @@ void MainWindow::onTaskItemChanged(QListWidgetItem *item) {
 
 void MainWindow::onPreferences() {
     if (!prefsDialog_) return;
+    logInfo("gui", "用户打开「首选项」对话框");
     const auto snap = queue_.snapshot();
-    if (prefsPages_) prefsPages_->setEnabled(!(snap.running || snap.active > 0));
+    if (prefsPages_) prefsPages_->setEnabled(snap.active <= 0);
     prefsDialog_->show();
     prefsDialog_->raise();
     prefsDialog_->activateWindow();
@@ -1788,7 +1875,7 @@ void MainWindow::onModelDownloads() {
     browser->setOpenExternalLinks(true);
     browser->setHtml(QStringLiteral(R"HTML(
 <h2>EchoLRC 本地模型下载</h2>
-<p>EchoLRC 完全离线，本身不联网下载模型；以下为官方/推荐的本地模型来源。点击链接会用系统浏览器打开，下载后请通过「文件 → 导入模型…」或直接把文件放到模型目录。</p>
+<p>EchoLRC 完全离线，本身不联网下载模型；以下为官方/推荐的本地模型来源。点击链接会用系统浏览器打开，下载后请通过「设置 → 导入模型…」或直接把文件放到模型目录。</p>
 <h3>1. 内置首选：Qwen3-ASR-0.6B（transcribe.cpp GGUF）</h3>
 <p>简体中文+标点、30 语种自动检测；<b>没有原生时间戳</b>，EchoLRC 用 Silero VAD 做句级分段估算时间。<b>必须同时下载 silero-vad-v6.2-F32.gguf 并放在同一目录。</b></p>
 <ul>
@@ -1843,6 +1930,7 @@ void MainWindow::onClear() {
 void MainWindow::onRemoveTask() {
     // v0.6.2：移除对所有已勾选任务生效（多选）；不再需要单独的「清空」按钮。
     const auto before = queue_.snapshot();
+    logInfo("gui", "用户点击「移除勾选」");
     int removed = 0, blocked = 0;
     for (const auto &t : before.tasks) {
         if (!t.checked) continue;
@@ -1855,6 +1943,7 @@ void MainWindow::onRemoveTask() {
     if (!currentStillThere) currentTaskId_ = 0;
     applySnapshot(after);
     if (!currentStillThere) refreshEditor();
+    logInfo("gui", "移除勾选完成: removed=" + std::to_string(removed) + " blocked=" + std::to_string(blocked));
     if (removed == 0)
         statusBar()->showMessage(blocked ? ui::tr("勾选的任务正在提交产物，暂时不能移除") : ui::tr("没有勾选可移除的任务"), 4000);
     else
@@ -1867,6 +1956,7 @@ void MainWindow::onImportModel() {
     dlg.setFileMode(QFileDialog::ExistingFiles);
     if (dlg.exec() != QDialog::Accepted) return;
     const QStringList files = dlg.selectedFiles();
+    logInfo("gui", "用户选择导入模型文件: count=" + std::to_string(files.size()) + " first=" + (files.isEmpty() ? std::string() : files.first().toStdString()));
     const QString targetDir = QString::fromStdString(echolrc::defaultUserModelsDir());
     QApplication::setOverrideCursor(Qt::WaitCursor);
     auto progress = new QProgressDialog(ui::tr("正在导入模型，请稍候…"), QString(), 0, 0, this);
@@ -1935,6 +2025,7 @@ void MainWindow::onImportModelFolder() {
     const QString dir = QFileDialog::getExistingDirectory(this, ui::tr("选择解压/下载后的模型文件夹（含 model.bin 或 tokens.txt / *-encoder.onnx）"), QDir::homePath());
     if (dir.isEmpty()) return;
     const QFileInfo fi(dir);
+    logInfo("gui", "用户选择导入模型文件夹: " + dir.toStdString());
     const QString srcName = fi.fileName();
     const QString targetRoot = QString::fromStdString(echolrc::defaultUserModelsDir());
     std::error_code ec;
@@ -2031,7 +2122,9 @@ void MainWindow::refreshTaskList(const QueueSnapshot &snap) {
         ++checkedAll;
         if (t.state == TaskState::Pending || t.state == TaskState::Failed || t.state == TaskState::Cancelled) ++checkedReady;
     }
-    const bool busy = snap.running || snap.active > 0;
+    // v0.6.3：以真实任务状态为准——active>0 表示存在 TaskState::Running 任务。
+    // QueueSnapshot.running 已同步修正为同一含义；worker 线程空闲存活不再算忙碌。
+    const bool busy = snap.active > 0;
     if (selectAllCheck_) {
         const QSignalBlocker b(selectAllCheck_);
         selectAllCheck_->setTristate(true);
@@ -2042,16 +2135,30 @@ void MainWindow::refreshTaskList(const QueueSnapshot &snap) {
     if (stopButton_) stopButton_->setEnabled(busy);
     if (prefsPages_) prefsPages_->setEnabled(!busy);
     queueSummary_->setText(ui::tr("%1 个任务 · 已勾选 %2 · 完成 %3 · 失败 %4").arg(snap.total).arg(checkedAll).arg(snap.completed).arg(snap.failed));
-    startButton_->setEnabled(snap.running || snap.active > 0 || checkedReady > 0);
+    startButton_->setEnabled(snap.active > 0 || checkedReady > 0);
     startButton_->setText(snap.failed > 0 ? ui::tr("▶ 开始识别 / 重试失败") : ui::tr("▶ 开始识别"));
     startButton_->setToolTip(ui::tr("只识别/重试已勾选的任务"));
     pauseButton_->setText(snap.paused ? ui::tr("继续") : ui::tr("暂停"));
-    pauseButton_->setEnabled(snap.running || snap.paused || snap.active > 0);
+    pauseButton_->setEnabled(snap.paused || snap.active > 0);
 }
 
 void MainWindow::applySnapshot(const QueueSnapshot &snap) {
     const QueueSnapshot prev = lastSnapshot_;
     lastSnapshot_ = snap;
+    if (Logger::instance().isOpen()) {
+        // 记录队列状态迁移与进度，配合 TaskQueue 日志可还原整个识别过程。
+        for (const auto &t : snap.tasks) {
+            const TaskItem *p = nullptr;
+            for (const auto &q : prev.tasks) if (q.id == t.id) { p = &q; break; }
+            if (!p || p->state != t.state || p->progress != t.progress || p->checked != t.checked || p->message != t.message) {
+                logDebug("queue.ui", "task=" + std::to_string(t.id) + " state=" + std::to_string(int(t.state)) + " progress=" + std::to_string(t.progress) +
+                                      " checked=" + (t.checked ? "1" : "0") + " msg=" + t.message + (t.error.empty() ? "" : " err=" + t.error));
+            }
+        }
+        if (prev.active != snap.active || prev.pending != snap.pending || prev.completed != snap.completed || prev.failed != snap.failed || prev.paused != snap.paused || prev.running != snap.running)
+            logDebug("queue.ui", "snapshot: total=" + std::to_string(snap.total) + " pending=" + std::to_string(snap.pending) + " active=" + std::to_string(snap.active) +
+                                  " done=" + std::to_string(snap.completed) + " failed=" + std::to_string(snap.failed) + " paused=" + (snap.paused ? "1" : "0") + " running=" + (snap.running ? "1" : "0"));
+    }
     refreshTaskList(snap);
     if (snap.active > 0) {
         int progress = 0;
@@ -2444,6 +2551,7 @@ void MainWindow::importEmbeddedLyrics() {
 }
 
 void MainWindow::onPlayPause() {
+    logInfo("gui", "播放按钮: currentTask=" + std::to_string(currentTaskId_) + " state=" + std::to_string(int(player_ ? player_->playbackState() : 0)));
     if (currentTaskId_ == 0) return;
     std::string path;
     for (const auto &t : lastSnapshot_.tasks)
@@ -2461,6 +2569,7 @@ void MainWindow::onPlayPause() {
     }
     player_->play();
     playButton_->setText(QStringLiteral("❚❚"));
+    logInfo("gui", "开始播放: " + qpath.toStdString());
 }
 
 void MainWindow::onPlayerPosition(qint64 position) {
@@ -2542,6 +2651,7 @@ void MainWindow::dropEvent(QDropEvent *event) {
             if (queue_.addFile(p.toUtf8().toStdString(), &err)) ++added;
         }
     }
+    logInfo("gui", "用户拖入: 音频数=" + std::to_string(added) + " 文件夹数=" + std::to_string(folders));
     statusBar()->showMessage(ui::tr("拖入添加：%1 个音频文件%2（未自动开始，点击「开始识别」后再执行）").arg(added).arg(folders ? ui::tr("（来自 %1 个文件夹）").arg(folders) : QString()), 5000);
     applySnapshot(queue_.snapshot());
     // v0.6.1：拖入只加入队列，不自动开始识别（用户要求）；其它添加路径保持原行为。
@@ -2672,6 +2782,33 @@ void MainWindow::prepareScreenshotForTest() {
     if (const int pauseMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_PAUSE_MS"); pauseMs > 0) {
         QTimer::singleShot(pauseMs, this, [this]() { onPauseResume(); });
     }
+    if (const int selTestMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_SELECTALL_MS"); selTestMs > 0) {
+        QTimer::singleShot(selTestMs, this, [this]() { if (selectAllCheck_) selectAllCheck_->click(); });
+    }
+    if (const int sel2TestMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_SELECTALL2_MS"); sel2TestMs > 0) {
+        QTimer::singleShot(sel2TestMs, this, [this]() { if (selectAllCheck_) selectAllCheck_->click(); });
+    }
+    // v0.6.3 回归：每 500ms 记录队列 active/running 与首选项/开始/暂停按钮可用状态
+    if (const QString prefsStateOut = qEnvironmentVariable("ECHOLRC_UI_TEST_PREFS_STATE_OUT"); !prefsStateOut.isEmpty()) {
+        auto *stateTimer = new QTimer(this);
+        stateTimer->setInterval(500);
+        connect(stateTimer, &QTimer::timeout, this, [this, prefsStateOut]() {
+            const auto s = queue_.snapshot();
+            QFile f(prefsStateOut);
+            if (!f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) return;
+            QTextStream ts(&f);
+            int checkedCount = 0;
+            for (const auto &t : s.tasks) if (t.checked) ++checkedCount;
+            ts << "active=" << s.active << " running=" << s.running << " paused=" << s.paused
+               << " total=" << s.total << " checked=" << checkedCount
+               << " allState=" << (selectAllCheck_ ? int(selectAllCheck_->checkState()) : -1)
+               << " prefsEnabled=" << (prefsPages_ && prefsPages_->isEnabled())
+               << " startEnabled=" << (startButton_ && startButton_->isEnabled())
+               << " pauseEnabled=" << (pauseButton_ && pauseButton_->isEnabled())
+               << " stopEnabled=" << (stopButton_ && stopButton_->isEnabled()) << "\n";
+        });
+        stateTimer->start();
+    }
     if (const int prefsTestMs = qEnvironmentVariableIntValue("ECHOLRC_UI_TEST_PREFS_MS"); prefsTestMs > 0) {
         QTimer::singleShot(prefsTestMs, this, [this]() {
             onPreferences();
@@ -2781,6 +2918,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
             return;
         }
     }
+    logInfo("gui", "窗口 closeEvent: 保存配置并退出");
     if (layoutSaveTimer_) layoutSaveTimer_->stop();
     saveCurrentConfig();
     saveLayoutState();

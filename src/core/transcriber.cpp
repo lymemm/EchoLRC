@@ -173,11 +173,13 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
     result.language = options.language.empty() ? "auto" : options.language;
     result.durationSeconds = prep.duration;
     auto started = std::chrono::steady_clock::now();
+    logInfo("transcribe", "开始引擎识别: engine=" + result.engine + " model=" + options.modelPath + " wavDuration=" + std::to_string(prep.duration) + "s language=" + result.language);
 
     bool engineOk = true;
     Engine engineType = parseEngine(options.engine, &engineOk);
     if (!engineOk) {
         result.error = "未知的识别引擎: " + options.engine;
+        logError("transcribe", result.error);
         return result;
     }
 
@@ -282,6 +284,8 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
     result.segments = std::move(allSegments);
     result.ok = true;
     result.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    logInfo("transcribe", "引擎识别完成: engine=" + result.engine + " language=" + result.language + " duration=" + std::to_string(result.durationSeconds) + "s chunks=" +
+                          std::to_string(result.chunkCount) + " segments=" + std::to_string(result.segments.size()) + " elapsed=" + std::to_string(result.elapsedSeconds) + "s");
     if (progress) progress(100, "识别完成");
     return result;
 }
@@ -305,6 +309,10 @@ TranscribeResult transcribeStandardWav(const std::string &wavPath, const Transcr
 
 TranscribeResult transcribeFile(const std::string &audioPath, const TranscribeOptions &options, ProgressFn progress,
                                 CancelFn cancel) {
+    logInfo("transcribe", "transcribeFile 开始: file=" + audioPath + " engine=" + options.engine + " model=" + options.modelPath +
+                          " language=" + options.language + " threads=" + std::to_string(options.threads) + " gpu=" + (options.useGpu ? "1" : "0") +
+                          " translate=" + (options.translate ? "1" : "0") + " offset=" + std::to_string(options.offsetSeconds) +
+                          " maxChars=" + std::to_string(options.maxSegmentChars) + " ffmpeg=" + options.ffmpegPath);
     if (cancel && cancel()) {
         TranscribeResult r;
         r.error = "已取消";
@@ -318,8 +326,10 @@ TranscribeResult transcribeFile(const std::string &audioPath, const TranscribeOp
     if (!prep.ok) {
         result.error = prep.error;
         result.cancelled = (prep.error == "已取消");
+        logError("transcribe", "音频预处理失败: file=" + audioPath + " error=" + prep.error);
         return result;
     }
+    logInfo("transcribe", "音频预处理完成: wav=" + prep.wavPath + " duration=" + std::to_string(prep.duration) + "s");
     return transcribePrepared(prep, options, progress, cancel);
 }
 

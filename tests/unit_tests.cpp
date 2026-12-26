@@ -375,6 +375,9 @@ void testQueuePauseAndResume() {
         std::unique_lock<std::mutex> lock(doneMutex);
         CHECK(done.wait_for(lock, std::chrono::seconds(10), [&] { return finished; }));
     }
+    // v0.6.3 回归：任务结束后 worker 线程仍存活等待新任务，但 running 必须为 false（以任务状态为准）。
+    CHECK(queue.snapshot().active == 0);
+    CHECK(queue.snapshot().running == false);
     CHECK(notified.load() > 2);
     queue.setListener({});
     queue.clear();

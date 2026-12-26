@@ -66,6 +66,8 @@ struct QueueOptions {
 
 struct QueueSnapshot {
     std::vector<TaskItem> tasks;
+    // v0.6.3：running 只表示存在 TaskState::Running 的任务（真实识别忙碌）；
+    // 不能用 worker 线程存活来表示——线程启动后会一直等待下一个任务，空闲时 workerRunning_ 仍为 true。
     bool running = false;
     bool paused = false;
     int completed = 0;

@@ -1,6 +1,8 @@
 // 应用服务层：任务队列实现（工作线程串行执行，支持暂停/继续/取消/清空、进度回调）
 #include "task_queue.h"
 
+#include "echolrc/log.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -398,14 +400,14 @@ void TaskQueue::setAllChecked(bool checked) {
 QueueSnapshot TaskQueue::snapshotLocked() const {
     QueueSnapshot snap;
     snap.tasks = tasks_;
-    snap.running = workerRunning_ && !paused_;
     snap.paused = paused_;
+    snap.running = false;
     for (const auto &t : snap.tasks) {
         ++snap.total;
         switch (t.state) {
             case TaskState::Done: ++snap.completed; break;
             case TaskState::Failed: ++snap.failed; break;
-            case TaskState::Running: ++snap.active; break;
+            case TaskState::Running: ++snap.active; snap.running = true; break;
             case TaskState::Pending: ++snap.pending; break;
             default: break;
         }
@@ -488,19 +490,25 @@ void TaskQueue::processTaskById(uint64_t taskId) {
         return nullptr;
     };
 
+    logInfo("queue", "开始识别: task=" + std::to_string(taskId) + " file=" + local.inputPath + " engine=" + to.engine + " model=" + to.modelPath +
+                       " language=" + to.language + " threads=" + std::to_string(to.threads) + " gpu=" + (to.useGpu ? "1" : "0") +
+                       " translate=" + (to.translate ? "1" : "0") + " offset=" + std::to_string(to.offsetSeconds) + " maxSegmentChars=" + std::to_string(to.maxSegmentChars));
     TranscribeResult tr = transcribeFile(
         local.inputPath, to,
         [this, taskId](int percent, const std::string &message) {
+            int newPercent = 0;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 for (auto &t : tasks_) {
                     if (t.id == taskId) {
                         t.progress = std::max(t.progress, std::min(99, percent));
                         t.message = message;
+                        newPercent = t.progress;
                         break;
                     }
                 }
             }
+            logDebug("queue", "进度: task=" + std::to_string(taskId) + " progress=" + std::to_string(newPercent) + "% msg=" + message);
             notify();
         },
         [this, &pauseAborted]() -> bool {
@@ -512,6 +520,10 @@ void TaskQueue::processTaskById(uint64_t taskId) {
             }
             return false;
         });
+    logInfo("queue", "识别返回: task=" + std::to_string(taskId) + " ok=" + (tr.ok ? "1" : "0") + " cancelled=" + (tr.cancelled ? "1" : "0") +
+                       " duration=" + std::to_string(tr.durationSeconds) + "s elapsed=" + std::to_string(tr.elapsedSeconds) + "s chunks=" + std::to_string(tr.chunkCount) +
+                       " segments=" + std::to_string(tr.segments.size()) + " language=" + tr.language + " engine=" + tr.engine +
+                       (tr.error.empty() ? "" : " error=" + tr.error));
 
     ExportOptions eo;
     eo.outputDir = opts.outputDir;
@@ -536,6 +548,7 @@ void TaskQueue::processTaskById(uint64_t taskId) {
         if (cancelActive_) {
             task->state = TaskState::Cancelled;
             task->message = "已取消";
+            logInfo("queue", "任务已取消: task=" + std::to_string(taskId) + "（cancelActive）");
             return;
         }
         if (pauseAborted.load() || (paused_ && tr.cancelled)) {
@@ -544,17 +557,20 @@ void TaskQueue::processTaskById(uint64_t taskId) {
             task->progress = 0;
             task->error.clear();
             task->message = paused_ ? "已暂停" : "等待继续";
+            logInfo("queue", "任务因暂停退回 Pending: task=" + std::to_string(taskId) + " paused=" + (paused_ ? "1" : "0"));
             return;
         }
         if (tr.cancelled) {
             task->state = TaskState::Cancelled;
             task->message = "已取消";
+            logInfo("queue", "任务已取消: task=" + std::to_string(taskId) + "（tr.cancelled）");
             return;
         }
         if (!tr.ok) {
             task->state = TaskState::Failed;
             task->error = tr.error;
             task->message = "失败：" + tr.error;
+            logError("queue", "任务识别失败: task=" + std::to_string(taskId) + " error=" + tr.error);
             return;
         }
         task->duration = tr.durationSeconds;
@@ -563,6 +579,9 @@ void TaskQueue::processTaskById(uint64_t taskId) {
         task->exporting = true;
         task->message = "正在导出…";
     }
+    logInfo("queue", "开始导出: task=" + std::to_string(taskId) + " formats=" + [&eo]() { std::string f; for (const auto &x : eo.formats) { if (!f.empty()) f += ","; f += x; } return f; }() +
+                       " outputDir=" + eo.outputDir + " embedUslt=" + (eo.embedUslt ? "1" : "0") + " embedSylt=" + (eo.embedSylt ? "1" : "0") +
+                       " backup=" + (eo.backup ? "1" : "0"));
     notify();
     ExportResult er = exportOutputs(local.inputPath, tr.segments, eo);
     {
@@ -578,15 +597,19 @@ void TaskQueue::processTaskById(uint64_t taskId) {
             task->state = TaskState::Failed;
             task->error = er.error;
             task->message = "导出失败：" + er.error;
+            logError("queue", "任务导出失败: task=" + std::to_string(taskId) + " error=" + er.error);
             return;
         }
         task->progress = 100;
         task->state = TaskState::Done;
         task->message = er.warning.empty() ? "完成" : er.warning;
+        logInfo("queue", "任务完成: task=" + std::to_string(taskId) + " segments=" + std::to_string(task->segments.size()) + " outputs=" + std::to_string(task->outputFiles.size()) +
+                           " duration=" + std::to_string(task->duration) + "s" + (er.warning.empty() ? "" : " warning=" + er.warning));
     }
 }
 
 void TaskQueue::workerLoop() {
+    logInfo("queue", "workerLoop 进入（任务线程启动，空闲等待时仍存活；不代表正在识别）");
     for (;;) {
         std::size_t index = 0;
         uint64_t taskId = 0;
@@ -602,7 +625,9 @@ void TaskQueue::workerLoop() {
             tasks_[index].message = "准备中…";
             tasks_[index].progress = 1;
             taskId = tasks_[index].id;
+            const std::string pickedPath = tasks_[index].inputPath;
             cancelActive_ = false;
+            logInfo("queue", "领取任务: task=" + std::to_string(taskId) + " file=" + pickedPath + " engine=" + options_.engine + " model=" + options_.modelPath);
         }
         notify();
         try {
@@ -617,6 +642,31 @@ void TaskQueue::workerLoop() {
                 task.message = "任务异常：" + task.error;
                 break;
             }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto &task : tasks_) {
+                if (task.id != taskId) continue;
+                task.exporting = false;
+                task.state = TaskState::Failed;
+                task.error = "未知异常";
+                task.message = "任务异常：未知异常";
+                break;
+            }
+        }
+        {
+            // v0.6.3：processTaskById 返回后任务必须已离开 Running（Done/Failed/Cancelled/Pending）。
+            // 兜底防止任何未覆盖路径把任务永远留在「识别中」，同时让首选项/勾选状态恢复到正确值。
+            std::lock_guard<std::mutex> lock(mutex_);
+            for (auto &task : tasks_) {
+                if (task.id != taskId) continue;
+                if (task.state == TaskState::Running && !task.exporting) {
+                    task.exporting = false;
+                    task.state = TaskState::Failed;
+                    task.error = "任务处理已返回但状态仍为 Running";
+                    task.message = "任务异常：" + task.error;
+                }
+                break;
+            }
         }
         notify();
     }
@@ -624,6 +674,7 @@ void TaskQueue::workerLoop() {
         std::lock_guard<std::mutex> lock(mutex_);
         workerRunning_ = false;
     }
+    logInfo("queue", "workerLoop 退出");
 }
 
 }  // namespace echolrc

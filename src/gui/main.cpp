@@ -21,8 +21,75 @@
 #include <QProcessEnvironment>
 
 #include <cstdio>
+#include <exception>
+
+#include "echolrc/log.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
+// v0.6.3：把 Qt 自身的 debug/warning/critical/fatal 消息写入同一份本地日志，便于还原运行过程；
+// 仍保留 stderr 输出，不改变正常运行行为。
+static void echolrcQtMessageHandler(QtMsgType type, const QMessageLogContext &ctx, const QString &msg) {
+    const QByteArray utf8 = msg.toUtf8();
+    const QByteArray cat = ctx.category ? QByteArray(ctx.category) : QByteArray("general");
+    const QByteArray where = (ctx.file && *ctx.file) ? QByteArray(" (") + QByteArray(ctx.file) + ":" + QByteArray::number(ctx.line) + ")" : QByteArray();
+    switch (type) {
+    case QtDebugMsg: echolrc::logDebug("qt." + cat.toStdString(), utf8.toStdString() + where.toStdString()); break;
+    case QtInfoMsg: echolrc::logInfo("qt." + cat.toStdString(), utf8.toStdString() + where.toStdString()); break;
+    case QtWarningMsg: echolrc::logWarn("qt." + cat.toStdString(), utf8.toStdString() + where.toStdString()); break;
+    case QtCriticalMsg: echolrc::logError("qt." + cat.toStdString(), utf8.toStdString() + where.toStdString()); break;
+    case QtFatalMsg: echolrc::logError("qt.fatal", utf8.toStdString() + where.toStdString()); break;
+    }
+    std::fprintf(stderr, "[qt] %s%s\n", utf8.constData(), where.constData());
+    if (type == QtFatalMsg) { echolrc::Logger::instance().flush(); std::abort(); }
+}
+
+#ifdef _WIN32
+static LONG WINAPI echolrcUnhandledExceptionFilter(EXCEPTION_POINTERS *info) {
+    char buf[512];
+    HMODULE mod = GetModuleHandleW(nullptr);
+    const unsigned long long base = reinterpret_cast<unsigned long long>(mod);
+    const unsigned long long addr = info && info->ExceptionRecord ? reinterpret_cast<unsigned long long>(info->ExceptionRecord->ExceptionAddress) : 0;
+    std::snprintf(buf, sizeof(buf), "UNHANDLED EXCEPTION code=0x%08lX address=0x%llX moduleBase=0x%llX rva=0x%llX\n",
+                  info && info->ExceptionRecord ? static_cast<unsigned long>(info->ExceptionRecord->ExceptionCode) : 0UL, addr, base, addr - base);
+    echolrc::logError("crash", std::string(buf) + "进程即将由系统崩溃处理结束；以上 rva 为相对 EchoLRC.exe 基址的偏移。");
+    if (info && info->ExceptionRecord && info->ExceptionRecord->ExceptionCode == 0xC0000005 && info->ExceptionRecord->NumberParameters >= 2) {
+        const auto kind = info->ExceptionRecord->ExceptionInformation[0];
+        std::snprintf(buf, sizeof(buf), "ACCESS_VIOLATION kind=%s targetAddress=0x%llX",
+                      kind == 0 ? "READ" : (kind == 1 ? "WRITE" : (kind == 8 ? "EXECUTE(DEP)" : "OTHER")),
+                      static_cast<unsigned long long>(info->ExceptionRecord->ExceptionInformation[1]));
+        echolrc::logError("crash", buf);
+    }
+    void *frames[64];
+    const USHORT n = CaptureStackBackTrace(0, 64, frames, nullptr);
+    std::string stack = "STACK_TRACE (raw return addresses; map modules with the WER dump or Windows Event Viewer):";
+    for (USHORT i = 0; i < n; ++i) {
+        const unsigned long long a = reinterpret_cast<unsigned long long>(frames[i]);
+        std::snprintf(buf, sizeof(buf), "\n  #%02u 0x%016llX", static_cast<unsigned>(i), a);
+        stack += buf;
+    }
+    echolrc::logError("crash", stack);
+    echolrc::logInfo("crash", "提示：Windows 事件查看器 Application Error 记录包含出错模块名；本日志给出异常码、地址与原始栈回溯。");
+    echolrc::Logger::instance().flush();
+    return EXCEPTION_CONTINUE_SEARCH;  // 继续交给 WER，保留系统崩溃转储/事件日志
+}
+#endif
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+    SetUnhandledExceptionFilter(echolrcUnhandledExceptionFilter);
+#endif
+    std::set_terminate([]() {
+        echolrc::logError("crash", "std::terminate called (uncaught C++ exception or std::terminate requested)");
+        echolrc::Logger::instance().flush();
+        std::abort();
+    });
+    qInstallMessageHandler(echolrcQtMessageHandler);
     QApplication app(argc, argv);
     // ---------- Linux Wayland 适配 ----------
     // 1) 桌面文件基名（Wayland app_id 需与 echoLRC.desktop 的 StartupWMClass / 文件名一致，任务栏/多显示器才能正确归组）
@@ -103,6 +170,12 @@ int main(int argc, char **argv) {
     }
     MainWindow window;
     window.show();
+#ifdef _WIN32
+    // 仅测试崩溃日志使用的隐藏钩子：触发空指针写入(0xC0000005)，验证未处理异常日志/栈写入。
+    if (qEnvironmentVariableIsSet("ECHOLRC_TEST_CRASH_ACCESS_VIOLATION")) {
+        QTimer::singleShot(1500, &app, []() { volatile int *bad = nullptr; *bad = 42; });
+    }
+#endif
 
     const QString audio = parser.value(audioOption);
     if (!audio.isEmpty()) {

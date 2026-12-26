@@ -1,3 +1,66 @@
+# EchoLRC v0.6.3 发布说明
+
+发布日期：2026-12-26 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.3）
+
+修复任务状态判断与「全选」按钮 bug；识别、播放器、导出、模型与 v0.6.2 相同。
+
+### 根因
+
+- `TaskQueue::snapshotLocked()` 原先写：`snap.running = workerRunning_ && !paused_`。
+- `workerRunning_` 是「worker 线程已启动且仍存活」的标志：第一次 `start()` 后 `workerLoop()` 永久等待下一个任务，任务 Done/Failed 后线程并不会退出，因此 **任务全结束后 `snap.running` 仍为 true**。
+- v0.6.2 的首选项禁用逻辑 `prefsPages_->setEnabled(!busy)` 与忙碌判定 `busy = snap.running || snap.active > 0` 因此一直为禁用；同样的错误判断还影响任务勾选回退、停止按钮启用、开始/暂停按钮启用。
+
+### 修复
+
+- `TaskQueue::snapshotLocked()`：`snap.running` 现在只在遍历到 `TaskState::Running` 任务时设为 true（与 `snap.active > 0` 一致），不再看 `workerRunning_`；头文件注释同步说明语义。
+- `MainWindow`：忙碌状态统一按真实任务状态 `snap.active > 0` 判断（`refreshTaskList`、`onStop`、`onSelectAllToggled`、`onTaskItemChanged`、`onPreferences`）；开始/暂停/停止按钮与首选项禁用状态随任务结束即时恢复。
+- 新增单元测试断言：`testQueuePauseAndResume` 在任务失败完成、worker 空闲后 `queue.snapshot().active == 0 && queue.snapshot().running == false`。
+- workerLoop 增加终态兜底：`processTaskById` 返回后若任务仍为 Running（未知异常/未覆盖路径），明确置 Failed 并通知，不再可能永远停在「识别中」；补 `catch (...)` 未知异常处理。
+
+### 修复：「全选」按钮在取消全选后点击不生效
+
+- `selectAllCheck_` 是 tristate 复选框：用户点击时状态顺序为 `Checked(2) → Unchecked(0) → PartiallyChecked(1) → Checked(2)`。原连接把 `stateChanged` 的 `st == Qt::Checked` 当作全选，于是从 Unchecked 点击后得到 `PartiallyChecked` 被判断为“取消全选”，`setAllChecked(false)` 无变化，看起来点击无效。
+- 现改为 `onSelectAllToggled(st != Qt::Unchecked)`：只有当点击后状态是 Unchecked 才取消全选；Unchecked→PartiallyChecked 以及 PartiallyChecked→Checked 都按全选处理。程序化刷新聚合状态仍用 `QSignalBlocker` 防止回环。
+- 实测日志（2 个任务，1.5s 第一次点击、3.0s 第二次点击）：`total=2 checked=2 allState=2` → `checked=0 allState=0` → `checked=2 allState=2`；第二次点击恢复全选。
+
+### 实测（0.6.3 GUI，Windows Vulkan+Qwen）
+
+放置 Qwen Q8 + Silero 模型目录后，运行 `echolrc-gui.exe`，加入 `tests/fixtures/speech-zh.mp3` 并在 0.9s 触发「开始识别」；每 500ms 记录队列状态（节选）：
+
+```
+active=0 running=0 paused=0 prefsEnabled=1 startEnabled=1 pauseEnabled=0 stopEnabled=0   # 启动前
+active=1 running=1 paused=0 prefsEnabled=0 startEnabled=1 pauseEnabled=1 stopEnabled=1   # Qwen 识别进行中
+active=1 running=1 paused=0 prefsEnabled=0 startEnabled=1 pauseEnabled=1 stopEnabled=1
+active=1 running=1 paused=0 prefsEnabled=0 startEnabled=1 pauseEnabled=1 stopEnabled=1
+active=0 running=0 paused=0 prefsEnabled=1 startEnabled=0 pauseEnabled=0 stopEnabled=0   # 任务完成 → 首选项恢复可编辑
+...（之后保持 prefsEnabled=1）
+```
+
+任务完成后生成 `song.lrc`（99 字节），stderr 含 `qwen3_asr` 推理日志；MSVC 单元测试全部通过（含新增 running 断言）；Windows Vulkan+Qwen GUI/CLI 编译通过并统一为 0.6.3。
+
+### 新增：首选项「日志」页 + 详细运行日志与崩溃原因
+
+- 「写入本地日志（默认关闭）」从「设置」菜单移入 **「设置 → 首选项… → 日志」**（README/发布说明同步）。旧菜单项与 `logAction_` 连接移除；`logCheck_` 复选框 + 说明文字 + 「打开日志文件夹」按钮。
+- 开启时 `openDefaultLog("gui")` 后默认 `setLevel(Debug)`（环境变量 `ECHOLRC_LOG_LEVEL` 可覆盖）；`onToggleLogging` 保存 `config.json` 的 `logging`，关闭窗口时 `saveCurrentConfig` 同步日志/播放器设置。默认仍关闭、完全离线。
+- 日志内容扩展为可还原运行过程：
+  - `gui`：启动环境（版本/Qt/系统/kernel/arch/pid/exe/cwd/config/log/modelsDir/engine/model/language/threads/gpu/formats/player 设置/queue 状态）、用户打开首选项/导入模型、添加/拖入文件、开始/暂停/停止/移除勾选、任务勾选与全选、播放/方向键/快进快退、窗口关闭。
+  - `queue`：workerLoop 进入/退出、领取任务、引擎/模型/语言/线程/GPU/参数、每档进度、识别返回（ok/cancelled/耗时/duration/chunks/segments/language/error）、导出/文件数/警告、任务完成、失败/取消/暂停退回原因。
+  - `transcribe`：transcribeFile 开始参数、预处理 wav/时长、引擎开始/完成耗时与分段数、预处理失败原因。
+  - `queue.ui`：每个任务 state/progress/checked/message 变化与队列快照迁移。
+  - `qt.*`：Qt debug/info/warning/critical/fatal 消息（含文件行号）。
+  - `crash`：Windows `SetUnhandledExceptionFilter` 记录未处理异常码、异常地址、模块基址与 RVA、ACCESS_VIOLATION 读/写类型与目标地址、`CaptureStackBackTrace` 原始栈回溯并 flush；`std::terminate` 也写入日志。崩溃仍交给 WER 继续生成 dump/事件日志。
+- 实测：开启 logging 后一次真实 Qwen 识别（4.85s 素材）日志 55 行/8142 字节，包含启动环境、开始识别参数、VAD 进度、引擎结果、导出与完成快照；随后用隐藏钩子触发空指针写入，日志记录 `UNHANDLED EXCEPTION code=0xC0000005 address=0x... moduleBase=0x... rva=0x1DE0`、`ACCESS_VIOLATION kind=WRITE targetAddress=0x0` 与 28 层原始栈。
+
+### 设置菜单：「导入模型」入口
+
+- 「设置」菜单新增：**导入模型…** 与 **导入解压后的模型文件夹…**。
+- 移除任务队列工具条上的「导入模型…」按钮，以及「文件」菜单里的同名两项；帮助→模型下载页的路径文案改为「设置 → 导入模型…」。`onImportModel/onImportModelFolder` 保留并记录用户所选文件/目录日志。
+
+---
+---
+
 # EchoLRC v0.6.2 发布说明
 
 发布日期：2026-12-25 · 许可：GPL-3.0-or-later

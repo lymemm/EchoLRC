@@ -123,6 +123,7 @@ private:
     void seekByDirection(int direction, bool accelerated);
     void stopSeekKeyHold();
     void savePlayerSettings();
+    void logRuntimeSummary(const QString &trigger);
 
     void applyTheme(const QString &theme);
     void setUiLanguage(const QString &lang);
@@ -206,6 +207,7 @@ private:
     AppCheckBox *backupCheck_ = nullptr;
     AppCheckBox *gpuCheck_ = nullptr;
     AppCheckBox *translateCheck_ = nullptr;
+    AppCheckBox *logCheck_ = nullptr;
     QSpinBox *seekStepSpin_ = nullptr;
     AppCheckBox *longPressSpeedCheck_ = nullptr;
     QDoubleSpinBox *longPressSpeedSpin_ = nullptr;
