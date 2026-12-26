@@ -3,6 +3,7 @@
 > 状态：**规范草案；v0.6.5.2 已落地内置模型部分**（`model-manifest/builtin-model.json`、Android ModelStore 读取/大小/SHA 校验、CI 脚本）。完整 C++ ModelRegistry 与 ASR/Alignment/Runtime 多类目 Manifest 仍是后续阶段；现有 `classifyModel` 文件名分类仍作 legacy fallback。
 
 > v0.6.5.2 发布资源追溯：`builtin-model.json` 顶层 `releaseSources` 固定 `v0.6.3` 官方 Release APK（Android）/ setup（Windows）的 archive 大小与 SHA-256；`scripts/prepare_release_models.py` 仅对缺失/无效条目恢复，逐文件按本 Manifest size+SHA 校验；tag CI 恢复后才 `--require-all`，Android tag 构建后再 `--apk` 校验最终 APK 内资产。普通 main/PR CI 不下载大模型。
+> **v0.6.6 Phase 1**：当前 Manifest/扫描/Android ModelStore 的审计与 ModelRegistry 目标设计（只文档，未实现）见 [MODEL_REGISTRY_ARCHITECTURE.md](MODEL_REGISTRY_ARCHITECTURE.md)、[MODEL_REGISTRY_DATABASE.md](MODEL_REGISTRY_DATABASE.md)、[MODEL_REGISTRY_MIGRATION.md](MODEL_REGISTRY_MIGRATION.md)、[MODEL_REGISTRY_IMPLEMENTATION_PLAN.md](MODEL_REGISTRY_IMPLEMENTATION_PLAN.md)。
 
 ## 1. 目的与边界
 

@@ -1,0 +1,251 @@
+# EchoLRC v0.6.6 Phase 1 — ModelRegistry 分阶段开发任务与测试计划
+
+> 状态：**Phase 1 审计/设计完成，等待代码审查；未开始 Phase 2。** 基线 `main` `9bec5bd` / v0.6.5.3；本次只新增 4 份设计文档，不改版本号、不改 C++/Java。
+> 依据《0.6.6详细开发方案》十二/十三/十五/十六节。配套：`MODEL_REGISTRY_ARCHITECTURE.md`、`MODEL_REGISTRY_DATABASE.md`、`MODEL_REGISTRY_MIGRATION.md`。
+
+## 1. Phase 1 交付物对照（10/10）
+
+| 方案十六节要求 | 交付位置 | 状态 |
+|---|---|---|
+| 1. 当前架构调用链 | `MODEL_REGISTRY_ARCHITECTURE.md` §1（C++ 地表/扫描/导入/配置、CLI、GUI、Android、JNI、Manifest/CI/测试调用链） | ✅ 审计完成，附行号 |
+| 2. 当前代码问题清单 | `MODEL_REGISTRY_ARCHITECTURE.md` §2（MR-A01…MR-A14，按严重度、证据、状态） | ✅ |
+| 3. 新旧模块映射表 | `MODEL_REGISTRY_ARCHITECTURE.md` §3 | ✅ |
+| 4. 目标架构图 | `MODEL_REGISTRY_ARCHITECTURE.md` §4 ASCII 分层图 + 职责边界 | ✅ |
+| 5. 数据库设计 | `MODEL_REGISTRY_DATABASE.md` §2–§6（layout、完整 schema v1 DDL、Repository/事务、缓存/迁移） | ✅ |
+| 6. 状态机 | `MODEL_REGISTRY_ARCHITECTURE.md` §4.2/4.5 + `MODEL_REGISTRY_MIGRATION.md` §3（import/delete/recovery） | ✅ |
+| 7. 文件迁移方案 | `MODEL_REGISTRY_MIGRATION.md` §2–§6（legacy→object store、Android 事务衔接、回滚） | ✅ |
+| 8. 测试方案 | 本文件 §4 + `MODEL_REGISTRY_MIGRATION.md` §7（单元/集成/跨平台/故障注入/CI 门禁） | ✅ |
+| 9. 分阶段开发任务 | 本文件 §2（Phase 2–7，可逐阶段估算与验收） | ✅ |
+| 10. 预计修改的文件清单 | 本文件 §6（新增/修改/保留不改） | ✅ |
+
+同时逐项回答方案第二阶段“必须回答的问题”：
+
+| 问题 | 答案（详见 ARCHITECTURE §0–§2） |
+|---|---|
+| 1. 是否已有模型注册中心？ | **没有**；仅有 legacy 文件扫描/分类与 Android 内置复制工具。 |
+| 2. 哪些类承担模型管理职责？ | `ModelInfo/classifyModel/scanModels/importModel/importModelPack/scanModelLibraries/resolveModelPath`（C++）；`ModelStore/ModelFileTransaction/ModelEntry`（Android）；`Engine/EngineInfo/parseEngine/listEngines`（引擎硬编码）。 |
+| 3. 是否存在多套模型状态？ | **是**：桌面/CLI/Android 各自每次从文件系统重建列表，默认选择各不相同；无持久权威状态。 |
+| 4. 哪些可直接复用？ | Android `ModelFileTransaction` 事务、`.verified` 缓存格式、Manifest `releaseSources`/CI gate、旧扫描/分类仅作 legacy fallback。 |
+| 5. 哪些需抽象？ | 模型扫描/分类→Validator/Inspector；导入/复制→FileStore+Importer+journal；默认选择→Resolver+preferences；引擎 available/兼容→EngineRegistry；UI→ModelManagementService。 |
+| 6. 哪些必须保留？ | 四引擎推理实现与 `TranscribeOptions/Result`；旧 Config/`--engine/--model`；Android 文件事务与测试；bundled/tag 模型门禁；目录型 legacy 可用性。 |
+| 7. 是否与 Engine 强耦合？ | **是**：`Engine` 固定枚举 + `family` 字符串相等 + `transcribePrepared` 四路 if/else + 各 CLI/GUI/Android 的硬编码文件名默认。 |
+| 8. 如何不破坏现有 ASR 迁移？ | 先加并行 core 层 + legacy adapter/fallback，不修改推理体；单一权威逐步切换（见 §2/§5 与 MIGRATION §6）。 |
+
+## 2. 分阶段任务（Phase 2–7，各阶段完成后停下审查）
+
+> 每一阶段都需：代码 + 对应测试 + CI 验证 + 更新本文件状态；不得以接口/空实现充数。任何阶段失败/未完成不进入下一阶段。
+
+### Phase 2 — 领域模型与 SQLite Repository（下一步，先做）
+
+**目标**：可靠的 Domain value objects + SQLite schema/migration/repository；不接 UI/推理。
+
+任务：
+- [ ] 2.1 新增 `include/echolrc/model/{model_descriptor,model_instance,model_status,model_capabilities,model_error}.h`，实现值对象校验/序列化/枚举字符串；c++17。
+- [ ] 2.2 引入 SQLite：**推荐 vendored `third_party/sqlite/sqlite3.c/.h`（SQLite 3.45+，public domain）**并加入 `ASRCORE_SOURCES`/Android JNI 源列表；记录版本/许可证在 `THIRD_PARTY_NOTICES.md`。替代：系统 libsqlite3 find_package（Linux/Windows 可用性不确定，Android 需自带）。先决定并在 PR 说明。
+- [ ] 2.3 `SqliteModelRepository`：打开/关闭/连接 pragma（`foreign_keys=ON`、`journal_mode=WAL`、`synchronous=FULL`、`busy_timeout`）；六表 schema v1；事务 helpers；错误映射 `ModelErrorCode`。
+- [ ] 2.4 Migration runner：compiled-in `migrations[]`；`PRAGMA user_version`；每迁移单事务；失败 rollback；迁移前备份；meta key；schema 未来版本拒绝。
+- [ ] 2.5 Repository API 单元测试（见 §4.1）。
+- [ ] 2.6 真实临时 DB 文件测试（非仅 `:memory:`）；重启 reopen 保留 records。
+
+**验收**：见 §3 Phase 2。**不实现**：FileStore、Lease、UI、Inspector。
+
+### Phase 3 — 统一 ModelFileStore（平台适配 + 事务/恢复）
+
+- [ ] 3.1 `include/echolrc/model/file_store.h`：`importFile/removeFile/exists/resolve/verify`（或与方案对应的 typed result 版本）；单文件 object store；安全路径/目录创建；`importFile` 接收 source path + descriptor；不依赖 Registry 状态。
+- [ ] 3.2 桌面 adapter：`src/platform/windows/model_file_store.cpp`、`src/platform/linux/model_file_store.cpp`：staging 分块 hash、flush/fsync（Win `FlushFileBuffers`/Linux fsync）、原子 rename/no-replace、同 SHA 去重、`quarantine/backups`；复用 `file_transaction.h` 的 staging/publish 思路，补足缺的能力。
+- [ ] 3.3 Android adapter：保留 `ModelFileTransaction`；新增 `ModelStoreAdapter.java`/JNI 将事务包装为 `IModelFileStore`；不重写已验证行为。旧 `importSafFiles/importFrom` 暂未接入的，必须标 TODO+阶段号但**Phase 3 不允许留下可继续覆盖旧模型的导入路径**：要么替换为适配器调用，要么在 UI 暂时禁用该路径并明确提示，不能默默保留危险写。
+- [ ] 3.4 `ModelValidator`：流式 SHA-256、size、格式头检查（GGUF magic/版本、ONNX protobuf header 最低限度、ggML magic）；缓存 `ELRC-VERIFY-1` 跨平台实现；缓存过期/失效/强制重验规则；可取消、真实字节进度回调（供 UI 后台线程）。
+- [ ] 3.5 `model_operations` journal + `ModelRecovery`：实现 MIGRATION §3 的状态机/恢复表；测试每个阶段崩溃/失败。
+- [ ] 3.6 三平台 FileStore 测试进入 CI；故障注入测试覆盖导入/删除 → 本阶段必须进三平台 CI 而非只写测试文件。
+
+**验收**：数据库不会记录/暴露未完成文件；失败不覆盖旧有效对象；Android 原 18 项事务测试继续过。
+
+### Phase 4 — ModelRegistry / ModelLifecycle / Lease / Recovery
+
+- [ ] 4.1 `IModelRegistry` 实装（基于 Repository）：register/get/list/unregister/updateStatus；`ModelQuery`（type/status/enabled/origin/engine/capability/language/text）。
+- [ ] 4.2 `ModelLifecycle`：状态机表 + 允许转换校验（见 ARCHITECTURE §4.2/4.5）；错误 `INVALID_STATE`；状态与 error_message/updated_at 同事务；启动状态恢复（`ModelRecovery` + 一致性扫描）。
+- [ ] 4.3 `ModelLease`：RAII move-only、原子 refcount、条件变量；lease 不跨进程（若将来多进程另加文件锁，v0.6.6 先单进程）。
+- [ ] 4.4 `delete`：activeLeases>0 → `MODEL_IN_USE`；两步 quarantine → DB 删除；失败保留 DB record；重试恢复。
+- [ ] 4.5 并发：per-instance 锁 + registry shared_mutex；不同模型导入可并行；同实例互斥；查询/导入/删除并发测试。
+- [ ] 4.6 接入旧 TaskQueue（小范围）：`processTaskById` 取 lease，RAII 到函数退出释放；覆盖成功/失败/取消/暂停/导出异常全部路径（不能泄漏 lease）。暂不改变模型选择逻辑。
+- [ ] 4.7 启动一致性扫描（轻量）：exists/size/cache → status READY/CORRUPTED/MISSING；不每次全量 hash；缓存缺失时按 Validator 规则（后台）。
+
+**验收**：非法状态转换/使用中删除全部被拒并有 typed error；`ModelRegistry` 是唯一元数据写入入口；旧 ASR 仍可运行。
+
+### Phase 5 — Import / Inspectors / Manifest v2
+
+- [ ] 5.1 `ModelFormatInspector` 接口 + `GGUFInspector`（读 magic/version/metadata/tensor count/architecture，不加载推理）、`ONNXInspector`（protobuf 头部/IR/ops 最低限度）、`WhisperModelInspector`（ggml magic/超参数/语言标记）、`SafetensorsInspector`（头 JSON/张量名/偏移）；未知格式明确拒绝或 `UNKNOWN/INCOMPATIBLE`。
+- [ ] 5.2 `ModelImporter`：source stream（path/Android SAF）→ staging → descriptor via inspector/official manifest → sha → Registry/operations；重复检测（同 sha/同 descriptor）；未知架构注册 `INCOMPATIBLE` 不可推理；绝不因扩展名就 READY。
+- [ ] 5.3 Manifest v2 reader（C++）+ 兼容 schemaVersion 1；official seed 自动注册（内置+Release）；保留 `releaseSources` 校验；Manifest 能力字段真实填写（Qwen 无 token 时间、VAD 不做 ASR、小模型能力须实测）。
+- [ ] 5.4 旧 `importModel/importModelPack` 改由 importer 委托；旧目录型模型保留 legacy adapter；Android SAF 导入接入新 store（`ContentResolver` 流式，不转 file path）。
+- [ ] 5.5 Phase 5 测试：见 §4.3；导入故障注入每个 stage 进入 CI。
+
+**验收**：官方与用户 single-file 模型进入同一 Registry；未知模型绝不 READY/可推理；重复导入去重/不覆盖旧实例。
+
+### Phase 6 — EngineRegistry / Resolver / UI 三平台接入
+
+- [ ] 6.1 `EngineDescriptor/IEngineRegistry`；把 `listEngines` 的 legacy 信息迁入 adapter 描述（不改引擎实现）；engine compatibility seed（Qwen + Silero 依赖、Whisper/vulkan、sherpa、faster-whisper desktop only）。
+- [ ] 6.2 `ModelResolver`：按 ARCHITECTURE §4.4 八项检查；返回 `ResolvedModel`/`ResolvedCapability`（provider/modelInstanceId/nativeCapability）；没有 Alignment 时明确拒绝 token 需求，不能假装支持；旧默认 heuristic 统一移入 legacy fallback 并由 Resolver 取代。
+- [ ] 6.3 默认偏好：`model_preferences` 持久化；CLI/GUI/Android 统一读取；UI 设为默认/启用/禁用；config.engine 只作旧 hint 兼容迁移。
+- [ ] 6.4 桌面 Qt Model Management page：列表（已安装/可用/异常/全部；ASR/Alignment 等 filter）、详情（name/id/version/format/size/SHA/languages/engine/capabilities/timestamp/imported/verified/path）、导入、重新验证（后台线程、真实字节进度、可取消）、启用/禁用、设为默认、删除确认（使用中提示等待任务结束）。不得阻塞 UI 主线程。
+- [ ] 6.5 Android UI：模型管理页 或现有 spinner 升级；列表/详情/导入/启用禁用/删除/设默认；SAF 流式导入；调用 C++ Registry JNI，不再 Java 自建状态；进程被杀后恢复。
+- [ ] 6.6 接入 `TaskQueue::processTaskById` 和 Android `RecognizeService`：Resolver → lease → transcribe → release；任务运行中模型被禁用/删除/验证时按规则处理；旧 `--model` 直接路径走显式 ad-hoc 兼容 adapter 并标 origin legacy。
+- [ ] 6.7 UI smoke：桌面 offscreen 模型管理页截图/交互自动化；Android 无真机时至少 JNI/单元与 Gradle 构建 + 在后续真机清单保留。
+
+**验收**：用户无需手改 config；三平台可通过唯一 Registry 管理模型；非法/损坏不可入推理；旧 ASR 功能不回归。
+
+### Phase 7 — 集成测试与发布
+
+- [ ] 7.1 全量测试矩阵（§4）三平台 CI；故障注入覆盖导入/删除/DB/文件恢复。
+- [ ] 7.2 旧版本升级测试（v0.6.5.3 → v0.6.6 fixture：旧 files、旧 config、旧 .verified、Android assets 恢复）；数据库迁移/回滚测试。
+- [ ] 7.3 并发：两任务同模型、删除与推理、导入/验证并发、取消/暂停释放 lease。
+- [ ] 7.4 Release 资产校验：沿用 v0.6.5.2–v0.6.5.3 tag 的 `prepare_release_models.py`/`check_builtin_manifest.py --require-all`/`--portable-dir`/`--apk`；检查安装包大小（不把模型二进制入 DB/重复打包）。
+- [ ] 7.5 真实 Android 设备/模拟器：首次安装、模型初始化、升级保留、损坏恢复、进程杀死恢复、真实音频 ASR、长音频内存/生命周期；无真机环境时明确报告未验证（方案 §13.3）。
+- [ ] 7.6 版本 bump 按 `scripts/version_codes.json` 映射（v0.6.6 需新增对应 versionCode 并严格递增）；`check_version_consistency.py` 通过。
+- [ ] 7.7 发布前验收清单 18 项逐项填证据（本文 §5）。
+
+## 3. 每阶段验收门槛（进入下一阶段前必须满足）
+
+| Phase | 必须展示的证据 | 禁止事项 |
+|---|---|---|
+| 2 | 实际 SQLite 文件创建/schema/迁移/reopen 保留数据；失败回滚测试；Repository API 测试通过 | 只 `:memory:`、每次重建 DB、无 migration 测试 |
+| 3 | 三平台 FileStore 适配代码路径；size/sha/fsync/rename/隔离/恢复测试；Android 原事务 18 checks 通过并仍进 CI | 重写一套 Android 事务、只写测试不接入、导入覆盖旧模型 |
+| 4 | state machine 合法/非法转换测试；lease 计数/释放；MODEL_IN_USE；崩溃恢复后无“DB READY 但文件未完成” | 只有 CRUD、无 lease、无恢复、一把全局锁包所有操作 |
+| 5 | Inspector 真实解析（非扩展名）；官方/用户模型统一 Registry；未知模型 INCOMPATIBLE；导入中断恢复 | 未知 GGUF 当 Qwen/Whisper 可推理；只看后缀 |
+| 6 | 三平台 UI 可管理模型；CLI/GUI/Android 默认一致；Resolver 能力来源明确；旧 ASR golden 测试 | 只做 UI 不持久化；UI 直接扫描/猜模型；Android 第二套状态 |
+| 7 | 三平台 CI + tag Release 门禁；Android 真机验证记录；18 项验收清单 | 只编译不运行；文档声称已支持但无真实实现 |
+
+## 4. 测试计划（方案十三的四层，必须进 CI）
+
+### 4.1 单元测试（C++，Phase 2 起；目标 `tests/model_registry/`）
+
+| 测试对象 | 必测内容 | 具体断言方向 |
+|---|---|---|
+| ModelDescriptor | 字段合法性、ID 规则、format/modelType 枚举、sha 长度/hex、languages 去重、空 name、capabilities 一致性 | `INVALID_METADATA`；不能由文件名猜 |
+| ModelInstance | 字段/status/enabled 组合、origin/path/相对路径校验、同 sha 去重、模型身份不随路径改变 | invalid path/id/negative size |
+| ModelRegistry | register/get/list/unregister、重复 id/model 冲突、status 更新 | `ALREADY_EXISTS`/`NOT_FOUND`/`INVALID_STATE` |
+| ModelLifecycle | 全部合法/非法转换（见 ARCHITECTURE §4.2/§4.5）；启用/禁用/损坏/缺失/删除 | 非法转移有 typed error，DB 不变 |
+| ModelValidator | SHA-256 正确/错误/大小不符/不存在/格式头错误/缓存命中跳过 hash/缓存坏重算/强制验证 | 不拿缓存掩盖坏文件；进度按真实字节 |
+| ModelResolver | engine/model type/language/timestamp capability/availability/preferred/default；无 Alignment 不能返回 token 支持 | 不选 DISABLED/CORRUPTED/MISSING/INCOMPATIBLE；错误具体 |
+| ModelLease | move-only、引用计数、嵌套/多任务、RAII 释放、删除被拒、归零后可删 | 无泄漏/无 use-after-free |
+| VerificationCache | `ELRC-VERIFY-1` 格式/摘要/原子写/损坏重算/旧缓存迁移 | 同 v0.6.5.2 兼容 |
+
+### 4.2 集成/迁移/故障注入（C++，Phase 2–5 逐步加入 CI）
+
+- 导入模型 → 关闭 → 重启仍可查；数据库 reopen 后 instance/descriptor/preference 保留。
+- 导入中断：每个 journal stage 模拟崩溃（`IMPORT_STARTED/FILE_STAGED/FILE_COMMITTED` 前后、SQLite commit 前/中/后）；启动恢复后不得出现“DB READY 指向不完整文件”；孤对象进入 quarantine 不误用。
+- 删除中断：lease 释放/仍 held；quarantine rename 失败；DB 删除失败；恢复重试成功；不提前删 DB。
+- 文件外部删除 → MISSING；外部替换（含同尺寸、不同内容；mtime/size changed）→ CORRUPTED；强制重新验证检出；同 size+mtime 的缓存边界在文档明确，不声称绝对安全。
+- 数据库迁移失败（fault injection）→ 旧 `user_version`/旧数据不变、备份可恢复；重复启动不重复迁移。
+- 多任务使用同一模型/不同模型：lease 计数、并发导入不同模型成功（per-instance 锁，不是全锁）、同一实例重复导入拒绝/去重。
+- 旧数据迁移：v0.6.5.3 文件布局 + config + `.verified` + Android builtin 复制后 → 新 Registry 可识别，原文件不丢。
+- 官方 seed：Windows bundled Q8/VAD/tiny、Android Q4/VAD/tiny 在 Manifest seed 后进入 Registry；`releaseSources` 与 CI 门禁不回归。
+
+### 4.3 跨平台测试与 Android 专项
+
+| 测试 | Windows | Linux | Android |
+|---|---|---|---|
+| 官方模型注册 | 必须（bundled manifest seed） | 必须 | 必须（assets/ensureBuiltin → seed） |
+| 用户单文件导入（path；Android 用 ContentResolver 流） | 必须 | 必须 | 必须 |
+| SHA-256/验证缓存 | 必须 | 必须 | 必须（继承 `.verified`） |
+| 删除/禁用/启用/默认 | 必须 | 必须 | 必须（实现后） |
+| 关闭重启持久化 | 必须 | 必须 | 必须 |
+| 崩溃恢复（文件 + journal + DB） | 必须 | 必须 | 必须 + 进程杀/Activity 重建 |
+| 推理时删除被拒 | 必须 | 必须 | 必须 |
+| Android 应用升级保留模型、SAF 权限、内部目录、存储不足 | — | — | 真机/模拟器验证，CI 可编译 + JVM 事务测试 |
+| 旧 Android 文件事务 18 checks + JVM 测试入 CI | — | — | 必须持续成功（现有 `build.yml:186-188`） |
+
+### 4.4 CI 质量门禁（在现有三平台 CI 增量加入）
+
+```text
+Linux  : g++/clang++ ASAN? 可选；ModelRegistry Unit Tests
+         ├─ SQLite migration/repository tests (real temp DB)
+         ├─ ModelValidator/VerificationCache tests
+         ├─ Import/Recovery fault tests
+         └─ Resolver + Legacy regression tests
+Windows: MSVC ModelRegistry/Repository/Validator/Lease tests
+         └─ GUI Model Management Smoke（Phase6；offscreen）
+Android: JVM Transaction tests（保留）+ JNI build
+         ├─ C++ Registry JNI integration tests（如能在 JVM/host 运行）
+         ├─ APK model validation（保留）
+         └─ 真机/模拟器手工/自动清单（Phase7 报告）
+```
+
+- 失败即失败，不允许 `continue-on-error` 或“只编译不运行测试”。新增测试目标必须加入 `ctest`/CI；沿用 `tests/unit_tests.cpp` 的 `CHECK` 失败计数并在 main 返回非零。
+- Phase 2 就需把 SQLite tests 接入 Linux+Windows CI；Android JNI 构建包含新源文件，避免只测试桌面。
+
+## 5. v0.6.6 最终验收清单（18 项，逐项要有证据，不是本阶段可勾）
+
+| # | 验收项 | 验证方式（Phase 7 填） |
+|---|---|---|
+| 1 | ModelRegistry 成为唯一模型注册入口 | grep/架构审查：无 UI/命令绕过直接写；全部 CRUD 经 IModelRegistry/Service |
+| 2 | ModelDescriptor 与 ModelInstance 分离 | schema + domain tests（同 descriptor 多 instance/不同 sha） |
+| 3 | Model 与 Engine 解耦 | EngineRegistry/Resolver tests；engine 实现 unchanged；无文件名硬编码决定可推理 |
+| 4 | 能力与运行时组合分离 | ResolvedCapability provider/nativeCapability 测试；Qwen 不报 token 能力；Alignment 未实现明确错误 |
+| 5 | SQLite 持久化 + 版本迁移 | temp DB 真实文件、user_version/迁移测试、三平台构建 |
+| 6 | 升级不丢已有模型记录 | fixture 升级/旧 DB 保留/备份恢复测试 |
+| 7 | Windows/Linux/Android 统一文件存储接口 | IModelFileStore + 三平台 adapter 测试；Android 原事务保留 |
+| 8 | 复用现有事务与崩溃恢复 | 故障注入导入/删除/恢复测试；Android 18 checks 仍 CI |
+| 9 | 官方 Manifest 模型自动注册 | Manifest v2/seed tests，Windows/Android 内置 Q8/Q4/VAD/tiny READY |
+| 10 | 用户可导入受支持格式模型 | path + Android SAF 流式导入测试；真实文件校验 |
+| 11 | 未知模型不会错误标为可推理 | 未知 GGUF/ONNX inspector test → INCOMPATIBLE/UNKNOWN，Resolver 拒绝 |
+| 12 | 启用、禁用、删除、恢复正常 | Lifecycle 状态机 + UI smoke + lease 测试 |
+| 13 | 推理占用期间禁止删除 | TaskQueue/Android lease 并发测试 → MODEL_IN_USE；释放后可删除 |
+| 14 | 三个平台均可管理模型 | Qt/CLI/Android UI 实测说明 + 不可用时的真实设备验证报告 |
+| 15 | 单元/集成测试进入 CI | Linux/Windows/Android CI 新测试步骤 success 记录 |
+| 16 | 故障注入覆盖导入和删除 | journal stage crash/SQLite fail/quarantine fail 测试 |
+| 17 | 现有 ASR 无回归 | 既有 `echolrc-tests` 全部 + CLI/GUI/Android ASR smoke；旧模型路径仍工作 |
+| 18 | Release 资产/安装包校验正常 | tag CI `--require-all/--portable-dir/--apk` 继续通过；Release 产物体积/内容检查 |
+
+## 6. 预计修改/新增文件清单（按阶段）
+
+### 新增（Phase 2+；本 Phase 只新增 4 份 docs）
+
+- 公共头：`include/echolrc/model/model_descriptor.h`、`model_instance.h`、`model_status.h`、`model_capabilities.h`、`model_error.h`、`model_operations.h`、`repository.h`、`registry.h`、`lifecycle.h`、`validator.h`、`file_store.h`、`engine_registry.h`、`resolver.h`。
+- 核心：`src/core/model/model_descriptor.cpp`（校验/序列化）、`model_capabilities.cpp`、`model_registry.cpp`、`model_lifecycle.cpp`、`model_validator.cpp`、`model_resolver.cpp`。
+- 存储：`src/core/model_store/sqlite_model_repository.cpp`、`migrations.cpp`、`model_importer.cpp`、`model_recovery.cpp`、`model_file_store.cpp`。
+- 平台：`src/platform/windows/model_file_store.cpp`、`src/platform/linux/model_file_store.cpp`、`src/platform/android/model_file_store.cpp`、`android/.../ModelStoreAdapter.java`（实现后具体拆分可按仓库风格调整，但职责不合并回 Registry）。
+- 第三方：`third_party/sqlite/sqlite3.c/.h`（推荐 vendored，许可证记录）；如选系统库则改 CMake/Android 构建，不新增此目录。
+- 测试：`tests/model_registry/model_descriptor_test.cpp`、`model_instance_test.cpp`、`model_lifecycle_test.cpp`、`model_validator_test.cpp`、`model_resolver_test.cpp`、`model_lease_test.cpp`、`model_repository_test.cpp`、`model_import_test.cpp`、`model_recovery_test.cpp`、`model_database_migration_test.cpp`、`model_migration_test.cpp`、`tests/model_registry/fixtures/...`（小样本，不入大模型）。
+- 文档：`docs/MODEL_REGISTRY_*.md`（本 Phase 完成）。
+
+### 修改（逐 Phase 才改，不在 Phase 1 动）
+
+- `CMakeLists.txt`：ASRCORE_SOURCES 加新源 + SQLite；测试目标加新 tests/ctest；可能需要 include dir `third_party/sqlite`。
+- `android/app/src/main/jni/CMakeLists.txt`：同上 Android 源/SQLite；`echolrc_jni.cpp` 增 Registry JNI（Phase 6）。
+- `include/echolrc/echolrc.h`：兼容聚合新 headers；保留 `ModelInfo`、`Engine`、现有函数签名；Config 视 Phase6 需要加默认引用，不能删旧字段。
+- `src/core/models.cpp`：`classifyModel/scanModels/importModel/recommendForDevice` 逐步变成 legacy fallback/委托；`parseEngine/listEngines` 保留 alias/EngineInfo 兼容并由 EngineRegistry 提供数据。
+- `src/core/model_pack.cpp`：`importModelPack` 委托新 importer；保留目录安全/旧包路径兼容；`scanModelLibraries` legacy seed。
+- `src/core/transcriber.cpp`：只改调用入口（可在 `transcribePrepared` 前接受 Resolver 提供的 validated model/lease），不改四引擎推理体。
+- `src/service/task_queue.h/.cpp`：`processTaskById` 引入 ModelLease；`QueueOptions/Config` 兼容旧字段；任务取消/暂停/失败/导出异常释放 lease。
+- `src/gui/mainwindow.cpp` + 新 `src/gui/modelmanagementpage.*`（或 `model_manager_dialog.*`）：Phase6 UI；`rebuildModelCombo` 改从 Registry 查询；`onImportModel/onImportModelFolder` 改 Service；移除/保留 legacy heuristic 仅回退。
+- `src/cli/main.cpp`：`cmdModels`/`import`/`runSingle` 走 Registry/Service；保留旧 flags 与默认解析兼容。
+- Android：`MainActivity.java`、`ModelStore.java`、`RecognizeService.java`、`Prefs.java`（如新 UI 偏好）、资源 strings.xml（中英同步）；保留 `ModelFileTransaction.java` 及其测试。
+- `tests/unit_tests.cpp`：只加/保留 legacy 回归；新测试独立文件并在 CMake/CI 注册；不删除旧 `testModels`。
+- `.github/workflows/build.yml`：加入新测试/迁移/故障注入门禁；保留 v0.6.5.2–v0.6.5.3 的模型恢复/APK 校验步骤。
+- `docs/RELEASE_NOTES.md`、`README*.md`、`docs/ARCHITECTURE.md`、`docs/DEVELOPMENT_ROADMAP.md`、`docs/MODEL_MANIFEST.md`：仅在实际实现/发布时更新为 v0.6.6 完成，不提前宣称。
+
+### 明确不改
+
+- `src/core/qwen3_asr.cpp`、`src/core/sherpa_engine.cpp`、`src/core/external_engine.cpp` 推理算法；`src/core/whisper/` 子模块源码；
+- `model-manifest/builtin-model.json` 的 `releaseSources` 与 tag CI 模型恢复脚本逻辑（可在 Phase5 增 v2 字段，但旧字段/验证不删）；
+- `android/.../ModelFileTransaction.java` 的恢复/回滚算法与 `tests/android/ModelFileTransactionTest.java`（除必要适配器包装外不改其不变量）；
+- 不修改任何模型二进制，不把大模型提交到 git，不删除 dist 旧发布包。
+
+## 7. 风险与待审查决定（Phase 1 结束前需要评审）
+
+| 风险/决定 | 当前建议 | 需审查确认 |
+|---|---|---|
+| SQLite 引入方式：vendored vs 系统 | **vendored SQLite amalgamation**（跨平台/Android 一致、可编译进 APK；记录许可证/版本） | 审批新增第三方代码及包体增量 |
+| Android 唯一权威实现 | C++ SQLite Repository via JNI；Java 仅 FileStore 适配/UI | JNI 调用结构改动大，是否接受 Phase4 才做 JNI 读写封装 |
+| bundled 大模型是否复制 objects | **不复制**，原只读路径作为 official instance 引用 | 是否接受 local_path 绝对路径例外/origin 区分；后续若要 object 统一需另评估 1.5GB 体积 |
+| 旧多文件目录模型范围 | v0.6.6 保留 legacy read-through，不做多文件 manifest；单文件先完成 | 验收“所有模型统一 Registry”对 legacy 目录模型的解释 |
+| 缓存安全边界 | 复用 size+mtime 性能缓存；外部可写/用户强制验证必须全量 SHA，不做绝对篡改保证 | 是否接受该性能/安全权衡，UI 文案需说明 |
+| 删除流程 | quarantine rename → DB delete；失败保留记录/备份；lease 先决 | 需要产品确认“删除后立即从列表消失”是否延后到 purge 成功 |
+| 旧默认 | Config.engine 仅 hint；model_preferences 播种算法 | 需要产品确认迁移后旧用户默认模型如何展示/提示 |
+
+## 8. 下一步（Phase 2 启动条件）
+
+- 本文审查通过后，**只进入 Phase 2**（领域模型 + SQLite repository/migration）；不提前写 Resolver/Lease/UI。
+- 首个实现 PR 先提交：SQLite vendoring 决策 + 头文件 + migration v1 + Repository + 真实 SQLite 测试；完成后停止等待审查。
+- 当前状态：Phase 1 文档已交付；**没有代码改造，没有版本号变更**；等待审查。
