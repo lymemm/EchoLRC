@@ -33,6 +33,7 @@ def main() -> int:
     ap.add_argument("--require-all", action="store_true", help="所有条目文件必须存在且大小/SHA 匹配")
     ap.add_argument("--no-hash", action="store_true", help="只检查存在与字节数（大文件调试用）")
     ap.add_argument("--apk", default="", help="可选：校验最终 APK 内 assets/ 中的 Android 内置模型字节数与 SHA-256")
+    ap.add_argument("--portable-dir", default="", help="可选：校验 Windows 便携包目录 <dir>/models/<fileName> 内全部 Windows 内置模型字节数与 SHA-256")
     args = ap.parse_args()
     root = Path(__file__).resolve().parent.parent
     manifest_path = (root / args.manifest).resolve()
@@ -103,6 +104,23 @@ def main() -> int:
                             print(f"OK: APK {apk_name} ({size} bytes, sha256 ok)")
             except zipfile.BadZipFile:
                 print(f"FAIL: not a zip/APK: {args.apk}", file=sys.stderr); failures += 1
+    if args.portable_dir:
+        pd = Path(args.portable_dir)
+        if not pd.is_dir():
+            print(f"FAIL: portable dir not found: {args.portable_dir}", file=sys.stderr); failures += 1
+        else:
+            for item in data["models"]:
+                if item.get("platform") != "windows":
+                    continue
+                f = pd / "models" / item["fileName"]
+                if not f.is_file():
+                    print(f"FAIL: portable missing {f}", file=sys.stderr); failures += 1; continue
+                actual_size = f.stat().st_size
+                actual_hash = sha256_file(f)
+                if actual_size != int(item["sizeBytes"]) or actual_hash.lower() != item["sha256"].lower():
+                    print(f"FAIL: portable {f}: size={actual_size} sha256={actual_hash} does not match manifest", file=sys.stderr); failures += 1
+                else:
+                    print(f"OK: portable {f.name} ({actual_size} bytes, sha256 ok)")
     if failures:
         print(f"RESULT: FAIL ({failures} problem(s))", file=sys.stderr)
         return 1

@@ -1,3 +1,48 @@
+# EchoLRC v0.6.5.3 发布说明
+
+发布日期：2026-12-26 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.5.3）
+
+按《0.6.5.2提交检查与下一步动作》只完成两个验收修复，不进入 ModelRegistry。
+
+### P1：Windows Tag Job 恢复 Qwen Q8，并验证最终便携包
+
+- 根因：Linux 与 Windows 为独立 GitHub Runner；Linux 的 `prepare_release_models.py --platform all` 恢复的模型不会出现在 Windows job。Windows job 的 `Copy-Item resources\models\* "$stage\models\"` 因 `resources/models/Qwen3-ASR-0.6B-Q8_0.gguf` 不在 git 中而没有 Qwen。
+- 修复：Windows job 在 `暂存 + windeployqt` 之前新增（仅 tag 构建）：
+  - `python scripts/prepare_release_models.py --platform windows`，`ECHOLRC_MODEL_CACHE=${{ runner.temp }}\echolrc-release-models`；
+  - 从 Manifest `releaseSources.windows` 固定的 v0.6.3 Release `EchoLRC-0.6.3-win64-setup.exe`（大小 1,025,295,521，归档 SHA-256 已固定）恢复；Windows runner 使用其自带 7-Zip，脚本 `find_7z()` 也会查找 `C:\Program Files\7-Zip\7z.exe` 等常见路径；
+  - `resources/models/Qwen3-ASR-0.6B-Q8_0.gguf`（850,423,456 bytes）与 `silero-vad-v6.2-F32.gguf`（1,241,056 bytes）逐文件验证 Manifest size+SHA-256，成功后 `Copy-Item resources\models\* "$stage\models\"` 才会把它们带入 `dist-win/EchoLRC/models/`。
+- 暂存后新增 tag-only 验证步骤：
+  - `python scripts/check_builtin_manifest.py --portable-dir dist-win/EchoLRC`：对最终便携目录 `<dir>/models/<fileName>` 校验 **全部 Windows 内置模型**（Qwen Q8、Silero VAD、tiny）的字节数和 SHA-256；检查器新增 `--portable-dir`。
+  - `dist-win/EchoLRC/echolrc-cli.exe models` 必须成功且列出 `Qwen3-ASR-0.6B-Q8_0.gguf` 与 `silero-vad-v6.2-F32.gguf`；
+  - `echolrc-cli.exe engines` 必须成功且列出 `qwen3-asr`（Windows 构建启用 `ECHOLRC_WITH_QWEN3_ASR=ON` / Vulkan）。
+  - GUI 与 CLI 共用 `scanModelLibraries(defaultBundledModelsDir())`，暂存 exe 同目录 `models/` 的扫描通过即内置模型可发现；同一 `ensured stage` 继续做现有离屏 GUI 冒烟并上传整个 `dist-win/EchoLRC/` 工件。
+- 普通 main/PR CI 仍不下载大模型（`if: github.ref_type == 'tag'`），保持快速构建；已通过 tag CI 验证修复后，Tag Windows job 会真正恢复并验证 Qwen Q8。
+
+### P2：Android versionCode 严格映射，禁止意外回退
+
+- 新增 `scripts/version_codes.json`：
+  - `0.6.3→12`、`0.6.4→13`、`0.6.5→14`、`0.6.5.1→15`、`0.6.5.2→16`、`0.6.5.3→17`。
+- `scripts/check_version_consistency.py` 现在：
+  - 要求当前 `kVersion` 必须存在于映射中；
+  - 要求 `android/app/build.gradle.kts` 的 `versionCode` 精确等于当前版本映射值（不再只是 `>0`）；
+  - 校验映射中所有 versionCode 为正、唯一、随语义版本严格递增（回退/复用直接失败）；
+  - `--expected-code` 与映射值不一致也失败。
+- 本地负向测试：临时把 Gradle versionCode 从 17 改回 16，脚本应以非零退出并报 versionCode mismatch，随后恢复 17。
+- README 修正：中文与英文 README 的 v0.6.5.1 历史注记中错误 `0.6.5.2（Android versionCode 15）` 恢复为 `0.6.5.1（Android versionCode 15）`；顺带修正该段与 v0.6.5 段被旧全局替换污染的版本标题。**本轮不再对 README 历史全文做全局版本替换**。
+- 版本统一 **0.6.5.3**：kVersion / CMake / app.rc+app.res / NSIS / Android versionName 0.6.5.3 + versionCode 17 / android echolrcVersion / Linux 打包脚本；`check_version_consistency.py` OK。
+
+### 验证
+
+- 本地单元测试 `echolrc-tests.exe`（MinGW Vulkan+Qwen）：全部通过；GUI/CLI 版本 0.6.5.3。
+- `ModelFileTransactionTest`：18 项通过；Android Gradle assembleDebug 成功；`check_builtin_manifest.py --apk` 通过。
+- `check_version_consistency.py`：映射读取、当前 0.6.5.3→17 通过；回退注入测试失败（见提交前实测）。
+- Manifest 校验 6 条 OK；`prepare_release_models.py` 幂等跳过已有模型 OK。
+- 提交后真实 tag CI 验证 Windows Job 的模型恢复、–portable-dir 校验与 CLI 发现（结果见提交/流程记录）。
+
+---
+
 # EchoLRC v0.6.5.2 发布说明
 
 发布日期：2026-12-26 · 许可：GPL-3.0-or-later

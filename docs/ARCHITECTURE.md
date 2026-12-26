@@ -1,8 +1,8 @@
 # EchoLRC 架构设计
 
-> **当前实现基线：v0.6.5.2**。本文以下各节描述已经实现的架构（时间戳为秒级 `Segment`、文件名分类模型、whisper/Qwen/sherpa/faster 引擎等）。
+> **当前实现基线：v0.6.5.3**。本文以下各节描述已经实现的架构（时间戳为秒级 `Segment`、文件名分类模型、whisper/Qwen/sherpa/faster 引擎等）。
 >
-> **目标架构（0.6.4–0.6.5.2 已实施前两期基础模块，其余仍规划）**：见 [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md)（分层目标、八阶段路线、验收指标）、[MODEL_MANIFEST.md](MODEL_MANIFEST.md)（模型 Manifest 规范草案）、[AUDIT_0.6.3.md](AUDIT_0.6.3.md)（基线事实审计与 P0 补丁清单）。目标是把 ASR / Alignment / Audio Pipeline / Timeline / Vocal Event / Export 分离；0.6.5.2 已新增统一时间轴类型、Token/时间戳来源、Audio Pipeline/ChunkScheduler 模块与分层接口骨架，完整迁移见路线图。
+> **目标架构（0.6.4–0.6.5.3 已实施前两期基础模块，其余仍规划）**：见 [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md)（分层目标、八阶段路线、验收指标）、[MODEL_MANIFEST.md](MODEL_MANIFEST.md)（模型 Manifest 规范草案）、[AUDIT_0.6.3.md](AUDIT_0.6.3.md)（基线事实审计与 P0 补丁清单）。目标是把 ASR / Alignment / Audio Pipeline / Timeline / Vocal Event / Export 分离；0.6.5.2 已新增统一时间轴类型、Token/时间戳来源、Audio Pipeline/ChunkScheduler 模块与分层接口骨架，完整迁移见路线图。
 
 
 ## 1. 分层（与开发说明书一致）

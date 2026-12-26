@@ -11,6 +11,7 @@ versionCode 无法由 semver 推导，只校验为递增正整数并打印；也
 """
 from __future__ import annotations
 import argparse
+import json
 import re
 import sys
 from pathlib import Path
@@ -67,6 +68,31 @@ def main() -> int:
     mm = re.search(r"versionCode\s*=\s*(\d+)", gradle)
     code = int(mm.group(1)) if mm else -1
     need(code > 0, "android versionCode missing/invalid")
+    # v0.6.5.3：Android versionCode 不再只检查正整数——从唯一映射读取预期值并强制版本单调递增，防回退/复用。
+    map_path = root / "scripts" / "version_codes.json"
+    expected_from_map = None
+    if not map_path.is_file():
+        need(False, "scripts/version_codes.json missing (versionCode mapping required)")
+    else:
+        try:
+            codes = json.loads(map_path.read_text(encoding="utf-8")).get("codes", {})
+            def vt(s): return tuple(int(x) for x in s.split("."))
+            parsed = sorted((vt(k), k, int(val)) for k, val in codes.items())
+            oknums = True
+            for _, k, val in parsed:
+                if val <= 0: need(False, f"version_codes.json: invalid versionCode for {k}"); oknums = False
+            for prev, cur in zip(parsed, parsed[1:]):
+                if cur[0] == prev[0]: need(False, f"version_codes.json: duplicate semver {cur[1]}"); oknums = False
+                if cur[2] <= prev[2]: need(False, f"version_codes.json: versionCode for {cur[1]} ({cur[2]}) must be > {prev[1]} ({prev[2]}) (no reuse/rollback)"); oknums = False
+            if oknums and v not in codes:
+                need(False, f"kVersion {v} is missing from scripts/version_codes.json; add its expected Android versionCode")
+            elif v in codes:
+                expected_from_map = int(codes[v])
+                need(code == expected_from_map, f"android versionCode {code} != version_codes.json expected {expected_from_map} for {v}")
+            if args.expected_code and expected_from_map is not None:
+                need(args.expected_code == expected_from_map, f"--expected-code {args.expected_code} != mapping {expected_from_map}")
+        except Exception as e:
+            need(False, f"cannot parse scripts/version_codes.json: {e}")
     if args.expected_code:
         need(code == args.expected_code, f"android versionCode {code} != expected {args.expected_code}")
 

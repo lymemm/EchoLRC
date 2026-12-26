@@ -55,6 +55,17 @@ unified core libasrcore (audio preprocessing, engine dispatch, timeline, ID3v2 t
 local resources (user models, audio files, output files)
 ```
 
+## v0.6.5.3 update (2026-12-26)
+
+**Fixes for the v0.6.5.2 review: Windows tag job model restoration and final portable package verification; strict Android versionCode mapping.**
+
+- **Windows tag job restores Qwen Q8**: the `windows` job now runs `python scripts/prepare_release_models.py --platform windows` before staging on tag builds, extracting the pinned v0.6.3 Release setup via full 7z into `resources/models/Qwen3-ASR-0.6B-Q8_0.gguf` (850,423,456 bytes) and Silero VAD, verifying each file against Manifest size+SHA.
+- **Final Windows portable verification (tags)**: after staging `dist-win/EchoLRC/models/`, `check_builtin_manifest.py --portable-dir dist-win/EchoLRC` verifies actual size/SHA-256 of Qwen Q8, Silero VAD, tiny; then staged `echolrc-cli.exe models` must list `Qwen3-ASR-0.6B-Q8_0.gguf` and `silero-vad-v6.2-F32.gguf`, and `engines` must list `qwen3-asr`. GUI and CLI share `scanModelLibraries(defaultBundledModelsDir())`; bundled model discovery is proven on the staged CLI.
+- **prepare script Windows support**: `find_7z()` also checks common GitHub Windows runner locations such as `C:\Program Files\7-Zip\7z.exe` beyond PATH.
+- **Strict Android versionCode mapping**: new `scripts/version_codes.json` (0.6.3→12 … 0.6.5.3→17); `check_version_consistency.py` requires the current kVersion in the map, Gradle versionCode equal to the expected value, unique codes strictly increasing with semantic versions (no rollback/reuse). Locally verified a temporary rollback makes the script fail.
+- **README history fix**: v0.6.5.1 historical note wrongly said `0.6.5.2 (Android versionCode 15)`; restored to `0.6.5.1 (Android versionCode 15)`.
+- Version unified to **0.6.5.3** (Android versionCode 17).
+
 ## v0.6.5.2 update (2026-12-26)
 
 **Fixes for the v0.6.5.1 review: release-gate model restoration, Android verification-cache call chain, JVM fault tests in CI.**
@@ -78,11 +89,11 @@ local resources (user models, audio files, output files)
 - **Android startup verification cache**: `<model>.verified` stores `sha256|size|lastModified`; unchanged mtime/size skips full 590MB hashing, changed/missing files are rehashed and re-cached.
 - **Fault-injection tests**: `tests/android/ModelFileTransactionTest.java` (pure JVM) covers interrupted copy, bad .part hash, crash-after-backup → recover rollback, before-swap failure rollback, recovery failure keeping backup for retry, crash-after-swap keeping new dest & clearing stale `.bak`, damaged dest rollback; all 18 checks pass.
 - **CI gates**: workflow `push.tags: ["v*"]`; tag builds force `--require-all`; Android job runs `check_builtin_manifest.py --apk` on the final APK for tag builds (ordinary PR/debug CI still permits missing local large models). Added `scripts/check_version_consistency.py` checking CMake/kVersion/app.rc/NSIS/Android Gradle/Linux script/RELEASE_NOTES heading and wired into CI.
-- **Version consistency fixes**: corrected obsolete/corrupted versionCode notes in README v0.6.1 history and Android build/release docs; unified version **0.6.5.2** (Android versionCode 15).
+- **Version consistency fixes**: corrected obsolete/corrupted versionCode notes in README v0.6.1 history and Android build/release docs; unified version **0.6.5.1** (Android versionCode 15).
 
 ## v0.6.5 update (2026-12-26)
 
-**Timeline and editing consistency (v0.6.5.2)** — continuing the [refactor roadmap](docs/DEVELOPMENT_ROADMAP.md).
+**Timeline and editing consistency (v0.6.5)** — continuing the [refactor roadmap](docs/DEVELOPMENT_ROADMAP.md).
 
 - **Unified timebase**: new `TimelineClock`, `kAsrTimelineSampleRate=16000`, `samplesToSeconds/secondsToSamples/clampSampleRange`; Token sample positions are explicitly in the ASR normalized clock (16kHz), which future Alignment modules must follow too.
 - **TimelineEditor unified edit entry**: `TimelineEditor::shift/merge/split/splitByText/normalize/splitLong`; TaskQueue, transcriber and GUI edit paths use it (old functions remain compatible).

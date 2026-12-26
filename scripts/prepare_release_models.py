@@ -114,10 +114,28 @@ def restore_android(archive: Path, root: Path, needed: list[dict]) -> None:
             print(f"[restore] {item['id']}: {item['sourcePath']} <- {archive.name}:{apath} ({size} bytes, sha256 ok)", flush=True)
 
 
+def find_7z() -> str | None:
+    """完整 7z（支持 NSIS）定位：PATH 优先级最高，其次 GitHub Windows runner 常见安装位置。"""
+    for name in ("7z", "7z.exe", "7za", "7za.exe"):
+        found = shutil.which(name)
+        if found:
+            return found
+    candidates = [
+        Path(r"C:\Program Files\7-Zip\7z.exe"),
+        Path(r"C:\Program Files (x86)\7-Zip\7z.exe"),
+        Path(r"C:\ProgramData\chocolatey\bin\7z.exe"),
+        Path(r"C:\tools\7zip\7z.exe"),
+    ]
+    for c in candidates:
+        if c.is_file():
+            return str(c)
+    return None
+
+
 def restore_windows(archive: Path, root: Path, needed: list[dict]) -> None:
-    seven = shutil.which("7z") or shutil.which("7za")
+    seven = find_7z()
     if not seven:
-        raise RuntimeError("完整 7z not found; install p7zip-full (Linux CI) to extract the pinned NSIS setup")
+        raise RuntimeError("完整 7z not found; install p7zip-full (Linux CI) or 7-Zip (Windows runner) to extract the pinned NSIS setup")
     with tempfile.TemporaryDirectory(prefix="echolrc-winmodels-", dir=str(archive.parent)) as td:
         print(f"[7z] listing/extracting {archive.name} -> {td} (can take a few minutes)", flush=True)
         r = subprocess.run([seven, "x", "-y", "-bd", f"-o{td}", str(archive)], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", timeout=1800)

@@ -2,7 +2,7 @@
 
 本文档说明如何从源码构建 EchoLRC Android 版。**只提供中文版。**
 
-## 0. 发布产物与签名（v0.4.0 起；当前 versionCode/versionName 以 `android/app/build.gradle.kts` 为唯一来源，v0.6.5.2 为 versionCode 16）
+## 0. 发布产物与签名（v0.4.0 起；当前 versionCode/versionName 以 `android/app/build.gradle.kts` 为唯一来源；预期 versionCode 由 `scripts/version_codes.json` 强制映射，v0.6.5.3 为 versionCode 17）
 
 - **发布使用 release 正式签名 APK（非 debuggable）**：
   `dist/android/EchoLRC-0.6.5.2-arm64-v8a-release.apk`

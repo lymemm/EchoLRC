@@ -10,10 +10,10 @@
         [--nfpm path/to/nfpm]
 
 将生成：
-    echolrc_0.6.5.2_amd64.deb
-    echolrc_0.6.5.2_arm64.deb
-    echolrc-0.6.5.2-1.x86_64.rpm
-    echolrc-0.6.5.2-1.aarch64.rpm
+    echolrc_0.6.5.3_amd64.deb
+    echolrc_0.6.5.3_arm64.deb
+    echolrc-0.6.5.3-1.x86_64.rpm
+    echolrc-0.6.5.3-1.aarch64.rpm
 """
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "0.6.5.2"
+VERSION = "0.6.5.3"
 PKG_NAME = "echolrc"
 MAINTAINER = "lymemm <lymem@foxmail.com>"
 HOMEPAGE = "https://github.com/lymemm"

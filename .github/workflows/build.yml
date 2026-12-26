@@ -112,6 +112,12 @@ jobs:
           if ($LASTEXITCODE) { throw "cmake configure failed" }
           cmake --build build-gui --target echolrc-gui echolrc-cli -j 8
           if ($LASTEXITCODE) { throw "cmake build failed" }
+      - name: Tag 发布候选：从固定 v0.6.3 Release 恢复并校验 Windows 大模型（v0.6.5.3）
+        if: ${{ github.ref_type == 'tag' }}
+        shell: pwsh
+        env:
+          ECHOLRC_MODEL_CACHE: ${{ runner.temp }}\echolrc-release-models
+        run: python scripts/prepare_release_models.py --platform windows
       - name: 暂存 + windeployqt
         id: windows_stage
         shell: pwsh
@@ -129,6 +135,22 @@ jobs:
           Copy-Item README.md,README.zh-CN.md,LICENSE,THIRD_PARTY_NOTICES.md $stage
           & "$stage\echolrc-cli.exe" --version
           if ($LASTEXITCODE) { throw "CLI staging 启动失败" }
+      - name: 校验 Windows 便携包内置模型与 CLI 模型发现（Tag 发布必须通过，v0.6.5.3）
+        if: ${{ github.ref_type == 'tag' }}
+        shell: pwsh
+        run: |
+          $stage = (Resolve-Path 'dist-win/EchoLRC').Path
+          python scripts/check_builtin_manifest.py --portable-dir $stage
+          if ($LASTEXITCODE -ne 0) { throw "Windows 便携包内置模型校验失败" }
+          $modelOut = & "$stage\echolrc-cli.exe" models 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { Write-Host $modelOut; throw "echolrc-cli models 失败" }
+          Write-Host $modelOut
+          if ($modelOut -notmatch 'Qwen3-ASR-0\.6B-Q8_0\.gguf') { throw "CLI 模型发现未包含 Qwen3-ASR-0.6B-Q8_0.gguf" }
+          if ($modelOut -notmatch 'silero-vad-v6\.2-F32\.gguf') { throw "CLI 模型发现未包含 silero-vad-v6.2-F32.gguf" }
+          $engineOut = & "$stage\echolrc-cli.exe" engines 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) { Write-Host $engineOut; throw "echolrc-cli engines 失败" }
+          Write-Host $engineOut
+          if ($engineOut -notmatch 'qwen3-asr') { throw "CLI 未列出 qwen3-asr 引擎" }
       - name: Windows 便携版 GUI 离屏冒烟
         shell: pwsh
         run: |

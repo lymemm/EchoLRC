@@ -59,6 +59,17 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 本地资源层（用户本地模型、音频文件、输出文件）
 ```
 
+## v0.6.5.3 更新（2026-12-26）
+
+**v0.6.5.2 审查修复：Windows Tag Job 的大模型恢复与最终便携包校验；Android versionCode 严格映射。**
+
+- **Windows Tag Job 恢复 Qwen Q8**：`windows` job 在暂存前（tag 构建）新增 `python scripts/prepare_release_models.py --platform windows`，从固定 v0.6.3 Release `setup`（归档 SHA 已固定）用完整 7z 解包到 `resources/models/Qwen3-ASR-0.6B-Q8_0.gguf`（850,423,456 bytes）与 Silero VAD，并逐文件按 Manifest 校验。
+- **最终 Windows 便携包校验（Tag）**：暂存 `dist-win/EchoLRC/models/` 后，新增 `check_builtin_manifest.py --portable-dir dist-win/EchoLRC` 校验 Qwen Q8、Silero VAD、tiny 的实际大小/SHA-256；再运行暂存后的 `echolrc-cli.exe models` 断言列出 `Qwen3-ASR-0.6B-Q8_0.gguf` 与 `silero-vad-v6.2-F32.gguf`，`engines` 列出 `qwen3-asr`。GUI 与 CLI 共用 `scanModelLibraries(defaultBundledModelsDir())`，模型目录已确认被内置扫描发现。
+- **prepare 脚本 Windows 适配**：`find_7z()` 除 PATH 外还查找 GitHub Windows runner 常见的 `C:\Program Files\7-Zip\7z.exe` 等位置。
+- **Android versionCode 严格映射**：新增 `scripts/version_codes.json`（0.6.3→12 … 0.6.5.3→17）；`check_version_consistency.py` 要求当前 kVersion 必须在映射中、Gradle versionCode 必须等于预期值，并校验映射为非重复、随语义版本严格递增（禁止回退/复用）。本地已实测把 versionCode 临时回退时脚本会失败。
+- **README 历史版本说明修正**：修正 v0.6.5.1 旧说明误写 `0.6.5.2（Android versionCode 15）`，恢复为 `0.6.5.1（Android versionCode 15）`。
+- 版本统一为 **0.6.5.3**（Android versionCode 17）。
+
 ## v0.6.5.2 更新（2026-12-26）
 
 **v0.6.5.1 审查修复：发布门禁资源恢复、Android 验证缓存调用链、JVM 故障测试入 CI。**
@@ -72,7 +83,7 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 
 ## v0.6.5.1 更新（2026-12-26）
 
-**v0.6.5 审查问题修复版**（按《0.6.5提交检查与下一步动作》），不改变总体方向，继续补齐时间轴一致性与 Android/CI 发布可靠性。
+**v0.6.5.1 审查问题修复版**（按《0.6.5提交检查与下一步动作》），不改变总体方向，继续补齐时间轴一致性与 Android/CI 发布可靠性。
 
 - **长句自动拆分优先 Token 原生时间**：切分点落在 Token 边界时使用 Token 边界时间（不再按字符比例均匀分配）；Token 内部才按比例插值估算，Segment/切出的 Token 标 `Estimated`；新增不均匀 Token 时长测试。
 - **无时间戳 Token 不再丢失**：映射失败/时间缺失的 Token 有明确保留策略（归入首段/左段并标 `Unknown`）；新增无时间戳 Token 拆分测试。
@@ -82,11 +93,11 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 - **Android 启动验证缓存**：`<model>.verified` 缓存 `sha256|size|lastModified`，mtime/size 未变跳过 590MB 全量哈希；变更/缺失才重算并写回缓存。
 - **故障注入测试**：`tests/android/ModelFileTransactionTest.java`（纯 JVM）覆盖复制中断、.part 哈希错误、备份后崩溃 → recover 回滚、before-swap 失败回滚、恢复失败保留备份并重试、swap 后崩溃保留新文件清 stale `.bak`、损坏 dest 回滚；18 项断言全部通过。
 - **CI 发布门禁**：workflow `push.tags: ["v*"]`；tag 构建强制 `--require-all`；Android job 在 tag 构建对最终 APK 调用 `check_builtin_manifest.py --apk`（普通 PR/debug CI 仍允许缺本地大模型）。新增 `scripts/check_version_consistency.py` 校验 CMake/kVersion/app.rc/NSIS/Android Gradle/Linux 脚本/RELEASE_NOTES 标题，加入 CI。
-- **版本一致性修正**：修正 README v0.6.1 历史注记被旧全局替换污染的错误、Android 构建文档/发布文档的过期 versionCode；版本统一为 **0.6.5.2**（Android versionCode 15）。
+- **版本一致性修正**：修正 README v0.6.1 历史注记被旧全局替换污染的错误、Android 构建文档/发布文档的过期 versionCode；版本统一为 **0.6.5.1**（Android versionCode 15）。
 
 ## v0.6.5 更新（2026-12-26）
 
-**时间轴与编辑一致性（v0.6.5.2）**，继续按 [改造路线](docs/DEVELOPMENT_ROADMAP.md) 推进。
+**时间轴与编辑一致性（v0.6.5）**，继续按 [改造路线](docs/DEVELOPMENT_ROADMAP.md) 推进。
 
 - **统一时间基准**：新增 `TimelineClock`、`kAsrTimelineSampleRate=16000`、`samplesToSeconds/secondsToSamples/clampSampleRange`；Token 采样位置明确为 ASR 标准化时钟（16kHz）坐标，后续 Alignment 等模块也遵循同一 clock。
 - **TimelineEditor 统一编辑入口**：`TimelineEditor::shift/merge/split/splitByText/normalize/splitLong`；TaskQueue、transcriber、GUI 的编辑调用改走它（旧函数保留兼容）。
