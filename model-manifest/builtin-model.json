@@ -1,6 +1,24 @@
 {
   "schemaVersion": 1,
-  "description": "EchoLRC 0.6.4 内置模型单一事实源（Android assets 与桌面安装包输入共用）。大模型文件不入 git；tracked=false 的文件在发布构建前需按 sourcePath 放置并校验。",
+  "description": "EchoLRC 内置模型单一事实源（Android assets 与 Windows 安装包输入共用；v0.6.5.2）。tracked=true 的模型随 git 跟踪；tracked=false 的大模型不入 git，由 scripts/prepare_release_models.py 依据 releaseSources 从固定的官方 GitHub Release 归档恢复并校验。",
+  "releaseSources": {
+    "android": {
+      "repository": "lymemm/EchoLRC",
+      "tag": "v0.6.3",
+      "asset": "EchoLRC-0.6.3-arm64-v8a-release.apk",
+      "sizeBytes": 666636673,
+      "sha256": "a5c45d747d17d69839b6044e2ed64dd43cb14c24a1423046c59a907ac3e909ab",
+      "extract": "apk-assets (assets/models/*)"
+    },
+    "windows": {
+      "repository": "lymemm/EchoLRC",
+      "tag": "v0.6.3",
+      "asset": "EchoLRC-0.6.3-win64-setup.exe",
+      "sizeBytes": 1025295521,
+      "sha256": "c014c47f5058e89b96a8035f0d1e149964a176ed0af5d78965df6f9f5c6159e1",
+      "extract": "nsis via full 7z (recursive models/*)"
+    }
+  },
   "models": [
     {
       "id": "android-asr-qwen3-0.6b-q4_k_m",

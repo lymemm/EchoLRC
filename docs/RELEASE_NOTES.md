@@ -1,3 +1,58 @@
+# EchoLRC v0.6.5.2 发布说明
+
+发布日期：2026-12-26 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.5.2）
+
+按《0.6.5.1提交检查与下一步动作》修复三个验收缺口：Tag 发布 CI 缺少大模型资源准备、Android 验证缓存实际仍重复哈希、JVM 故障注入测试未进 CI；并做缓存原子写/完整性保护。
+
+### P0 Tag CI 大模型资源获取（可追溯、可验证）
+
+- `model-manifest/builtin-model.json` 新增顶层 `releaseSources`：
+  - android：repo `lymemm/EchoLRC`，tag `v0.6.3`，asset `EchoLRC-0.6.3-arm64-v8a-release.apk`，size 666,636,673，sha256 `a5c45d747d17d69839b6044e2ed64dd43cb14c24a1423046c59a907ac3e909ab`，提取方式 `apk-assets`；
+  - windows：tag `v0.6.3`，asset `EchoLRC-0.6.3-win64-setup.exe`，size 1,025,295,521，sha256 `c014c47f5058e89b96a8035f0d1e149964a176ed0af5d78965df6f9f5c6159e1`，提取方式 `nsis via full 7z`。
+  - 归档 SHA 与 Release `SHA256SUMS.txt` 一致；本地核对 v0.6.3 APK 内 Qwen Q4/Silero/tiny 的 SHA 与 manifest 完全一致；setup 归档 SHA 已核对（tag CI 将再实解包验证）。
+- 新增 `scripts/prepare_release_models.py`：
+  - `--platform all|android|windows`、`--cache-dir`；对缺失/校验失败条目才触发恢复（已存在且 size+SHA 正确跳过）；隐藏下载先落 `.download`，校验归档 size+SHA 后 rename 到缓存；缓存已有效则直接复用。
+  - Android：Python `zipfile` 从 pinned APK 读取 `assets/<assetPath>`，流式提取到 `.restore` 临时文件，校验 manifest size+SHA 后 `os.replace` 落盘。
+  - Windows：调用完整 `7z x -y`（Linux tag CI apt 安装 `p7zip-full`）解包 pinned setup 到临时目录，`rglob` 查找每个 `fileName`，只接受 size+SHA 匹配的文件，复制+校验后 `os.replace`。
+  - 任意下载/解包/校验失败 → 非零退出，不覆盖既有有效目标；只处理 manifest 选中的平台条目。
+- `.github/workflows/build.yml` tag 流程：
+  - Linux job 依赖新增 `p7zip-full`；tag 时先运行 `prepare_release_models.py --platform all`（`ECHOLRC_MODEL_CACHE=${{ runner.temp }}/echolrc-release-models`）→ 再 `check_builtin_manifest.py --require-all`；普通 main/PR 不下载（保持原 SKIP 规则）。
+  - Android job 在 JNI 构建后/Gradle 前，tag 时运行 `prepare_release_models.py --platform android` → 模型落入 `android/app/src/main/assets/models/` → 拷贝到 ASCII 构建路径 → `assembleDebug` → 现有 tag-only `check_builtin_manifest.py --apk` 实际校验最终 APK 内 Qwen Q4/Silero/tiny 的 size+SHA-256。
+  - 大模型来源、版本、目标路径、SHA 均持久化在 Manifest `releaseSources`，可追溯。
+
+### P1 修复 Android 验证缓存调用链
+
+- 旧顺序 `ensureBuiltinFile → recoverBuiltinFile → recoverBackup → matches(dest)` 在**没有 .bak 的正常启动**仍全量哈希 590MB。
+- 现 `recoverBuiltinFile()` 先判断 `backup.isFile()`：无 `.bak` 直接返回，不调用 `recoverBackup()`、不计算哈希；有 `.bak` 时才走恢复（并先用统一验证入口判断 dest 是否有效，例如 swap 后崩溃可保留新文件并清 stale 备份）。
+- 目标完整性统一由 `isIntactVerified()` 处理：文件存在/size 匹配 → 读 `.verified` 缓存验证 → 命中即返回（无 SHA 全量计算）；缓存缺失/失效/损坏 → 完整计算 SHA-256 → 校验成功后写缓存。首次安装成功/recover 成功也写缓存。
+- 说明：缓存以 size+lastModified+目标 sha 为键；若缓存不存在/变化则仍完整校验，不会用缓存替代失败校验。
+
+### P1 JVM 故障注入测试进 CI
+
+- Android job 新增（所有 push/PR 都执行，位于 Gradle 前）：
+  - `mkdir -p build-model-transaction-test`
+  - `javac -encoding UTF-8 -d build-model-transaction-test android/app/src/main/java/com/lymemm/echolrc/ModelFileTransaction.java tests/android/ModelFileTransactionTest.java`
+  - `java -cp build-model-transaction-test com.lymemm.echolrc.ModelFileTransactionTest`
+- 该测试 18 项断言失败会让 Android job 失败，不再是“有测试文件未执行”。
+
+### P2 缓存原子写与完整性保护
+
+- `.verified` 格式：`ELRC-VERIFY-1|sha256|size|mtime|<payload-sha256>\n`；读取时严格要求完整内容等于用当前文件 size/mtime/sha 计算的内容（含 payload 摘要），截断、摘要不符、旧 v0.6.5.1 裸 `sha|size|mtime` 缓存均视为无效并重新全量校验。
+- 写入 `.verified.tmp`：写内容 → `flush` → `FileDescriptor.sync()` → `Files.move(..., ATOMIC_MOVE, REPLACE_EXISTING)`；不支持原子移动时降级 `REPLACE_EXISTING`。任一失败清理 tmp，旧缓存保持，不影响模型本身。
+- 版本统一 **0.6.5.2**（Android versionCode 16）；`scripts/check_version_consistency.py` 校验一致性。
+
+### 验证
+
+- `echolrc-tests.exe`（MinGW Vulkan+Qwen）：全部单元测试通过（含 v0.6.5.1 边界用例）。
+- `ModelFileTransactionTest`：all 18 checks passed（本地 JVM 直跑，CI 也已接入）。
+- `scripts/prepare_release_models.py --root <临时根> --platform android --cache-dir dist/android`：从 v0.6.3 APK 实际提取 Qwen Q4 + Silero + tiny 到临时根，逐文件 sha256 ok，`RESULT: OK (restored platforms=android)`。
+- Android Gradle debug 构建成功（含新缓存/恢复代码）；`check_builtin_manifest.py --apk` 通过；Manifest 6 条 OK；版本一致性 OK；GUI/CLI 0.6.5.2。
+- 未重新打包正式 Windows 安装器/Android release/Linux 包；是否创建 tag/Release 以提交后 CI 结果为准。
+
+---
+
 # EchoLRC v0.6.5.1 发布说明
 
 发布日期：2026-12-26 · 许可：GPL-3.0-or-later

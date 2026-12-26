@@ -15,6 +15,9 @@ import org.json.JSONObject;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.AtomicMoveNotSupportedException;
 
 /** 本地模型管理：应用私有目录保存用户导入的模型，首次运行从 APK assets 复制内置 tiny 模型。 */
 public final class ModelStore {
@@ -100,19 +103,63 @@ public final class ModelStore {
         return "asr".equals(role) ? BUILTIN_QWEN_MODEL : VAD_MODEL;
     }
 
-    // v0.6.5.1：启动验证缓存后缀 <model>.verified，内容为 sha256|size|lastModified。mtime/size 未变时跳过全量哈希；
-    // 文件被修改/替换/缓存缺失时重新计算 SHA-256，避免每次启动都对 590MB 模型做全量哈希。
+    // v0.6.5.2：启动验证缓存 <model>.verified 采用带完整性摘要的版本化格式并原子写入；
+    // 正常启动（无 .bak）不进入恢复哈希路径——统一验证入口 isIntactVerified 优先读缓存，缓存失效才重算 SHA-256。
     private static final String VERIFY_CACHE_SUFFIX = ".verified";
+    private static final String VERIFY_CACHE_MAGIC = "ELRC-VERIFY-1";
     public static volatile String lastBuiltinModelError = "";
 
-    private static String verifyCacheKey(File f, BuiltinModel spec) {
-        return spec.sha256.toLowerCase() + "|" + f.length() + "|" + f.lastModified();
+    private static String sha256Text(String text) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] digest = md.digest(text.getBytes(StandardCharsets.UTF_8));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : digest) sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String verifyCachePayload(File f, BuiltinModel spec) {
+        return VERIFY_CACHE_MAGIC + "|" + spec.sha256.toLowerCase() + "|" + f.length() + "|" + f.lastModified();
+    }
+
+    private static String verifyCacheContent(File f, BuiltinModel spec) {
+        final String payload = verifyCachePayload(f, spec);
+        return payload + "|" + sha256Text(payload) + "\n";
+    }
+
+    private static boolean validVerifyCache(File cache, File f, BuiltinModel spec) {
+        if (!cache.isFile() || cache.length() <= 0 || cache.length() > 4096) return false;
+        try {
+            final String raw = new String(Files.readAllBytes(cache.toPath()), StandardCharsets.UTF_8);
+            // 只接受完整、换行结束、带摘要且 payload 与当前文件 size/mtime/sha 完全一致的内容；截断/坏缓存直接忽略并重算。
+            return raw.equals(verifyCacheContent(f, spec));
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     private static void writeVerifyCache(File f, BuiltinModel spec) {
-        try (java.io.FileOutputStream out = new java.io.FileOutputStream(new File(f.getAbsolutePath() + VERIFY_CACHE_SUFFIX))) {
-            out.write(verifyCacheKey(f, spec).getBytes(StandardCharsets.UTF_8));
-        } catch (Exception ignored) {
+        final File cache = new File(f.getAbsolutePath() + VERIFY_CACHE_SUFFIX);
+        final File tmp = new File(cache.getAbsolutePath() + ".tmp");
+        try (FileOutputStream out = new FileOutputStream(tmp)) {
+            out.write(verifyCacheContent(f, spec).getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            out.getFD().sync();
+        } catch (Exception e) {
+            tmp.delete();
+            return;
+        }
+        try {
+            try {
+                Files.move(tmp.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp.toPath(), cache.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception e) {
+            tmp.delete();  // 旧缓存保持原样；最坏情况下次重新哈希
         }
     }
 
@@ -120,13 +167,8 @@ public final class ModelStore {
         if (spec == null) return f.isFile() && f.length() > 500L * 1024 * 1024;
         if (!f.isFile() || f.length() != spec.sizeBytes) return false;
         final File cache = new File(f.getAbsolutePath() + VERIFY_CACHE_SUFFIX);
-        try {
-            if (cache.isFile()) {
-                final byte[] raw = java.nio.file.Files.readAllBytes(cache.toPath());
-                if (new String(raw, StandardCharsets.UTF_8).equals(verifyCacheKey(f, spec))) return true;
-            }
-        } catch (Exception ignored) {
-        }
+        if (validVerifyCache(cache, f, spec)) return true;
+        // 缓存缺失/损坏/mtime 或 size 变化：必须完整计算 SHA-256，成功后写回原子缓存。
         if (!ModelFileTransaction.matches(f, spec.sizeBytes, spec.sha256)) return false;
         writeVerifyCache(f, spec);
         return true;
@@ -152,8 +194,13 @@ public final class ModelStore {
     private static File recoverBuiltinFile(File dest, BuiltinModel spec) {
         if (spec == null) return dest;
         final File backup = new File(dest.getAbsolutePath() + ".bak");
+        // v0.6.5.2：没有 .bak 的正常启动绝不在这里调用 recoverBackup（它会对 dest 重算完整 SHA-256）。
+        // 目标完整性统一由调用方的 isIntactVerified() 处理：优先 .verified 缓存，缓存失效才计算哈希。
+        if (!backup.isFile()) return dest;
+        if (isIntactVerified(dest, spec)) { backup.delete(); return dest; }  // 例如 swap 后崩溃：新文件有效，清 stale 备份
         final ModelFileTransaction.Outcome rec = ModelFileTransaction.recoverBackup(dest, backup, spec.sizeBytes, spec.sha256, ModelFileTransaction.NONE);
         if (!rec.ok) { lastBuiltinModelError = rec.error; return null; }
+        if (rec.recovered) writeVerifyCache(dest, spec);  // recoverBackup 已校验；写缓存避免下一次再全量哈希
         return dest;
     }
 

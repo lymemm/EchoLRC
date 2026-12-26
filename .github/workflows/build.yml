@@ -4,7 +4,7 @@ name: build
 on:
   push:
     branches: [main, "fix/**"]
-    tags: ["v*"]  # v0.6.5.1：tag 构建启用正式发布门禁（--require-all / APK 内模型校验）
+    tags: ["v*"]  # v0.6.5.2：tag 构建启用正式发布门禁（固定 Release 恢复大模型 → --require-all → APK 内模型校验）
   pull_request:
   workflow_dispatch:
 
@@ -20,7 +20,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build python3 curl zlib1g-dev ca-certificates ffmpeg \
-            qt6-base-dev qt6-multimedia-dev qt6-wayland libgl1-mesa-dev libxkbcommon-dev fonts-noto-cjk xvfb
+            qt6-base-dev qt6-multimedia-dev qt6-wayland libgl1-mesa-dev libxkbcommon-dev fonts-noto-cjk xvfb p7zip-full
+      - name: Tag 发布候选：从固定 v0.6.3 Release 恢复并校验全部大模型（v0.6.5.2）
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          ECHOLRC_MODEL_CACHE: ${{ runner.temp }}/echolrc-release-models
+        run: python3 scripts/prepare_release_models.py --platform all
       - name: 校验内置模型 Manifest 与仓库/本地资源一致（v0.6.4）
         shell: bash
         run: |
@@ -154,6 +159,11 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: 运行 Android 模型文件事务纯 JVM 故障注入测试（v0.6.5.2 接入 CI）
+        run: |
+          mkdir -p build-model-transaction-test
+          javac -encoding UTF-8 -d build-model-transaction-test android/app/src/main/java/com/lymemm/echolrc/ModelFileTransaction.java tests/android/ModelFileTransactionTest.java
+          java -cp build-model-transaction-test com.lymemm.echolrc.ModelFileTransactionTest
       - name: 使用 runner 预装 Android SDK 并安装 platform / build-tools / NDK
         run: |
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
@@ -182,6 +192,11 @@ jobs:
               }
           }
           EOF
+      - name: Tag 发布候选：从固定 v0.6.3 APK 恢复并校验 Android 大模型（v0.6.5.2）
+        if: ${{ github.ref_type == 'tag' }}
+        env:
+          ECHOLRC_MODEL_CACHE: ${{ runner.temp }}/echolrc-release-models
+        run: python3 scripts/prepare_release_models.py --platform android
       - name: 复制工程到 ASCII 路径并构建 CI 校验用 debug APK（正式 Release 包使用仓库外 keystore 在本机构建）
         run: |
           mkdir -p build-android-project
