@@ -120,26 +120,42 @@ public final class ModelStore {
         return expected.sha256.equals(sha256Hex(file));
     }
 
-    private static boolean copyAsset(Context context, String asset, File dest) {
-        File tmp = new File(dest.getAbsolutePath() + ".part");
+    /** 写入并校验 .part 后事务式替换：旧文件先改名备份，新文件 rename 成功才删备份，失败回滚旧文件。 */
+    private static boolean copyAsset(Context context, String asset, File dest, BuiltinModel expected) {
+        final File tmp = new File(dest.getAbsolutePath() + ".part");
         try (InputStream in = context.getAssets().open(asset);
-             OutputStream out = new FileOutputStream(tmp)) {
+             FileOutputStream out = new FileOutputStream(tmp)) {
             byte[] buf = new byte[4 * 1024 * 1024];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
             out.flush();
-            if (dest.exists()) dest.delete();
-            return tmp.renameTo(dest);
+            try { out.getFD().sync(); } catch (Exception ignored) {}
         } catch (Exception e) {
             if (tmp.exists()) tmp.delete();
             return false;
         }
+        if (expected != null && !verifyFile(tmp, expected)) {
+            tmp.delete();
+            return false;
+        }
+        final File backup = new File(dest.getAbsolutePath() + ".bak");
+        if (backup.exists()) backup.delete();
+        final boolean hadDest = dest.exists();
+        if (hadDest && !dest.renameTo(backup)) { tmp.delete(); return false; }
+        if (!tmp.renameTo(dest)) {
+            tmp.delete();
+            if (hadDest) backup.renameTo(dest);
+            return false;
+        }
+        if (hadDest) backup.delete();
+        return true;
     }
 
     /**
      * 首次启动时从 assets 复制内置 Qwen3-ASR Q4_K_M（约 590 MB）与 Silero VAD。
-     * v0.6.4：文件名、大小、SHA-256 由 model-manifest/builtin-model.json 提供；复制后校验字节数与 SHA-256；
-     * 已完成复制且大小匹配的模型不重复计算哈希。若用户已删除内置模型（有 marker）则不重复复制。
+     * v0.6.4：文件名、大小、SHA-256 由 builtin-model.json 提供。
+     * v0.6.5：复制/替换前校验 .part 大小与 SHA-256；替换采用备份+回滚事务；已有损坏文件即使 marker 存在也修复；
+     *           marker 只表示“用户主动删除后不再自动复制”，不表示文件一定健康。
      */
     public static File ensureBuiltinModel(Context context) {
         File dir = modelsDir(context);
@@ -149,19 +165,18 @@ public final class ModelStore {
         String vadName = vadSpec != null && !vadSpec.fileName.isEmpty() ? vadSpec.fileName : VAD_MODEL;
         File dest = new File(dir, asrName);
         File marker = new File(context.getFilesDir(), ".builtin_qwen3_model_installed");
-        boolean asrPresent = dest.exists() && (asrSpec != null ? dest.length() == asrSpec.sizeBytes : dest.length() > 500L * 1024 * 1024);
+        if (!dest.exists() && marker.exists()) return null;  // 用户已主动删除，不自动重装
+        boolean asrPresent = dest.isFile() && (asrSpec != null ? verifyFile(dest, asrSpec) : dest.length() > 500L * 1024 * 1024);
         if (!asrPresent) {
-            if (marker.exists()) return null;
             String asrAsset = asrSpec != null && !asrSpec.assetPath.isEmpty() ? asrSpec.assetPath : "models/" + asrName;
-            if (!copyAsset(context, asrAsset, dest)) return null;
-            if (asrSpec != null && !verifyFile(dest, asrSpec)) { dest.delete(); return null; }
+            // copyAsset 内部会校验 .part 的 size/SHA256，先备份旧文件，再原子替换；失败回滚旧文件。
+            if (!copyAsset(context, asrAsset, dest, asrSpec)) return null;
         }
         File vad = new File(dir, vadName);
-        boolean vadPresent = vad.exists() && (vadSpec != null ? vad.length() == vadSpec.sizeBytes : vad.length() > 1024 * 1024);
+        boolean vadPresent = vad.isFile() && (vadSpec != null ? verifyFile(vad, vadSpec) : vad.length() > 1024 * 1024);
         if (!vadPresent) {
             String vadAsset = vadSpec != null && !vadSpec.assetPath.isEmpty() ? vadSpec.assetPath : "models/" + vadName;
-            copyAsset(context, vadAsset, vad);
-            if (vadSpec != null && !verifyFile(vad, vadSpec)) vad.delete();
+            if (!copyAsset(context, vadAsset, vad, vadSpec)) vad.delete();
         }
         try {
             if (!marker.exists()) marker.createNewFile();

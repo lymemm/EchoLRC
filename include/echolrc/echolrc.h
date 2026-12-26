@@ -12,7 +12,7 @@
 
 namespace echolrc {
 
-inline constexpr const char *kVersion = "0.6.4";
+inline constexpr const char *kVersion = "0.6.5";
 inline constexpr const char *kAppName = "EchoLRC";
 
 // ---------------------------------------------------------------- 基础结构
@@ -260,3 +260,4 @@ Diagnostics diagnostics();
 #include "echolrc/asr/i_asr_engine.h"
 #include "echolrc/alignment/i_aligner.h"
 #include "echolrc/text/i_text_processor.h"
+#include "echolrc/timeline_editor.h"

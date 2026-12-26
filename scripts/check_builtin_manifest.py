@@ -15,6 +15,7 @@ import argparse
 import hashlib
 import json
 import sys
+import zipfile
 from pathlib import Path
 
 
@@ -31,6 +32,7 @@ def main() -> int:
     ap.add_argument("--manifest", default="model-manifest/builtin-model.json")
     ap.add_argument("--require-all", action="store_true", help="所有条目文件必须存在且大小/SHA 匹配")
     ap.add_argument("--no-hash", action="store_true", help="只检查存在与字节数（大文件调试用）")
+    ap.add_argument("--apk", default="", help="可选：校验最终 APK 内 assets/ 中的 Android 内置模型字节数与 SHA-256")
     args = ap.parse_args()
     root = Path(__file__).resolve().parent.parent
     manifest_path = (root / args.manifest).resolve()
@@ -77,6 +79,30 @@ def main() -> int:
                 failures += 1
                 continue
         print(f"OK: {mid}: {item['sourcePath']} ({actual_size} bytes, sha256 ok)")
+    if args.apk:
+        apk_path = Path(args.apk)
+        if not apk_path.is_file():
+            print(f"FAIL: APK not found: {args.apk}", file=sys.stderr); failures += 1
+        else:
+            try:
+                with zipfile.ZipFile(apk_path) as zf:
+                    names = set(zf.namelist())
+                    for item in data["models"]:
+                        if item.get("platform") != "android" or not item.get("assetPath"):
+                            continue
+                        apk_name = "assets/" + item["assetPath"].lstrip("/")
+                        if apk_name not in names:
+                            print(f"FAIL: APK missing {apk_name}", file=sys.stderr); failures += 1; continue
+                        h = hashlib.sha256(); size = 0
+                        with zf.open(apk_name) as f:
+                            for block in iter(lambda: f.read(8 * 1024 * 1024), b""):
+                                h.update(block); size += len(block)
+                        if size != int(item["sizeBytes"]) or h.hexdigest().lower() != item["sha256"].lower():
+                            print(f"FAIL: APK {apk_name}: size={size} sha256={h.hexdigest()} does not match manifest", file=sys.stderr); failures += 1
+                        else:
+                            print(f"OK: APK {apk_name} ({size} bytes, sha256 ok)")
+            except zipfile.BadZipFile:
+                print(f"FAIL: not a zip/APK: {args.apk}", file=sys.stderr); failures += 1
     if failures:
         print(f"RESULT: FAIL ({failures} problem(s))", file=sys.stderr)
         return 1

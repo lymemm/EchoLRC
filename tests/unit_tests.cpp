@@ -2,6 +2,7 @@
 #include "echolrc/echolrc.h"
 #include "echolrc/audio/audio_pipeline.h"
 #include "echolrc/audio/chunk_scheduler.h"
+#include "echolrc/timeline_editor.h"
 #include "core/file_transaction.h"
 #include "core/standard_wav.h"
 #include "task_queue.h"
@@ -235,7 +236,7 @@ void testModels() {
     CHECK(loaded.maxSegmentChars == 24);
     CHECK(loaded.separationCommand == "my-sep {input} {output}");
     auto missing = loadConfig((dir / "nope.json").u8string(), &err);
-    CHECK(missing.engine == "whisper.cpp");
+    CHECK(missing.engine == (hasQwen3AsrSupport() ? "qwen3-asr" : "whisper.cpp"));  // 默认引擎依构建是否启用 Qwen 运行时
 
     // 模型导入与扫描
     fs::path fakeModel = dir / "ggml-base.bin";
@@ -474,9 +475,9 @@ void testUnifiedTimelineTypes() {
     auto segs = sample();
     auto shifted = shiftSegments(segs, 1.5);
     CHECK_NEAR(shifted[0].start, 1.5, 1e-9);
-    // shift 保留扩展字段
+    // v0.6.5：shift 是用户整体移动时间轴 → Segment/Token 来源标 Manual（并更新 token 采样位置）
     segs[0].timestampSource = TimestampSource::Native;
-    CHECK(timestampSourceName(shiftSegments(segs, 0.5)[0].timestampSource) == std::string("native"));
+    CHECK(timestampSourceName(shiftSegments(segs, 0.5)[0].timestampSource) == std::string("manual"));
 }
 
 void testAudioFilterChain() {
@@ -542,6 +543,133 @@ void testWhisperNativeTokens() {
 #endif
 }
 
+// ---------------- v0.6.5 时间轴与编辑一致性回归 ----------------
+void testTimelineClock() {
+    const TimelineClock c = asrTimelineClock(48000);
+    CHECK(c.sampleRate == 16000 && c.totalSamples == 48000);
+    CHECK(isValidTimelineClock(c));
+    CHECK_NEAR(samplesToSeconds(16000, c), 1.0, 1e-12);
+    CHECK(secondsToSamples(1.5, c) == 24000);
+    CHECK(samplesToSeconds(c.totalSamples, c) == 3.0);
+    int64_t a = -100, b = 99999;
+    CHECK(clampSampleRange(&a, &b, c));
+    CHECK(a == 0 && b == 48000);
+    CHECK(clampSampleRange(&a, &b, c));
+}
+
+Segment tokenSegment() {
+    Segment s;
+    s.start = 0.0; s.end = 4.0; s.text = "你好世界";
+    s.timestampSource = TimestampSource::Native;
+    s.confidence = 0.8f;
+    s.texts.rawText = s.text; s.texts.normalizedText = s.text; s.texts.editedText = s.text;
+    const char *txt[4] = {"你", "好", "世", "界"};
+    for (int i = 0; i < 4; ++i) s.tokens.push_back(Token{txt[i], i * 16000, (i + 1) * 16000, 0.9f, TimestampSource::Native});
+    return s;
+}
+
+void testTokenEditConsistency() {
+    // shift: segment + tokens shift by sampled delta, source becomes Manual
+    auto shifted = TimelineEditor::shift({tokenSegment()}, 0.5);
+    CHECK(shifted.size() == 1);
+    CHECK_NEAR(shifted[0].start, 0.5, 1e-9); CHECK_NEAR(shifted[0].end, 4.5, 1e-9);
+    CHECK(shifted[0].timestampSource == TimestampSource::Manual);
+    CHECK(shifted[0].tokens.size() == 4 && shifted[0].tokens[0].startSample == 8000 && shifted[0].tokens[3].endSample == 72000);
+    CHECK(shifted[0].tokens[0].timestampSource == TimestampSource::Manual);
+    CHECK(shifted[0].texts.rawText == "你好世界");
+
+    // merge: two token groups preserved in order, combined text and three-state text
+    std::vector<Segment> pair;
+    Segment a; a.start = 0; a.end = 1; a.text = "Hello"; a.timestampSource = TimestampSource::Native;
+    a.texts.rawText = "Hello"; a.texts.normalizedText = "Hello"; a.texts.editedText = "Hello";
+    a.tokens.push_back(Token{"Hello", 0, 16000, 0.9f, TimestampSource::Native});
+    Segment b; b.start = 1.2; b.end = 2.5; b.text = "world"; b.timestampSource = TimestampSource::Native;
+    b.texts.rawText = "world"; b.texts.normalizedText = "world"; b.texts.editedText = "world";
+    b.tokens.push_back(Token{"world", 18000, 40000, 0.8f, TimestampSource::Native});
+    pair.push_back(a); pair.push_back(b);
+    CHECK(TimelineEditor::merge(pair, 0));
+    CHECK(pair.size() == 1 && pair[0].text == "Hello world");
+    CHECK(pair[0].tokens.size() == 2 && pair[0].tokens[0].text == "Hello" && pair[0].tokens[1].startSample == 18000);
+    CHECK(pair[0].tokens[1].timestampSource == TimestampSource::Native);
+    CHECK(pair[0].timestampSource == TimestampSource::Manual);
+    CHECK(pair[0].texts.rawText == "Hello world" && pair[0].texts.editedText == "Hello world");
+
+    // split by text exactly on a token boundary: token groups split, new boundary uses token time
+    std::vector<Segment> v{tokenSegment()};
+    CHECK(TimelineEditor::splitByText(v, 0, 2));
+    CHECK(v.size() == 2 && v[0].text == "你好" && v[1].text == "世界");
+    CHECK(v[0].tokens.size() == 2 && v[1].tokens.size() == 2);
+    CHECK(v[1].tokens[0].text == "世" && v[1].tokens[0].startSample == 32000);
+    CHECK_NEAR(v[0].end, 2.0, 1e-6); CHECK_NEAR(v[1].start, 2.0, 1e-6);
+    CHECK(v[0].timestampSource == TimestampSource::Manual && v[1].timestampSource == TimestampSource::Manual);
+    CHECK(v[0].tokens[0].timestampSource == TimestampSource::Native);
+
+    // split inside a token: token is not dropped, pieces get proportional estimated sample range
+    std::vector<Segment> inside(1);
+    inside[0].start = 0; inside[0].end = 4; inside[0].text = "Hello";
+    inside[0].timestampSource = TimestampSource::Native; inside[0].confidence = 0.8f;
+    inside[0].texts.rawText = inside[0].texts.normalizedText = inside[0].texts.editedText = "Hello";
+    inside[0].tokens.push_back(Token{"Hel", 0, 30000, 0.9f, TimestampSource::Native});
+    inside[0].tokens.push_back(Token{"lo", 30000, 64000, 0.9f, TimestampSource::Native});
+    CHECK(TimelineEditor::splitByText(inside, 0, 2));
+    CHECK(inside.size() == 2 && inside[0].text == "He" && inside[1].text == "llo");
+    CHECK(inside[0].tokens.size() == 1 && inside[0].tokens[0].text == "He");
+    CHECK(inside[0].tokens[0].timestampSource == TimestampSource::Estimated);
+    CHECK(inside[1].tokens.size() == 2);
+    CHECK(inside[1].tokens[0].text == "l" && inside[1].tokens[0].timestampSource == TimestampSource::Estimated);
+    CHECK(inside[1].tokens[1].text == "lo" && inside[1].tokens[1].timestampSource == TimestampSource::Native);
+    CHECK(inside[0].tokens[0].startSample == 0 && inside[0].tokens[0].endSample == 20000);
+    CHECK(inside[1].tokens[0].startSample == 20000 && inside[1].tokens[0].endSample == 30000);
+    CHECK_NEAR(inside[0].end, 1.25, 1e-6); CHECK_NEAR(inside[1].start, 1.25, 1e-6);
+    CHECK(inside[1].texts.rawText == "llo");
+
+    // splitSegment by time picks nearest token boundary
+    std::vector<Segment> byTime{tokenSegment()};
+    CHECK(TimelineEditor::split(byTime, 0, 1.3));
+    CHECK(byTime.size() == 2 && byTime[0].text == "你" && byTime[1].text == "好世界");
+    CHECK_NEAR(byTime[1].start, 1.0, 1e-6);
+    CHECK(byTime[0].tokens.size() == 1 && byTime[1].tokens.size() == 3);
+
+    // long auto split: original tokens preserved; pieces cut inside token become Estimated; raw/normalized/edited split too
+    std::vector<Segment> longSeg(1);
+    longSeg[0].start = 0; longSeg[0].end = 4; longSeg[0].text = "abcdefghij";
+    longSeg[0].timestampSource = TimestampSource::Native; longSeg[0].confidence = 0.7f;
+    longSeg[0].texts.rawText = longSeg[0].texts.normalizedText = longSeg[0].texts.editedText = "abcdefghij";
+    longSeg[0].tokens.push_back(Token{"abcdefghij", 0, 64000, 0.9f, TimestampSource::Native});
+    auto parts = TimelineEditor::splitLong(longSeg, 5);
+    CHECK(parts.size() == 2 && parts[0].text == "abcde" && parts[1].text == "fghij");
+    CHECK(parts.size() == 2 && parts[0].tokens.size() == 1 && parts[1].tokens.size() == 1);
+    if (parts.size() == 2 && parts[0].tokens.size() == 1 && parts[1].tokens.size() == 1) {
+        CHECK(parts[0].tokens[0].text == "abcde" && parts[1].tokens[0].text == "fghij");
+        CHECK(parts[0].tokens[0].timestampSource == TimestampSource::Estimated);
+        CHECK(parts[1].tokens[0].timestampSource == TimestampSource::Estimated);
+        CHECK(parts[0].tokens[0].startSample == 0 && parts[0].tokens[0].endSample == 32000);
+        CHECK(parts[1].tokens[0].startSample == 32000 && parts[1].tokens[0].endSample == 64000);
+    }
+    CHECK(parts.size() == 2 && parts[0].texts.rawText == "abcde" && parts[1].texts.editedText == "fghij");
+    CHECK(parts.size() == 2 && parts[0].timestampSource == TimestampSource::Estimated && parts[1].timestampSource == TimestampSource::Estimated);
+
+    // edited text (token map no longer matches) still preserves tokens via time fallback, but demoted to Estimated
+    std::vector<Segment> edited{tokenSegment()};
+    edited[0].text = "编辑后的文本";
+    edited[0].texts.editedText = edited[0].text;
+    CHECK(TimelineEditor::splitByText(edited, 0, 2));  // split edited text by char
+    int tokenCount = 0; bool anyEstimated = false;
+    for (const auto &sg : edited) for (const auto &tok : sg.tokens) { ++tokenCount; anyEstimated |= tok.timestampSource == TimestampSource::Estimated; }
+    CHECK(tokenCount == 4 && anyEstimated);
+
+    // normalize clamps token range to segment bounds and flags changed token as Estimated
+    std::vector<Segment> norm(1);
+    norm[0].start = 0; norm[0].end = 4; norm[0].text = "abc";
+    norm[0].tokens.push_back(Token{"abc", 0, 64000, 0.9f, TimestampSource::Native});
+    TimelineEditor::normalize(norm, 2.0);
+    CHECK(norm.size() == 1 && norm[0].tokens.size() == 1);
+    if (norm.size() == 1 && norm[0].tokens.size() == 1) {
+        CHECK(norm[0].tokens[0].endSample == 32000);
+        CHECK(norm[0].tokens[0].timestampSource == TimestampSource::Estimated);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -559,6 +687,8 @@ int main() {
     testAudioFilterChain();
     testChunkScheduler();
     testWhisperNativeTokens();
+    testTimelineClock();
+    testTokenEditConsistency();
     if (g_failures == 0) {
         std::cout << "全部单元测试通过\n";
         return 0;

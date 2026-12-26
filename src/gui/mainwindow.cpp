@@ -2325,7 +2325,7 @@ void MainWindow::onSegmentCellChanged(int row, int column) {
     }
     double taskDuration = 0.0;
     for (const auto &t : lastSnapshot_.tasks) if (t.id == currentTaskId_) { taskDuration = t.duration; break; }
-    normalizeSegments(segs, taskDuration);
+    TimelineEditor::normalize(segs, taskDuration);
     queue_.setTaskSegments(currentTaskId_, segs);
     for (auto &t : lastSnapshot_.tasks) if (t.id == currentTaskId_) { t.segments = segs; break; }
     timeline_->setSegments(segs);
@@ -2366,18 +2366,42 @@ std::vector<Segment> MainWindow::segmentsFromTable() const {
         }
         return text.trimmed().toDouble();
     };
+    // v0.6.5：校对表回写不再重建空壳 Segment——从当前任务已有 segments 取回 token/texts/confidence，
+    // 文本未改时完整保留 Native Token；改文本时保留原始 Token/原始文本但把 token 来源降为 Unknown。
+    std::vector<Segment> previous;
+    if (currentTaskId_ != 0) {
+        const auto snap = queue_.snapshot();
+        for (const auto &t : snap.tasks) if (t.id == currentTaskId_) { previous = t.segments; break; }
+    }
     for (int i = 0; i < segmentTable_->rowCount(); ++i) {
         Segment s;
         if (!segmentTable_->item(i, 0) || !segmentTable_->item(i, 1) || !segmentTable_->item(i, 3)) continue;
         s.start = parseTime(segmentTable_->item(i, 0)->text());
         s.end = parseTime(segmentTable_->item(i, 1)->text());
         s.text = segmentTable_->item(i, 3)->text().toStdString();
-        // v0.6.4：经校对表回写的文本/时间来自人工编辑，来源标记为 Manual；旧字段 text 仍为导出规范文本。
-        s.timestampSource = TimestampSource::Manual;
-        s.texts.rawText = s.text;
-        s.texts.normalizedText = s.text;
-        s.texts.editedText = s.text;
-        segs.push_back(s);
+        const bool hasPrev = i < static_cast<int>(previous.size());
+        const Segment *prev = hasPrev ? &previous[static_cast<std::size_t>(i)] : nullptr;
+        if (prev) {
+            s.tokens = prev->tokens;
+            s.texts = prev->texts;
+            s.confidence = prev->confidence;
+            const bool textSame = prev->text == s.text;
+            if (textSame) {
+                s.timestampSource = TimestampSource::Manual;  // 用户回写/校时
+                // 只改时间：保持 token 采样位置（Native 数据不丢）；改文本：旧 token 不再声明与编辑文本精确对应。
+            } else {
+                if (s.texts.rawText.empty()) s.texts.rawText = prev->text;
+                if (s.texts.normalizedText.empty()) s.texts.normalizedText = prev->text;
+                s.texts.editedText = s.text;
+                for (auto &tok : s.tokens) tok.timestampSource = TimestampSource::Unknown;
+            }
+        } else {
+            s.texts.rawText = s.text;
+            s.texts.normalizedText = s.text;
+            s.texts.editedText = s.text;
+        }
+        s.timestampSource = TimestampSource::Manual;  // 经校对表回写的 Segment 一律是人工确认过的数据
+        segs.push_back(std::move(s));
     }
     return segs;
 }
@@ -2521,7 +2545,7 @@ void MainWindow::importEmbeddedLyrics() {
     QString source;
     if (lyr.hasSylt && !lyr.syltSegments.empty()) {
         segs = lyr.syltSegments;                 // 带绝对毫秒时间轴
-        normalizeSegments(segs, item.duration);  // 补全每句 end 并规范顺序（readMp3Lyrics 保留原始 start）
+        TimelineEditor::normalize(segs, item.duration);  // 补全每句 end 并规范顺序（readMp3Lyrics 保留原始 start）
         source = QStringLiteral("SYLT");
     } else if (lyr.hasUslt && !trim(lyr.usltText).empty()) {
         segs = parseLrc(lyr.usltText);
@@ -2539,7 +2563,7 @@ void MainWindow::importEmbeddedLyrics() {
                     segs.push_back({i * step, std::min(total, (i + 1) * step), lines[i]});
             }
         }
-        normalizeSegments(segs, item.duration);
+        TimelineEditor::normalize(segs, item.duration);
         source = QStringLiteral("USLT");
     }
     if (segs.empty()) {

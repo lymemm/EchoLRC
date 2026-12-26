@@ -1,6 +1,8 @@
 # EchoLRC v0.6.3 基线审计与 P0 改造补丁清单
 
 > **2026-12-26 v0.6.4 进度**：P0-1（TimestampSource + Qwen Estimated）、P0-2（Whisper Native Token）、P0-3 第一版（shared builtin Manifest + Android ModelStore 校验 + CI）、P0-4 类型骨架、FFmpeg 单滤镜链、AudioPipeline/ChunkScheduler 纯逻辑已在 v0.6.4 实施；完整 ModelRegistry/Alignment/六模型等仍为后续阶段。以下保留 0.6.3 审计原文与行号基线。
+>
+> **v0.6.5 进度**：P0-1/P0-2 已升级为 TimelineClock + TimelineEditor + Token 全链路编辑一致性；P0-3 增加 Android 事务式模型复制、CI tag `--require-all` 与 `--apk` 校验。后续 ModelRegistry/EngineSession/Alignment/新 ASR 仍待实施。
 
 > 审计日期：2026-12-26 · 基线：`main` 提交 `d25884d`（`kVersion = "0.6.3"`，`include/echolrc/echolrc.h:13`）。
 > 性质：**只读代码审计 + 后续补丁计划**，本轮没有修改任何 C++/Java 代码。行号对应当前基线。

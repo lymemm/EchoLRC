@@ -243,8 +243,8 @@ bool TaskQueue::shiftTask(uint64_t id, double deltaSeconds) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto &t : tasks_) {
         if (t.id == id && t.state != TaskState::Running) {
-            t.segments = shiftSegments(t.segments, deltaSeconds);
-            normalizeSegments(t.segments, t.duration > 0 ? t.duration + std::max(0.0, deltaSeconds) : 0.0);
+            t.segments = TimelineEditor::shift(t.segments, deltaSeconds);
+            TimelineEditor::normalize(t.segments, t.duration > 0 ? t.duration + std::max(0.0, deltaSeconds) : 0.0);
             return true;
         }
     }
@@ -254,7 +254,7 @@ bool TaskQueue::shiftTask(uint64_t id, double deltaSeconds) {
 bool TaskQueue::mergeTask(uint64_t id, std::size_t index) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto &t : tasks_) {
-        if (t.id == id && t.state != TaskState::Running) return mergeSegments(t.segments, index);
+        if (t.id == id && t.state != TaskState::Running) return TimelineEditor::merge(t.segments, index);
     }
     return false;
 }
@@ -262,7 +262,7 @@ bool TaskQueue::mergeTask(uint64_t id, std::size_t index) {
 bool TaskQueue::splitTask(uint64_t id, std::size_t index, double atSeconds) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto &t : tasks_) {
-        if (t.id == id && t.state != TaskState::Running) return splitSegment(t.segments, index, atSeconds);
+        if (t.id == id && t.state != TaskState::Running) return TimelineEditor::split(t.segments, index, atSeconds);
     }
     return false;
 }
@@ -272,7 +272,7 @@ bool TaskQueue::setTaskSegments(uint64_t id, const std::vector<Segment> &segment
     for (auto &t : tasks_) {
         if (t.id == id && t.state != TaskState::Running) {
             t.segments = segments;
-            normalizeSegments(t.segments, t.duration);
+            TimelineEditor::normalize(t.segments, t.duration);
             return true;
         }
     }

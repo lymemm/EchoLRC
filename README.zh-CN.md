@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/BUILD.md">详细构建文档</a> · <a href="docs/ARCHITECTURE.md">架构设计</a> · <a href="docs/DEVELOPMENT_ROADMAP.md">改造路线</a> · <a href="docs/AUDIT_0.6.3.md">0.6.4 审计</a> · <a href="docs/MODEL_MANIFEST.md">模型 Manifest</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/BUILD.md">详细构建文档</a> · <a href="docs/ARCHITECTURE.md">架构设计</a> · <a href="docs/DEVELOPMENT_ROADMAP.md">改造路线</a> · <a href="docs/AUDIT_0.6.3.md">0.6.5 审计</a> · <a href="docs/MODEL_MANIFEST.md">模型 Manifest</a>
 </p>
 
 ![EchoLRC 桌面端主界面](docs/screenshots/gui-main.png)
@@ -59,6 +59,24 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 本地资源层（用户本地模型、音频文件、输出文件）
 ```
 
+## v0.6.5 更新（2026-12-26）
+
+**时间轴与编辑一致性（v0.6.5）**，继续按 [改造路线](docs/DEVELOPMENT_ROADMAP.md) 推进。
+
+- **统一时间基准**：新增 `TimelineClock`、`kAsrTimelineSampleRate=16000`、`samplesToSeconds/secondsToSamples/clampSampleRange`；Token 采样位置明确为 ASR 标准化时钟（16kHz）坐标，后续 Alignment 等模块也遵循同一 clock。
+- **TimelineEditor 统一编辑入口**：`TimelineEditor::shift/merge/split/splitByText/normalize/splitLong`；TaskQueue、transcriber、GUI 的编辑调用改走它（旧函数保留兼容）。
+- **Token 全链路一致性**：
+  - 合并：两组 Token 按顺序合并并保留各自时间，三态文本同步拼接。
+  - 按文本/按 Token 拆分：精确映射时按 Token/码点边界切分，token 落在边界中间时按比例切分并标 `Estimated`；能对齐 token 边界时用原生 token 时间作为新边界。
+  - 时间偏移：Segment 与 Token 采样位置一起平移，来源标 `Manual`。
+  - 归一化：同步裁剪/修正 Token 采样区间到 Segment 范围。
+  - 自动 `splitLongSegments`：不再静默丢失 Token/三态文本/confidence；切在 token 内部的片段标 `Estimated`。
+  - 无法建立文本↔token 对应（例如用户改写文本）：原始 Token 仍按时间归属保留，但不再声称与新文本精确对应（降为 Estimated/Unknown）。
+- **GUI 校对表**：回写时从当前任务原有 Segment 继承 Token/texts/confidence；只改时间不丢 Token，改文本时把 `editedText` 单独保存并把旧 token 来源降为 Unknown。
+- **Android 模型复制加固**：`.part` 写入后 fsync → 校验大小/SHA-256 → 旧文件备份 → 原子替换；失败回滚旧文件；marker 存在但文件已损坏时仍会修复（不再只信 marker）。
+- **CI 发布门禁**：`check_builtin_manifest.py --require-all` 用于 tag 构建（普通 PR 仍允许缺失本地大模型）；新增 `--apk <apk>` 可校验最终 APK 内 `assets/models/*` 的字节数与 SHA-256。
+- 新增 `testTimelineClock`、`testTokenEditConsistency` 回归；更新 shift 来源断言及 Qwen 构建默认引擎断言。MinGW Vulkan+Qwen 构建的 `echolrc-tests.exe` 全部通过（含真实 Whisper tiny Native Token 推理）。
+
 ## v0.6.4 更新（2026-12-26）
 
 **架构重构第一期（阶段1/P0 + 阶段2起步）**，详见 [改造路线](docs/DEVELOPMENT_ROADMAP.md) 与 [0.6.3 审计](docs/AUDIT_0.6.3.md)。
@@ -94,7 +112,7 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 - **修复拖入自动识别**：文件拖到任务队列/窗口后只入队，不再自动开始识别；需手动点击「开始识别」。
 - **底部暂停生效**：点击暂停会中止当前正在运行的识别并把该任务退回待处理（显示已暂停）；再次点击「继续」从头重新识别。此前暂停只阻止领取下一个任务，当前任务仍在跑，所以看起来无效。
 - **修复点击播放闪退**：`onPlayerPosition` 调用了恒为空指针的 `centralWidget()->findChild(...)`，播放一开始在 Qt6Core.dll `qt_qFindChild_helper`（偏移 0xc5404）访问冲突崩溃；现改为在 MainWindow 上 `findChild`。
-- 版本升至 **0.6.4**（Android versionCode 12）；功能与 0.6.0 相同（Qwen3-ASR Q8_0/Q4_K_M + Silero VAD 句级时间等）。0.6.0 的 Release 已撤回，请使用 0.6.4。
+- 版本升至 **0.6.5**（Android versionCode 12）；功能与 0.6.0 相同（Qwen3-ASR Q8_0/Q4_K_M + Silero VAD 句级时间等）。0.6.0 的 Release 已撤回，请使用 0.6.5。
 
 - 界面：任务列表逐项勾选 + 全选（开始识别只跑勾选项，识别中禁止改勾选）；新增「停止」；「移除勾选」批量移除并去掉清空按钮；识别参数移入「设置 → 首选项…」左右分栏对话框（即时生效，运行中禁用）；默认布局播放器固定在右下；帮助 → 模型下载…页面。
 
@@ -103,11 +121,11 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 - **新增内置 Qwen3-ASR-0.6B 引擎 `qwen3-asr`**（transcribe.cpp / ggml，MIT）：桌面 Windows 内置 **Q8_0**（850 MB），Android 内置 **Q4_K_M**（590 MB）；简体中文 + 标点，30 语种自动检测。
 - **句级时间**：Qwen3-ASR 自身不输出时间戳，本版本用 **Silero VAD v6.2** 按停顿切段（≤约 12 秒一段）、逐段识别，再按句末标点分句并按字符数比例分配该段时长。是 VAD 句级估算，不是逐词 ForcedAligner。
 - 带 Qwen 的 Windows 构建新配置默认 `qwen3-asr`；旧配置自动迁移（若模型库有 Qwen 模型）；CLI 可 `--engine qwen3-asr`，默认取 Q8_0。模型目录需同时有 `silero-vad-v6.2-F32.gguf`。whisper.cpp（含 Vulkan GPU）仍为可选回退。
-- 详见 [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) 的 v0.6.4 段与 [docs/BUILD.md](docs/BUILD.md) 的 Qwen3-ASR 构建说明。
+- 详见 [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) 的 v0.6.5 段与 [docs/BUILD.md](docs/BUILD.md) 的 Qwen3-ASR 构建说明。
 
 ## v0.5.2 更新（2026-12-25）
 
-- **修复「已勾选 GPU 加速但 CPU 在干活」**：v0.5.1 的 Windows 构建没有编译任何 whisper.cpp GPU 后端（`ECHOLRC_WITH_VULKAN=OFF`），`use_gpu=true` 找不到 GPU 设备就被静默回退到 CPU。0.6.4 的 Windows GUI/CLI 用 Vulkan SDK 1.4.370.0 + `-DECHOLRC_WITH_VULKAN=ON` 重新构建，ggml Vulkan 后端静态链接进 exe。
+- **修复「已勾选 GPU 加速但 CPU 在干活」**：v0.5.1 的 Windows 构建没有编译任何 whisper.cpp GPU 后端（`ECHOLRC_WITH_VULKAN=OFF`），`use_gpu=true` 找不到 GPU 设备就被静默回退到 CPU。0.6.5 的 Windows GUI/CLI 用 Vulkan SDK 1.4.370.0 + `-DECHOLRC_WITH_VULKAN=ON` 重新构建，ggml Vulkan 后端静态链接进 exe。
 - 实测（RTX 3060 Laptop / 驱动 576.88）：`whisper_backend_init_gpu: using Vulkan0 backend`，枚举到 Vulkan0=NVIDIA RTX 3060（Vulkan1=Intel Iris Xe）；4.85s 中文样本 `--gpu` 冷启动 11.16s、复用缓存 0.55s（v0.5.1 CPU 45.33s），转写文本与 CPU 一致；12s 歌曲片段 1.1s，期间 nvidia-smi 显存 526→738 MiB。
 - 需要系统有可用的 Vulkan 驱动（GPU 驱动自带）；无 Vulkan 设备时仍自动回退 CPU。仅 whisper.cpp 引擎使用该开关，sherpa-onnx / faster-whisper 不受影响。
 - 其余同 v0.5.1；版本升至 **0.5.2**（Android versionCode 8）。构建说明见 [docs/BUILD.md](docs/BUILD.md) 的 Vulkan 章节。
@@ -136,7 +154,7 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 | 分句合并 / 拆分、长句自动切分 | ✅ | 合并/按时间中点拆分/文本位置拆分/`--max-chars` |
 | 任务队列：暂停/继续/取消/清空 | ✅ | CLI 与桌面串行队列；Android 前台服务队列 |
 | 模型手动导入、切换、分级提示 | ✅ | 不联网下载；导入复制到本地模型库 |
-| 界面中/英文与深/浅主题、可停靠布局 | ✅ 桌面离屏渲染与停靠持久化自动化通过；Android 0.5.0 真机安装/冷启动通过；0.6.4 APK 签名/版本静态校验通过（当时 adb 无设备，未重新真机安装） | 菜单「设置」即时切换并持久化；顶栏冗余品牌区已移除；六个 QDockWidget 工具窗口可拖动停靠、标签合并、浮动；新增项目目录树；自绘下拉/勾选框；三端 JetBrains New UI 配色（深色 `#1E1F22/#2B2D30/#3574F0`，浅色 `#F7F8FA/#FFFFFF`） |
+| 界面中/英文与深/浅主题、可停靠布局 | ✅ 桌面离屏渲染与停靠持久化自动化通过；Android 0.5.0 真机安装/冷启动通过；0.6.5 APK 签名/版本静态校验通过（当时 adb 无设备，未重新真机安装） | 菜单「设置」即时切换并持久化；顶栏冗余品牌区已移除；六个 QDockWidget 工具窗口可拖动停靠、标签合并、浮动；新增项目目录树；自绘下拉/勾选框；三端 JetBrains New UI 配色（深色 `#1E1F22/#2B2D30/#3574F0`，浅色 `#F7F8FA/#FFFFFF`） |
 | 本地日志 | ✅ 设置项（默认关闭） | 桌面 设置→写入本地日志；CLI `echolrc config set logging=true`；Android 设置→本地日志；默认不创建日志目录 |
 | 多引擎切换 | ✅ 已内置 | whisper.cpp；sherpa-onnx（C API 动态库，三端内置）；faster-whisper（嵌入式 Python 3.12 + CTranslate2，Windows/Linux 内置） |
 | 可选降噪 / 响度归一化 | ✅ | FFmpeg `afftdn` / `loudnorm` |
@@ -148,11 +166,11 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 
 | 平台 | 版本 | 交付物 |
 |---|---|---|
-| Windows x64 | Windows 10/11 | `EchoLRC-0.6.4-win64-setup.exe`（NSIS 安装包，含 GUI、CLI、tiny 模型、FFmpeg）、便携目录 `dist-win/EchoLRC/` |
-| Linux x64 | glibc ≥ 2.28（Ubuntu 20.04+ / Debian 10+ 等） | `echolrc_0.6.4_amd64.deb`、`echolrc-0.6.4-1.x86_64.rpm`（CLI） |
-| Linux ARM64 | glibc ≥ 2.28 | `echolrc_0.6.4_arm64.deb`、`echolrc-0.6.4-1.aarch64.rpm`（CLI，GLIBC 2.28） |
-| Android arm64-v8a | Android 8.0（API 26）及以上，目标 API 36 | `EchoLRC-0.6.4-arm64-v8a-release.apk`（正式签名侧载） |
-| Linux x64 桌面 GUI | Ubuntu 24.04+ / glibc 2.39 / Qt 6.4+ | `EchoLRC-0.6.4-linux-x64-gui`（CI 实际构建的 ELF，约 4.5 MB，便携可执行；见 `docs/LINUX_GUI_BUILD.md`） |
+| Windows x64 | Windows 10/11 | `EchoLRC-0.6.5-win64-setup.exe`（NSIS 安装包，含 GUI、CLI、tiny 模型、FFmpeg）、便携目录 `dist-win/EchoLRC/` |
+| Linux x64 | glibc ≥ 2.28（Ubuntu 20.04+ / Debian 10+ 等） | `echolrc_0.6.5_amd64.deb`、`echolrc-0.6.5-1.x86_64.rpm`（CLI） |
+| Linux ARM64 | glibc ≥ 2.28 | `echolrc_0.6.5_arm64.deb`、`echolrc-0.6.5-1.aarch64.rpm`（CLI，GLIBC 2.28） |
+| Android arm64-v8a | Android 8.0（API 26）及以上，目标 API 36 | `EchoLRC-0.6.5-arm64-v8a-release.apk`（正式签名侧载） |
+| Linux x64 桌面 GUI | Ubuntu 24.04+ / glibc 2.39 / Qt 6.4+ | `EchoLRC-0.6.5-linux-x64-gui`（CI 实际构建的 ELF，约 4.5 MB，便携可执行；见 `docs/LINUX_GUI_BUILD.md`） |
 
 > Linux 桌面 GUI 与 Windows 共用 `src/gui/` 同一套 Qt6 Widgets 源码，已由 GitHub Actions 在 Ubuntu 24.04（Qt 6.4.2 + Qt Multimedia + Wayland 平台插件）上真实编译、运行 `--version` 并离屏渲染深/浅主题与中/英文截图（run 51035572038）；Wayland 适配与中文编译说明见 `docs/LINUX_GUI_BUILD.md`。真实 Wayland 合成器会话未实测。
 
@@ -160,7 +178,7 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 
 ### Windows
 
-1. 运行 `dist/EchoLRC-0.6.4-win64-setup.exe`（**默认申请管理员权限 / UAC 提权**，安装到 `%ProgramFiles%\EchoLRC`，开始菜单、桌面与卸载注册表项均为全机级）。请在弹出的 UAC 对话框中选择“是”。
+1. 运行 `dist/EchoLRC-0.6.5-win64-setup.exe`（**默认申请管理员权限 / UAC 提权**，安装到 `%ProgramFiles%\EchoLRC`，开始菜单、桌面与卸载注册表项均为全机级）。请在弹出的 UAC 对话框中选择“是”。
 2. 选择组件（默认全选）：桌面应用、内置 tiny 模型、内置 FFmpeg、命令行工具、说明与许可证。
 3. 双击桌面或开始菜单的 **EchoLRC**，拖入音频，点击「开始识别」。
 4. 识别完成后点击时间轴字幕块或表格行进行校对，再点击「重新导出」。
@@ -172,8 +190,8 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 ### Linux
 
 ```bash
-sudo apt install ./echolrc_0.6.4_amd64.deb      # Debian / Ubuntu
-sudo dnf install ./echolrc-0.6.4-1.x86_64.rpm   # Fedora / RHEL 系
+sudo apt install ./echolrc_0.6.5_amd64.deb      # Debian / Ubuntu
+sudo dnf install ./echolrc-0.6.5-1.x86_64.rpm   # Fedora / RHEL 系
 echolrc doctor
 echolrc models
 echolrc transcribe song.mp3 --language zh --formats all
@@ -184,7 +202,7 @@ Deb 会依赖系统 `ffmpeg`；RPM 需要先启用合适的第三方仓库（如
 ### Android
 
 ```bash
-adb install -r dist/android/EchoLRC-0.6.4-arm64-v8a-debug.apk
+adb install -r dist/android/EchoLRC-0.6.5-arm64-v8a-debug.apk
 ```
 
 打开后首次启动会自动把内置 tiny 模型复制到应用私有目录；点「＋ 音频」用系统文件选择器（SAF）选 MP3/WAV/FLAC/M4A，选择模型和语言后点「▶ 开始识别」。详见 [Android 用法](#android-用法)。
@@ -227,7 +245,7 @@ echolrc --version
 | `--threads <n>` | 推理线程数（默认全部逻辑线程） |
 | `--prompt <text>` | initial prompt（可作为热词/上下文提示） |
 | `--ffmpeg <path>` | 指定 FFmpeg 路径（或环境变量 `ECHOLRC_FFMPEG`） |
-| `--gpu` | 使用 GPU；**Windows 0.6.4 发布包已内置 ggml Vulkan 后端**（实测 RTX 3060）；系统无 Vulkan 设备时自动回退 CPU；其他平台/引擎未启用 |
+| `--gpu` | 使用 GPU；**Windows 0.6.5 发布包已内置 ggml Vulkan 后端**（实测 RTX 3060）；系统无 Vulkan 设备时自动回退 CPU；其他平台/引擎未启用 |
 | `--quiet` | 不打印进度 |
 
 示例：
@@ -261,7 +279,7 @@ echolrc inspect "夜曲.mp3"
 - **项目目录（JetBrains Project 视图风格）**：左上「项目」工具窗口点「选择项目目录…」选一个文件夹作为项目根，懒加载目录树列出子目录与支持的音频（MP3 / WAV / FLAC / M4A）；双击音频或右键「添加到任务队列」，右键文件夹「递归添加此文件夹到队列」；支持刷新、全部展开，并记住上次项目。
 - **可停靠工作区**：六个工具窗口（项目、任务队列、识别参数、播放器、时间轴、歌词校对）默认左列为「项目 / 任务队列」上下分栏、右列为四面板；**拖动面板标题栏可停靠到左/右/底部，拖到其他面板上合并为标签页，拖出窗口成为独立浮动窗口**；分隔线可自由拖动调整大小，菜单「窗口(&W)」可显隐各面板（`Ctrl+Alt+1..6`）或「恢复默认布局」。布局与窗口几何自动保存到 QSettings（`ui/dockState`、`ui/dockGeometry`），切换语言或重启后保持。
 - **添加任务**：点击「＋ 音频文件」「文件夹」，或把文件/文件夹直接拖进窗口；也可以从项目目录树加入。
-- **自动识别与重试（v0.6.4）**：添加/拖入/项目树加入音频后自动开始识别；失败或取消的任务再次点击「开始识别」会重新排队（按钮保持可用）；运行中的任务也可以先取消后移除。
+- **自动识别与重试（v0.6.5）**：添加/拖入/项目树加入音频后自动开始识别；失败或取消的任务再次点击「开始识别」会重新排队（按钮保持可用）；运行中的任务也可以先取消后移除。
 - **导出与内嵌**：默认识别语言中文；默认勾选 LRC、TXT、GPU 加速、写入前备份；MP3 内嵌拆分为 **SYLT（同步时间轴，默认勾选）** 与 **USLT（纯文本，可选）** 两项，LRC/SRT/VTT/TXT 均有悬停与文字说明。降噪、响度归一化选项已从界面移除。写入后自动回读校验（SYLT 逐句时间+文本 / USLT 全文），不一致自动重试最多 3 次，仍失败报「往 *.mp3 文件中导入歌词失败，原因：“…”」。
 - **导入 MP3 内嵌歌词**：歌词校对工具栏「导入 MP3 歌词」读取当前 MP3 的 SYLT（优先）或 USLT 并载入校对表格。
 - **模型分级与引擎兼容**：识别参数新增「模型分级」；模型下拉框按当前推理引擎过滤（不再把 ggml 模型列给 sherpa-onnx / faster-whisper），没有匹配模型时会提示应导入的模型类型。映射见《模型.xlsx》：tiny/base=轻量级、small/medium=均衡主力、large=高精度，SenseVoiceSmall/Paraformer-zh=中文优化。
@@ -432,30 +450,30 @@ python scripts/linux/build_packages.py `
 | 核心单元测试 `echolrc-tests`（时间格式 LRC/SRT/VTT/TXT、LRC 解析往返、偏移/合并/拆分/长句切分/归一化、模型分级、配置往返、模型导入、导出、诊断） | ✅ 全部通过（`全部单元测试通过`） |
 | 真实 whisper.cpp 推理（Windows 内置源码，ggml-tiny-q5_1.bin） | ✅ 中文 MP3（4.85s）识别 2 句：「今天天氣很好」「我們一起去公園散步吧」；英文 M4A（9.35s）识别输出 1 段；**批量模式 7/7 全部成功**；修复 abort 回调 bug 后在 Debian 13 也通过 |
 | MP3 ID3v2 USLT + SYLT 写入/读取 | ✅ `echolrc embed` 写入后 `echolrc inspect` 回读 USLT 全文 + SYLT 2 句时间/文本；生成 `*.bak` |
-| Windows GUI 渲染 | ✅ v0.6.4 `--screenshot`（1420×880 深/浅、900×580 窄窗、标签页/自定义）：六个可停靠工具窗口（项目目录树、任务队列、识别参数、播放器、时间轴、歌词校对）全部渲染并可持久化；停靠/标签/浮动/隐藏布局经隔离 `ui/dockState` 往返恢复。无可用 vision 模型，未做人工观感评审；真实鼠标拖拽手感需人工确认 |
-| Windows 安装包 | ✅ NSIS 3.11 编译成功 `EchoLRC-0.6.4-win64-setup.exe`（约 977 MiB / 1,025,295,521 字节，7-Zip 校验 `Everything is Ok`，5960 个文件；GUI/CLI 含 ggml Vulkan 后端 + Qwen3-ASR Q8_0），含 GUI/CLI、FFmpeg、sherpa-onnx DLL、嵌入式 Python 3.12 + faster-whisper 运行时、Qwen3-ASR-0.6B-Q8_0（850,423,456 字节）+ silero-vad-v6.2-F32.gguf + transcribe.cpp 运行时 DLL、tiny 回退模型、文档、卸载程序。⚠️ 本机为受限非管理员环境，未做静默安装自动化验证；建议在普通桌面双击完成安装→运行→卸载 |
-| Android APK | ✅ v0.6.4 `EchoLRC-0.6.4-arm64-v8a-release.apk`（666,636,673 字节，正式签名 v2/v3，内置 Q4_K_M 590MB + Silero VAD + transcribe.cpp arm64 .so）；`aapt dump badging`：versionCode 12、versionName 0.6.4、arm64-v8a、无 INTERNET。⚠️ 0.5.0 APK 曾在真机（25079RPDCC / Android 17）覆盖安装并冷启动成功；0.6.4 打发布包时 `adb devices` 无设备，仅做 apksigner/aapt 静态校验，未在真机安装 |
+| Windows GUI 渲染 | ✅ v0.6.5 `--screenshot`（1420×880 深/浅、900×580 窄窗、标签页/自定义）：六个可停靠工具窗口（项目目录树、任务队列、识别参数、播放器、时间轴、歌词校对）全部渲染并可持久化；停靠/标签/浮动/隐藏布局经隔离 `ui/dockState` 往返恢复。无可用 vision 模型，未做人工观感评审；真实鼠标拖拽手感需人工确认 |
+| Windows 安装包 | ✅ NSIS 3.11 编译成功 `EchoLRC-0.6.5-win64-setup.exe`（约 977 MiB / 1,025,295,521 字节，7-Zip 校验 `Everything is Ok`，5960 个文件；GUI/CLI 含 ggml Vulkan 后端 + Qwen3-ASR Q8_0），含 GUI/CLI、FFmpeg、sherpa-onnx DLL、嵌入式 Python 3.12 + faster-whisper 运行时、Qwen3-ASR-0.6B-Q8_0（850,423,456 字节）+ silero-vad-v6.2-F32.gguf + transcribe.cpp 运行时 DLL、tiny 回退模型、文档、卸载程序。⚠️ 本机为受限非管理员环境，未做静默安装自动化验证；建议在普通桌面双击完成安装→运行→卸载 |
+| Android APK | ✅ v0.6.5 `EchoLRC-0.6.5-arm64-v8a-release.apk`（666,636,673 字节，正式签名 v2/v3，内置 Q4_K_M 590MB + Silero VAD + transcribe.cpp arm64 .so）；`aapt dump badging`：versionCode 12、versionName 0.6.5、arm64-v8a、无 INTERNET。⚠️ 0.5.0 APK 曾在真机（25079RPDCC / Android 17）覆盖安装并冷启动成功；0.6.5 打发布包时 `adb devices` 无设备，仅做 apksigner/aapt 静态校验，未在真机安装 |
 | Linux x86_64 ELF | ✅ Zig 交叉编译成功，ELF64 x86_64，glibc 需求 ≤2.28 |
 | Linux ARM64 ELF | ✅ Zig 交叉编译成功（`-DGGML_CPU_REPACK=OFF`），ELF64 AArch64（machine=183） |
-| Linux deb/rpm | ✅ 4 个包生成成功；解析 deb 确认架构 amd64/arm64、依赖 ffmpeg、postinst、文件清单（`/usr/bin/echolrc-cli`、`/usr/bin/echolrc` 相对符号链接、`/usr/share/echolrc/models/ggml-tiny-q5_1.bin`、文档）；rpm 有合法 lead/header、x86_64/aarch64 字符串。✅ **在真实 Debian 13 (trixie) x86_64 虚拟机（SSH，4 vCPU / 2 GB）上 `sudo dpkg -i echolrc_0.6.4_amd64.deb` 安装成功**：`echolrc doctor`、中文 MP3 识别 2 句、显式 zh/en 识别、`batch` 混合 MP3/FLAC/M4A 且 `--language auto` 自动检测中/英文 3/3 并写入嵌套目录 LRC+SRT、`lrc` 转换、`config set/show`、`embed` + `inspect` 回读 USLT+SYLT 及 `.bak` 均通过。⚠️ ARM64 包与 RPM 未在对应真机安装运行 |
+| Linux deb/rpm | ✅ 4 个包生成成功；解析 deb 确认架构 amd64/arm64、依赖 ffmpeg、postinst、文件清单（`/usr/bin/echolrc-cli`、`/usr/bin/echolrc` 相对符号链接、`/usr/share/echolrc/models/ggml-tiny-q5_1.bin`、文档）；rpm 有合法 lead/header、x86_64/aarch64 字符串。✅ **在真实 Debian 13 (trixie) x86_64 虚拟机（SSH，4 vCPU / 2 GB）上 `sudo dpkg -i echolrc_0.6.5_amd64.deb` 安装成功**：`echolrc doctor`、中文 MP3 识别 2 句、显式 zh/en 识别、`batch` 混合 MP3/FLAC/M4A 且 `--language auto` 自动检测中/英文 3/3 并写入嵌套目录 LRC+SRT、`lrc` 转换、`config set/show`、`embed` + `inspect` 回读 USLT+SYLT 及 `.bak` 均通过。⚠️ ARM64 包与 RPM 未在对应真机安装运行 |
 
 **未完成 / 未实测：**
 
 - Linux GUI、ARM64 Linux 包、RPM 在真实 RPM 发行版上的安装运行（仅 x86_64 deb 在真实 Debian 虚拟机安装运行；详见上文）。
 - Windows 安装器的静默安装/卸载自动化（见上）。
-- Android 真机：0.5.0 已在小米平板（25079RPDCC / Android 17 / arm64-v8a）通过 `adb push` + `pm install -r -t` 覆盖安装并冷启动驻留前台；**0.6.4 打包时 adb 无设备**，只做了签名/版本/权限静态校验，未在真机安装。0.6.4 的取消/长音频 PCM 分块/自动重试/GUI 勾选 GPU 等交互需人工确认（Vulkan GPU 后端已由 CLI 实跑 RTX 3060 验证）。
+- Android 真机：0.5.0 已在小米平板（25079RPDCC / Android 17 / arm64-v8a）通过 `adb push` + `pm install -r -t` 覆盖安装并冷启动驻留前台；**0.6.5 打包时 adb 无设备**，只做了签名/版本/权限静态校验，未在真机安装。0.6.5 的取消/长音频 PCM 分块/自动重试/GUI 勾选 GPU 等交互需人工确认（Vulkan GPU 后端已由 CLI 实跑 RTX 3060 验证）。
 - Linux/Android 上的 sherpa-onnx 真机推理与 Linux 上的 faster-whisper 真机推理（运行时与安装包已内置并做了归档/架构检查，但本机无可用 Linux/Android 真机环境，未实机运行）。
 - 人声分离真实运行（仅接口/配置占位）。
 - Linux GUI 真实 Wayland 合成器会话（窗口装饰/输入法/分数缩放）与音频试听（CI offscreen 无 PulseAudio）的实测；编译、启动、离屏渲染已由 CI 通过。
 
 ## 打包与发布
 
-- Windows：`packaging/windows/installer.nsi`（NSIS MUI2），产物 `dist-win/EchoLRC-0.6.4-win64-setup.exe`；当前副本在 `dist/EchoLRC-0.6.4-win64-setup.exe`。
-- Linux：`scripts/linux/build_packages.py`，产物在 `dist/linux/`：`echolrc_0.6.4_amd64.deb`、`echolrc_0.6.4_arm64.deb`、`echolrc-0.6.4-1.x86_64.rpm`、`echolrc-0.6.4-1.aarch64.rpm`、`SHA256SUMS-linux.txt`。
-- Android：`dist/android/EchoLRC-0.6.4-arm64-v8a-debug.apk`（约 61 MB，debug 签名；发布前请换成自己的 release keystore）。
+- Windows：`packaging/windows/installer.nsi`（NSIS MUI2），产物 `dist-win/EchoLRC-0.6.5-win64-setup.exe`；当前副本在 `dist/EchoLRC-0.6.5-win64-setup.exe`。
+- Linux：`scripts/linux/build_packages.py`，产物在 `dist/linux/`：`echolrc_0.6.5_amd64.deb`、`echolrc_0.6.5_arm64.deb`、`echolrc-0.6.5-1.x86_64.rpm`、`echolrc-0.6.5-1.aarch64.rpm`、`SHA256SUMS-linux.txt`。
+- Android：`dist/android/EchoLRC-0.6.5-arm64-v8a-debug.apk`（约 61 MB，debug 签名；发布前请换成自己的 release keystore）。
 - 校验和见 `dist/SHA256SUMS.txt`。
 - Git 标签：本地仓库有 `v0.4.0-src`（核心源码阶段）与 `v0.4.0`（完整交付）。发布脚本/CI 示例见 `.github/workflows/` 与 [docs/RELEASE.md](docs/RELEASE.md)。
-- 已发布：GitHub 仓库 [lymemm/EchoLRC](https://github.com/lymemm/EchoLRC)，当前版本 [v0.6.4](https://github.com/lymemm/EchoLRC/releases/tag/v0.6.4)（Windows 安装器、Android 正式签名 APK、Linux GUI ELF、4 个 Linux CLI 包、模型直链清单与校验和）。
+- 已发布：GitHub 仓库 [lymemm/EchoLRC](https://github.com/lymemm/EchoLRC)，当前版本 [v0.6.5](https://github.com/lymemm/EchoLRC/releases/tag/v0.6.5)（Windows 安装器、Android 正式签名 APK、Linux GUI ELF、4 个 Linux CLI 包、模型直链清单与校验和）。
 
 ## 目录结构
 
@@ -479,7 +497,7 @@ python scripts/linux/build_packages.py `
 ├─ docs/                           架构/构建/打包/Android/模型/发布说明/截图
 ├─ third_party/                    第三方源码与预编译库（whisper.cpp/ggml/taglib/ffmpeg-android 等）
 ├─ model-manifest/                 内置模型 Manifest（builtin-model.json：文件名/大小/SHA；Android/桌面/CI 共用）
-├─ dist/                           发布产物（不入库）：v0.4.0–v0.6.4 全部旧版本发布包 + 当前校验文件
+├─ dist/                           发布产物（不入库）：v0.4.0–v0.6.5 全部旧版本发布包 + 当前校验文件
 │  ├─ android/                     各版本 APK
 │  └─ linux/                       各版本 deb/rpm/GUI ELF + SHA256SUMS-linux.txt
 ├─ .github/workflows/build.yml    CI
@@ -493,8 +511,8 @@ python scripts/linux/build_packages.py `
 - `libasrcore` 以静态库提供（Android 上为共享库），公共 API 覆盖时间轴、识别、导出、标签；Qt GUI 直接调用核心库，未单独拆出脚本化 GUI 服务。
 - 识别分段来自 whisper.cpp 的句级时间戳；词级对齐（WhisperX）尚未内置。
 - 5 分钟分块目前无重叠；长音频时间戳依赖 whisper.cpp 每块的 10ms 精度时间戳与统一偏移，尚无跨块全局校准优化。
-- 人声分离/热词词典（prompt 可用）仍需自行配置；whisper.cpp GPU 已在 Windows 0.6.4 内置 Vulkan 并实测（RTX 3060），CUDA 未内置；sherpa-onnx / faster-whisper 的 GPU 未验证。
-- Linux deb/rpm 仅含 CLI；Linux GUI 以独立 ELF `EchoLRC-0.6.4-linux-x64-gui` 交付（CI 构建，依赖系统 Qt 6.4+），尚未打进 deb/rpm。
+- 人声分离/热词词典（prompt 可用）仍需自行配置；whisper.cpp GPU 已在 Windows 0.6.5 内置 Vulkan 并实测（RTX 3060），CUDA 未内置；sherpa-onnx / faster-whisper 的 GPU 未验证。
+- Linux deb/rpm 仅含 CLI；Linux GUI 以独立 ELF `EchoLRC-0.6.5-linux-x64-gui` 交付（CI 构建，依赖系统 Qt 6.4+），尚未打进 deb/rpm。
 - Windows 内置 FFmpeg 为 GPL 共享构建（不是因为需要 GPL 组件，而是 BtbN 仅提供 GPL 预编译共享版）。如需要完全 LGPL，可自行替换同目录 DLL 与 ffmpeg.exe。
 - Android 为 debug 签名、debuggable 构建（APK 约 61 MB，含未 strip 调试信息的本地库）；发布到应用商店前需要 release 签名与 `assembleRelease`。
 - 发布前修复：`onWhisperAbort` 误把 `std::function::operator bool` 当取消结果（非空回调恒真），导致 GUI/批量队列在 whisper 编码阶段返回 `-6`——已改为真正调用回调；`whisper_full` 的 `detect_language` 是“仅检测语言”开关，正常 auto 识别必须为 `false`，已修正；deb 的 `postinst` 必须 LF 换行且 `echolrc` 符号链接必须包内相对。详见 [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md)。

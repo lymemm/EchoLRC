@@ -20,6 +20,25 @@ enum class TimestampSource {
 
 const char *timestampSourceName(TimestampSource source);
 
+// v0.6.5 时间基准：Token/采样位置统一使用 ASR 标准化时钟（16kHz 单声道 s16）。
+// 后续 Alignment / 人声分离等模块的输出也必须换算到这个时钟（或显式带 TimelineClock）。
+inline constexpr int kAsrTimelineSampleRate = 16000;
+
+// 时间基准描述：采样位置本身不携带采样率，统一由此结构或 kAsrTimelineSampleRate 给出。
+struct TimelineClock {
+    int sampleRate = kAsrTimelineSampleRate;
+    int64_t totalSamples = 0;
+};
+
+double samplesToSeconds(int64_t samples, const TimelineClock &clock);
+double samplesToSeconds(int64_t samples, int sampleRate = kAsrTimelineSampleRate);
+int64_t secondsToSamples(double seconds, const TimelineClock &clock);
+int64_t secondsToSamples(double seconds, int sampleRate = kAsrTimelineSampleRate);
+TimelineClock asrTimelineClock(int64_t totalSamples = 0);
+bool isValidTimelineClock(const TimelineClock &clock);
+// 把采样区间限制在 [0,totalSamples]（totalSamples<=0 时不限制上界），返回规范化后的闭区间；无效返回 false。
+bool clampSampleRange(int64_t *startSample, int64_t *endSample, const TimelineClock &clock);
+
 // 词/字级时间片（用于逐字、逐词歌词时间轴）；采样位置以 sampleRate 为基准。
 struct Token {
     std::string text;

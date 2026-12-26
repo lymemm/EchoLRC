@@ -296,8 +296,8 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
             if (tok.endSample >= 0) tok.endSample += offsetSamples;
         }
     }
-    if (options.maxSegmentChars > 0) allSegments = splitLongSegments(allSegments, static_cast<std::size_t>(options.maxSegmentChars));
-    normalizeSegments(allSegments, result.durationSeconds > 0 ? result.durationSeconds + std::max(0.0, options.offsetSeconds) : 0.0);
+    if (options.maxSegmentChars > 0) allSegments = TimelineEditor::splitLong(allSegments, static_cast<std::size_t>(options.maxSegmentChars));
+    TimelineEditor::normalize(allSegments, result.durationSeconds > 0 ? result.durationSeconds + std::max(0.0, options.offsetSeconds) : 0.0);
     // v0.6.4 P0 兼容填充：text 仍为规范字段；三态文本初值取引擎输出，后续编辑/规范化再分别更新。
     for (auto &seg : allSegments) {
         if (seg.texts.empty()) {

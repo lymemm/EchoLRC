@@ -1,3 +1,53 @@
+# EchoLRC v0.6.5 发布说明
+
+发布日期：2026-12-26 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.5）
+
+按《0.6.4提交检查与下一步动作》的 v0.6.5 里程碑：让 Native Token 真正贯穿识别、编辑、归一化与导出，修复时间轴单位混用与编辑丢 Token；同时完成两项立即工程修复（Android 复制事务 / CI release 门禁）。
+
+### 1. 统一时间基准（TimelineClock）
+
+- `include/echolrc/timeline_types.h` 新增：`kAsrTimelineSampleRate = 16000`、`TimelineClock { sampleRate, totalSamples }`、`samplesToSeconds/secondsToSamples` 重载、`asrTimelineClock()`、`isValidTimelineClock()`、`clampSampleRange()`。
+- 明确 `Token::startSample/endSample` 的基准：ASR 标准化 16kHz 单声道时钟；不是原始音频设备采样率。后续 Alignment/人声分离接入时必须使用同一时钟或有显式映射（留待阶段 4/5）。
+- `Segment` 旧秒级 `start/end` 仍保留为导出/UI 兼容字段，不一次性删除；通过转换工具换算，避免破坏 LRC/SRT/VTT/SYLT 回归。
+
+### 2. TimelineEditor + Token 一致性（timeline.cpp / timeline_editor.cpp）
+
+- 新增 `include/echolrc/timeline_editor.h` + `src/core/timeline_editor.cpp`（`TimelineEditor::shift / merge / split / splitByText / normalize / splitLong`），由 `echolrc.h` 聚合。
+- TaskQueue 的 shift/merge/split/normalize 调用、transcriber 的 splitLong/normalize、GUI 的 normalize 调用统一改走 TimelineEditor；旧自由函数保留兼容。
+- Token↔显示文本映射（忽略首尾空白）辅助：
+  - 合并：两组 token 顺序合并；三态文本同时拼接；Segment source=Manual，tokens 各自来源保留。
+  - 按文本/按 token 拆分：精确映射时按 token/码点边界切分；若边界落在 token 内部，按码点比例切分该 token 的采样区间并标 `Estimated`，其余未拆 token 保留 `Native`。`splitSegmentByText` 边界正好在 token 边界时用原生 token 时间作为新 split 时间；落在 token 内部时按采样插值，保持边界与 token 时间一致。
+  - 按时间 `splitSegment`：有精确 token 映射时优先选最近 token 边界；否则旧字符比例回退。
+  - 时间平移：Segment 与 token 采样位置一起平移（16k 样本），Segment/Token 来源=Manual。
+  - 归一化：Segment 边界修正后把 token 裁剪/夹紧到 Segment 的采样范围；被改动 token 标 `Estimated`；完全落在段外的 token 丢弃（对应段本身被截断/移除）。
+  - `splitLongSegments` 自动拆分：不再丢 token/三态文本/confidence；精确映射时切分 token（切在 token 内部标 Estimated），否则按时间归属，Part source=Estimated。
+  - 文本↔token 不再匹配（例如用户改文本）：原始 token 仍按时间归属保留（不静默丢），但不再声称与编辑文本精确对应（来源降为 Estimated / GUI 编辑降为 Unknown）。
+- GUI `segmentsFromTable()`：从当前任务原 Segment 继承 tokens/texts/confidence；文本相同仅时间改动→保留 Token 标 Manual；文本改动→保留 rawText、editedText=新文本、旧 token 来源 Unknown；无对应旧段落时三态初值=文本。
+- 新增测试：`testTimelineClock`、`testTokenEditConsistency`（覆盖 shift/merge/按文本/按时间/token 内部/长句自动拆分/编辑文本回退/归一化），并更新 shift 来源为 Manual 的断言、Qwen 构建下 missing.engine 的 build-aware 断言。
+
+### 3. Android 模型复制事务（ModelStore.java）
+
+- `copyAsset` 改为 `.part` 写入 → `flush` + `FileDescriptor.sync` → 校验 `.part` 的 size+SHA256（由 manifest expected）→ 旧文件 rename 为 `.bak` → `.part` rename 为目标 → 成功删 `.bak`；任何一步失败回滚旧文件、清临时文件。不再先删除唯一有效旧模型。
+- `ensureBuiltinModel`：先验证现有模型（size + SHA256）；损坏/截断时即使 `.builtin_qwen3_model_installed` marker 存在也重新复制修复；只有 `dest` 不存在且 marker 存在才表示用户主动删除、不自动重装。VAD 同理校验/修复。
+- 说明：hash 校验需每次读取模型；这是可靠性优先的权衡，后续可加“验证缓存(marker 记录 mtime/size/sha)”优化启动速度。
+
+### 4. Manifest CI 分级 + APK 内容校验
+
+- `scripts/check_builtin_manifest.py` 新增 `--apk <path>`：打开最终 APK，对 manifest 中 android 模型逐条检查 `assets/<assetPath>` 存在，流式计算字节数与 SHA-256 并对比。已实测对 `_android_build` 的 debug APK 校验：Qwen Q4、Silero VAD、tiny 全部通过（APK 内 `assets/builtin-model.json` 也确认存在）。
+- `.github/workflows/build.yml`：普通 PR/开发 CI 仍默认（缺失 tracked=false 本地大模型 SKIP）；`GITHUB_REF_TYPE == tag` 时执行 `--require-all`（正式发布候选必须齐全且 SHA 正确）。CI 不代替最终 APK/安装包检查，`--apk` 可在发布流水线对产物调用。
+- 仍未实现：C++ ModelRegistry（阶段 3）、完整多文件 Manifest Schema v2、Android SAF 多文件导入/升级回滚等。
+
+### 5. 验证记录
+
+- **MinGW Vulkan+Qwen `echolrc-tests.exe`：全部单元测试通过**（在 `_vkbuild_out` 运行，含真实 whisper tiny token 测试；先出现过 2 个旧断言，其中 shift 来源已更新为 Manual，Qwen build 默认引擎期望按 `hasQwen3AsrSupport()` 分支）。
+- 新测试验证：token 在 merge 后保留、split 在 token 边界按原生时间、split 在 token 内部按比例 Estimated、shift 更新采样、normalize 夹紧 token、splitLong 不丢 token/三态文本、编辑文本 fallback 不丢 token 且标 Estimated。
+- 说明：本轮未重新打正式 Windows 安装包/Android release APK/Linux 包，也未创建 v0.6.5 GitHub Release 资产；代码与文档按版本号 0.6.5（app.rc/app.res、Android versionCode 14 等）更新。
+- 后续：v0.6.6 ModelRegistry/Manifest v2、v0.6.7 ChunkScheduler/EngineSession/断点续识、v0.6.8 Alignment 实际模型、v0.7.0 六款 ASR、v0.7.1 歌词增强，详见 DEVELOPMENT_ROADMAP.md。
+
+---
+
 # EchoLRC v0.6.4 发布说明
 
 发布日期：2026-12-26 · 许可：GPL-3.0-or-later
