@@ -1,6 +1,6 @@
 ﻿# EchoLRC v0.6.6 Phase 1 — ModelRegistry 分阶段开发任务与测试计划
 
-> 状态：**Phase 1 已审查；Phase 2（Domain Model & SQLite Repository）已实现，Phase 3+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.5.3`（按审查要求本阶段不升版本、不打包）。
+> 状态：**Phase 1 已审查；Phase 2 已冻结；Phase 3（ModelFileStore / ObjectStore / SHA-256 / journal recovery / GC）已实现；Phase 4+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.5.3`（按审查要求本阶段不升版本、不打包）。
 > 依据《0.6.6详细开发方案》十二/十三/十五/十六节。配套：`MODEL_REGISTRY_ARCHITECTURE.md`、`MODEL_REGISTRY_DATABASE.md`、`MODEL_REGISTRY_MIGRATION.md`。
 
 ## 1. Phase 1 交付物对照（10/10）
@@ -54,7 +54,7 @@
 
 **验收**：见 §3 Phase 2。**不实现**：FileStore、Lease、UI、Inspector。
 
-### Phase 3 — 统一 ModelFileStore（平台适配 + 事务/恢复）
+### Phase 3 — 统一 ModelFileStore（核心已实现，实际范围见 §13；以下原计划保留）
 
 - [ ] 3.1 `include/echolrc/model/file_store.h`：`importFile/removeFile/exists/resolve/verify`（或与方案对应的 typed result 版本）；单文件 object store；安全路径/目录创建；`importFile` 接收 source path + descriptor；不依赖 Registry 状态。
 - [ ] 3.2 桌面 adapter：`src/platform/windows/model_file_store.cpp`、`src/platform/linux/model_file_store.cpp`：staging 分块 hash、flush/fsync（Win `FlushFileBuffers`/Linux fsync）、原子 rename/no-replace、同 SHA 去重、`quarantine/backups`；复用 `file_transaction.h` 的 staging/publish 思路，补足缺的能力。
@@ -290,3 +290,39 @@ Android: JVM Transaction tests（保留）+ JNI build
 - 测试：clean v1 snapshot == currentModelRegistrySchemaSnapshot()；四类篡改 variant 先直接断言 snapshot != expected（Snapshot 不一致测试），再断言 open()/restoreFromBackup() 拒绝且 live 不变。
 - 文档同步：DATABASE 旧“六表必需列+trigger 存在性检查”恢复流程句子改为完整 canonical snapshot 校验；测试总数 256 checks。
 - 版本仍 0.6.5.3，Phase 3 未开始。
+
+## 13. Phase 3 实现记录（ModelFileStore / ObjectStore / SHA-256 / Recovery / GC）
+
+**已实现（C++ core，Windows/Linux/Android NDK 编译接入）**
+
+- `include/echolrc/model/sha256.h` + `src/core/model/sha256.cpp`：流式 FIPS 180-4 SHA-256；标准向量（空串、`abc`、1,000,000×`a`、分段 update）测试通过。
+- `include/echolrc/model/model_file_store.h`：`IModelFileStore`、`LocalModelFileStore`、`ModelFileService`、`ModelFileStoreFaults`、`StagedModelFile`、`ModelLeaseProbe`。
+- `LocalModelFileStore` / ObjectStore：`staging/<op>.part` 流式写+边写算 SHA-256+fsync；内容地址 `objects/sha256/<ab>/<sha>`；已有有效对象去重复用；`detail::publishFile(..., overwrite=false)` no-replace 原子发布（Windows/Linux）；文件 fsync + POSIX 目录 fsync（Windows 说明差异）；拒绝 symlink 源/目标、目录源、非法 operationId、绝对路径/rooted path/`..` 路径穿越；quarantine/restore/purge/list；`objectExists` 实际校验 size+SHA-256。
+- `ModelFileService::importFile`：IMPORT_STARTED → staging → FILE_STAGED → object commit → FILE_COMMITTED → 单 SQLite 事务 `commitImportOperation`（descriptor + READY instance + op=DB_COMMITTED）。descriptor 的 expected sha/size 与真实值不符 → 失败、清理 staging、op=FAILED，不产生 instance/object。
+- `deleteInstance`：leaseProbe 门禁 → pending op 检查 → 共享 object 时只移除本 DB 引用（其他实例/物理文件不动）→ 最后 imported 引用：DELETE_STARTED → object→quarantine → FILE_QUARANTINED → 单 SQLite 事务 `finishDeleteOperation` 删除 instance + op=DB_DELETED；DB 失败则尝试 restore quarantine 回 object。
+- `recoverPendingOperations`：IMPORT_STARTED（含 stage:after-write 的确定性 staging 残留清理）→ FAILED；FILE_STAGED 可继续 commit object/去重后→FILE_COMMITTED→DB commit；FILE_COMMITTED 校验 object 后恢复 DB commit；DELETE_STARTED（含 object 已进 quarantine 但 journal 未更新的崩溃窗口：识别确定性 quarantine 目标→FILE_QUARANTINED→完成 DB delete）；FILE_QUARANTINED 完成数据库删除。
+- `collectGarbage`：仅对 **无 instance 引用 + 无未完成 operation(object_sha/quarantine) + leaseProbe 非活动** 的 objects 做 quarantine；quarantine 中无 pending 引用/lease 才 purge；共享/引用中对象永不删除。
+- `reconcileInstances`：外部删文件/篡改后把 imported READY 降为 MISSING/CORRUPTED（`isModelUsableForInference` 为 false），可再次检测恢复。
+- Repository 新增 `commitImportOperation` / `finishDeleteOperation` 单事务协调入口。
+
+**测试（`tests/model_registry/model_file_store_tests.cpp`，147 checks）**
+
+- SHA-256 标准向量；内容寻址导入、两个不同 descriptor 共享同 SHA 对象（仅一个物理对象）；共享引用删除 A 不动文件/B 仍 READY；最后引用删除→quarantine→GC purge。
+- leaseProbe 阻止在用实例删除；orphan GC 在 leaseProbe=true 时保留、释放后回收。
+- expected SHA/size 不符拒绝（无 instance/object）；两个线程并发导入相同 SHA 两 descriptor → 两实例 READY、一 object、无损坏、staging 空。
+- 外部删除共享 object → `reconcileInstances` 将两个实例 Ready→Missing 且不可推理。
+- 路径安全：非法 sha、`../escape`、rooted `/absolute`、非法 operationId、目录作为源、目录穿越 purge 拒绝。
+- 故障注入恢复：import:after-start、stage:after-write、import:before-object-commit、import:after-file-commit、delete:after-start、delete:after-quarantine（FILE_QUARANTINED 后重开完成 DB 删除）、quarantine:after-move（journal 未更新时从确定性 quarantine 目标恢复完成删除）；GC 在前述 pending 状态不误删。
+
+**边界（如实声明，未做）**
+
+- Android：现有 Java `ModelFileTransaction` 与 SAF/ContentResolver 流程**未改**；新增 C++ 文件存储代码已通过 NDK r27（arm64-v8a）编译进 libasrcore/JNI。尚未实现新的 Android JNI/Java 文件存储 adapter，也没有 Android arm64 真机运行 Phase3 C++ 文件存储测试；SAF URI 仍走旧 Java 流程，Phase4/6 接入时需适配。
+- 实际 `ModelLease` 仅定义 `ModelLeaseProbe` 门禁 hook 并由测试注入；RAII 引用计数租约在 Phase4 实现。
+- 旧模型库批量迁移、旧目录型模型（sherpa/faster-whisper）对象化、Inspector/格式识别、Resolver/UI 均未在 Phase3 实现；`model_operations` 旧 FAILED 记录永久保留（terminal 不可变）。
+- `reconcileInstances` 目前全量 SHA（未接验证缓存）；后续 Phase4 可接 `.verified`/缓存避免每次启动全量 hash。
+
+**验证（本机，提交后 CI 再核验）**
+
+- MinGW/Vulkan+Qwen：`echolrc-model-file-store-tests` 147 checks passed；`ctest` 4/4 passed（echolrc_unit / echolrc_model_registry / echolrc_model_file_store / echolrc_cli_smoke）。
+- MSVC、Android NDK、GitHub Actions：见提交 CI。
+- 版本仍 0.6.5.3；未重写 ASR/Resolver/UI/旧扫描调用链。

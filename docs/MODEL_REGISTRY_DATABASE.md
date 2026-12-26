@@ -70,7 +70,7 @@ PRAGMA busy_timeout = 5000;
 4. `PRAGMA index_list` 与每个索引的 `PRAGMA index_info` 所有行（含 autoindex）。
 5. 将所有结构行排序/拼接为 snapshot，以 FNV-1a 64 得到诊断指纹 `fnv1a64:<16hex>:len:<len>`。**校验是完整 canonical snapshot 逐字节相等，不是只比较弱 hash**；指纹仅用于错误报告/审计 ID。
 
-当前内建 schema v1 的实际指纹（MinGW 3.55.0 验证）：`fnv1a64:4e779c9cdb75a1aa:len:10186`。`SqliteModelRepository::open()` 与 `integrityCheck()` 都要求数据库 `validateSqliteRegistrySchema` 通过，不只是 `migrate` 之后的 user_version。`restoreFromBackup()` 在临时库上要求完整 fingerprint 等于 `currentModelRegistrySchemaFingerprint()`；缺 FK、缺 CHECK、弱化 trigger、缺索引、额外未知表/列/对象等都会拒绝且 live 原库不变。`schemaFingerprint()` 暴露实际数据库的指纹供诊断。
+当前内建 schema v1 的实际指纹（MinGW 3.55.0 验证）：`fnv1a64:4e779c9cdb75a1aa:len:10186`。`SqliteModelRepository::open()` 与 `integrityCheck()` 都要求数据库 `validateSqliteRegistrySchema` 通过，不只是 `migrate` 之后的 user_version。`restoreFromBackup()` 在临时库上要求完整 canonical Snapshot 与 `currentModelRegistrySchemaSnapshot()` 逐字节相等；Fingerprint 仅用于诊断。缺 FK、缺 CHECK、弱化 trigger、缺索引、额外未知表/列/对象等都会拒绝且 live 原库不变。`schemaFingerprint()` 暴露实际诊断 ID。
 
 ## 3. Schema v1（初始迁移 `user_version = 1`）
 

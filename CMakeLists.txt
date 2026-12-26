@@ -89,6 +89,9 @@ set(ASRCORE_SOURCES
   src/core/model/model_domain.cpp
   src/core/model/sqlite_migrations.cpp
   src/core/model/sqlite_model_repository.cpp
+  src/core/model/sha256.cpp
+  src/core/model/model_file_store.cpp
+  src/core/model/model_file_service.cpp
   third_party/sqlite/sqlite3.c
   src/core/log.cpp
   third_party/miniz/miniz.c
@@ -178,6 +181,10 @@ if(ECHOLRC_BUILD_TESTS AND NOT ANDROID)
   target_include_directories(echolrc-model-registry-tests PRIVATE ${ECHOLRC_THIRD_PARTY}/sqlite)
   add_test(NAME echolrc_model_registry COMMAND echolrc-model-registry-tests)
   set_tests_properties(echolrc_model_registry PROPERTIES TIMEOUT 60)
+  add_executable(echolrc-model-file-store-tests tests/model_registry/model_file_store_tests.cpp)
+  target_link_libraries(echolrc-model-file-store-tests PRIVATE asrservice asrcore)
+  add_test(NAME echolrc_model_file_store COMMAND echolrc-model-file-store-tests)
+  set_tests_properties(echolrc_model_file_store PROPERTIES TIMEOUT 120)
   if(ECHOLRC_BUILD_CLI AND ECHOLRC_WITH_WHISPER)
     find_program(ECHOLRC_TEST_FFMPEG ffmpeg)
     if(ECHOLRC_TEST_FFMPEG)

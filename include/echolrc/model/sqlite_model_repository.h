@@ -114,6 +114,11 @@ public:
     Result<void> updateOperation(const ModelOperation &operation);
     Result<void> eraseOperation(int64_t opId);
 
+    // Phase 3: 单 SQLite 事务把已验证的 import 变为 READY 实例并置 operation=DB_COMMITTED。
+    Result<void> commitImportOperation(const ModelDescriptor &descriptor, const ModelInstance &instance, int64_t opId);
+    // Phase 3: 单 SQLite 事务删除 instance 引用并置 operation=DB_DELETED（quarantine 完成后/共享引用删除）。
+    Result<void> finishDeleteOperation(int64_t opId, const std::string &instanceId);
+
     // preferences / default model
     Result<void> setPreference(ModelType modelType, const std::string &instanceId, int64_t updatedAt = 0);
     Result<std::optional<ModelPreference>> getPreference(ModelType modelType) const;

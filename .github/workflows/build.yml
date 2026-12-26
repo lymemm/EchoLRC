@@ -41,7 +41,7 @@ jobs:
       - name: 配置 Linux CLI + GUI
         run: cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DECHOLRC_BUILD_GUI=ON -DECHOLRC_BUILD_TESTS=ON
       - name: 编译 Linux CLI、GUI 与测试（含 Qt6 Widgets/Multimedia 与 Wayland 平台插件依赖）
-        run: cmake --build build-linux --target echolrc-cli echolrc-gui echolrc-tests echolrc-model-registry-tests -j"$(nproc)"
+        run: cmake --build build-linux --target echolrc-cli echolrc-gui echolrc-tests echolrc-model-registry-tests echolrc-model-file-store-tests -j"$(nproc)"
       - name: 单元测试
         run: ctest --test-dir build-linux --output-on-failure
       - name: Linux GUI 离屏冒烟（Xvfb xcb；检查 ELF 依赖与 --version/--screenshot）
@@ -81,7 +81,7 @@ jobs:
             '@echo off'
             ('call "' + $vcvars + '" || exit /b 1')
             'cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DECHOLRC_BUILD_GUI=OFF -DECHOLRC_BUILD_TESTS=ON || exit /b 1'
-            'cmake --build build-win --target echolrc-cli echolrc-tests echolrc-model-registry-tests -j 8 || exit /b 1'
+            'cmake --build build-win --target echolrc-cli echolrc-tests echolrc-model-registry-tests echolrc-model-file-store-tests -j 8 || exit /b 1'
             'ctest --test-dir build-win --output-on-failure || exit /b 1'
           )
           Set-Content -Path $bat -Value $batLines -Encoding ASCII

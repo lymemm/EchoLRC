@@ -790,6 +790,71 @@ Result<void> SqliteModelRepository::erasePreference(ModelType modelType) {
     return eraseWhere(db_, "DELETE FROM model_preferences WHERE model_type=?", modelTypeName(modelType), "model preference");
 }
 
+Result<void> SqliteModelRepository::commitImportOperation(const ModelDescriptor &descriptor, const ModelInstance &instance, int64_t opId) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (opId <= 0) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "operation id must be > 0");
+    const Result<void> dv = validateModelDescriptor(descriptor);
+    if (!dv.ok) return dv;
+    const Result<void> iv = validateModelInstance(instance);
+    if (!iv.ok) return iv;
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) return dbError(db_, "begin commitImportOperation");
+    auto rollback = [&](const ModelError &err) {
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        return Result<void>::failure(err.code, err.message);
+    };
+    const Result<void> saved = saveDescriptor(descriptor);
+    if (!saved.ok) return rollback(saved.error);
+    const Result<void> inserted = insertInstance(instance);
+    if (!inserted.ok) return rollback(inserted.error);
+    const Result<std::optional<ModelOperation>> opGot = getOperation(opId);
+    if (!opGot.ok) return rollback(opGot.error);
+    if (!opGot.value) return rollback(ModelError{ModelErrorCode::NotFound, "model operation not found: " + std::to_string(opId)});
+    ModelOperation op = *opGot.value;
+    op.stage = "DB_COMMITTED";
+    op.updatedAt = nowMs();
+    op.errorMessage.clear();
+    const Result<void> updated = updateOperation(op);
+    if (!updated.ok) return rollback(updated.error);
+    if (sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        const std::string err = sqlite3_errmsg(db_);
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "commitImportOperation COMMIT failed: " + err);
+    }
+    return Result<void>::success();
+}
+
+Result<void> SqliteModelRepository::finishDeleteOperation(int64_t opId, const std::string &instanceId) {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    if (opId <= 0 || instanceId.empty()) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "finishDelete requires opId>0 and instanceId");
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) != SQLITE_OK) return dbError(db_, "begin finishDeleteOperation");
+    auto rollback = [&](const ModelError &err) {
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        return Result<void>::failure(err.code, err.message);
+    };
+    const Result<std::optional<ModelOperation>> opGot = getOperation(opId);
+    if (!opGot.ok) return rollback(opGot.error);
+    if (!opGot.value) return rollback(ModelError{ModelErrorCode::NotFound, "model operation not found: " + std::to_string(opId)});
+    ModelOperation op = *opGot.value;
+    if (op.instanceId != instanceId) return rollback(ModelError{ModelErrorCode::InvalidMetadata, "operation instance does not match delete target"});
+    const Result<std::optional<ModelInstance>> existing = getInstance(instanceId);
+    if (!existing.ok) return rollback(existing.error);
+    if (existing.value) {
+        const Result<void> erased = eraseInstance(instanceId);
+        if (!erased.ok) return rollback(erased.error);
+    }
+    op.stage = "DB_DELETED";
+    op.updatedAt = nowMs();
+    op.errorMessage.clear();
+    const Result<void> updated = updateOperation(op);
+    if (!updated.ok) return rollback(updated.error);
+    if (sqlite3_exec(db_, "COMMIT", nullptr, nullptr, nullptr) != SQLITE_OK) {
+        const std::string err = sqlite3_errmsg(db_);
+        sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "finishDeleteOperation COMMIT failed: " + err);
+    }
+    return Result<void>::success();
+}
+
 Result<void> SqliteModelRepository::backupTo(const std::string &destinationPath) const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (destinationPath.empty() || destinationPath == databasePath_) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "invalid backup destination");

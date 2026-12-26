@@ -1,6 +1,6 @@
 # EchoLRC v0.6.6 Phase 1 — 模型管理审计与目标架构
 
-> 状态：**Phase 1 已审查；Phase 2 已实现 Domain Model & SQLite Repository（按审查修订了状态模型/对象 GC/Android 边界）**。基线 `main` `9bec5bd`，运行时 `kVersion = 0.6.5.3`（按审查要求尚未升版本）。Phase 1 审计时的“未实现”结论描述的是 `9bec5bd` 基线；本轮 Phase 2 已新增 `include/echolrc/model/`、`src/core/model/`、`third_party/sqlite/` 与 162-check 测试。Phase 3+（FileStore/迁移/Lease/Resolver/UI）仍未实现，本文件相应部分为设计。
+> 状态：**Phase 1 已审查；Phase 2 已冻结；Phase 3 已实现 LocalModelFileStore / ObjectStore / SHA-256 / import-delete journal recovery / GC（见 IMPLEMENTATION_PLAN §13）**。基线 `main` `9bec5bd`，运行时 `kVersion = 0.6.5.3`（按审查要求尚未升版本）。Phase 1 审计时的“未实现”结论描述的是 `9bec5bd` 基线；本轮 Phase 2 已新增 `include/echolrc/model/`、`src/core/model/`、`third_party/sqlite/` 与 162-check 测试。Phase 4+（ModelLease/Resolver/UI）仍未实现，本文件相应部分为设计；Phase 3 实际实现范围见 IMPLEMENTATION_PLAN §13。
 > 依据：《0.6.6详细开发方案》十六节 Phase 1、`docs/MODEL_MANIFEST.md`、`docs/DEVELOPMENT_ROADMAP.md` 与当前源码。
 > 状态图例：**已实现 / 部分实现 / 未实现 / 仅文档声明 / 未经测试**。代码引用格式为 `路径:行号`，行号对应基线 `9bec5bd`。
 
