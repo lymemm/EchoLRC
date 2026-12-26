@@ -60,6 +60,18 @@ PRAGMA busy_timeout = 5000;
 - **在线备份/恢复（审查后加强，Phase 2 已实现并测试）**：用 `sqlite3_backup_init/step(-1)/finish`（不是直接复制正在写的文件）；备份完成后对目标做 `PRAGMA integrity_check` + `PRAGMA foreign_key_check`。`restoreFromBackup` **不直接覆盖 live**：① 打开备份并验证 integrity；② 把备份恢复到同目录的唯一临时 DB；③ 在临时 DB 设置 PRAGMA、运行同一个 migration runner（允许 0→1，拒绝 `user_version>CURRENT`）、校验 `user_version == CURRENT` + `validateRegistrySchema`（六表必需列、两条终态 trigger）；④ 通过后才用 SQLite backup API 生成 live 的 `pre-release safety snapshot`；⑤ 以已验证临时库替换 live；⑥ 最终重新校验 PRAGMA/version/integrity/schema，任何失败或注入错误均从 safety snapshot 回滚到原库。非 SQLite、Schema 不兼容（例如 `user_version=1` 但缺表/错表）、版本过高都只在临时库失败，live 原库保持不变。`backupTo/restoreFromBackup` 由真实文件 DB 测试覆盖（含高版本/错 Schema/故障注入回滚）；应用级迁移前自动备份尚未自动接线。
 - **编译证据**（本机，Phase 2）：MinGW asrcore + tests 构建通过；NDK r27 arm64-v8a `libasrcore.so`/`libecholrc_jni.so` 构建通过（41,444,704-byte libasrcore，含 `SqliteModelRepository` 与 sqlite3 符号）；CI Linux/Windows ctest 与 Android JNI 构建在提交后核验。
 
+### 2.3 Schema Fingerprint（v0.6.6 Phase 2 修复2，已实现）
+
+不能只检查“六张表存在 + 必需列存在 + 两条二同名 trigger 存在”。SQLite 的实际结构约束必须完整一致。`sqliteRegistrySchemaFingerprint(db)`（`src/core/model/sqlite_migrations.cpp`）生成如下 canonical snapshot 再取其稳定指纹：
+
+1. `sqlite_master` 所有非内部对象（table / 显式 index / trigger）的 `type,name,tbl_name,sql`；`sql` 以空白规范化后完整保留（表定义中的列类型、NOT NULL、DEFAULT、CHECK、UNIQUE、外键 `REFERENCES ... ON DELETE ...`，显式索引定义，trigger 的完整 `BEFORE ...` 与 `RAISE` 定义）。
+2. 每张表 `PRAGMA table_xinfo`（cid/name/type/notnull/default/pk/hidden）结构化行。
+3. `PRAGMA foreign_key_list` 所有行。
+4. `PRAGMA index_list` 与每个索引的 `PRAGMA index_info` 所有行（含 autoindex）。
+5. 将所有结构行排序/拼接为 snapshot，以 FNV-1a 64 得到诊断指纹 `fnv1a64:<16hex>:len:<len>`。**校验是完整 canonical snapshot 逐字节相等，不是只比较弱 hash**；指纹仅用于错误报告/审计 ID。
+
+当前内建 schema v1 的实际指纹（MinGW 3.55.0 验证）：`fnv1a64:4e779c9cdb75a1aa:len:10186`。`SqliteModelRepository::open()` 与 `integrityCheck()` 都要求数据库 `validateSqliteRegistrySchema` 通过，不只是 `migrate` 之后的 user_version。`restoreFromBackup()` 在临时库上要求完整 fingerprint 等于 `currentModelRegistrySchemaFingerprint()`；缺 FK、缺 CHECK、弱化 trigger、缺索引、额外未知表/列/对象等都会拒绝且 live 原库不变。`schemaFingerprint()` 暴露实际数据库的指纹供诊断。
+
 ## 3. Schema v1（初始迁移 `user_version = 1`）
 
 > 设计在方案 4.1 四张核心表基础上，增加两类必要运行表：`model_operations`（跨文件/DB 事务恢复日志，方案 §5.3 明确要求）与 `model_preferences`（默认模型设置，方案 §8.2；存于权威 DB 而不是 UI/Config）。另为 `model_instances` 增加 `origin/error_message/updated_at` 等最小辅助列，均为 v1 初始 schema，不是额外 migration。

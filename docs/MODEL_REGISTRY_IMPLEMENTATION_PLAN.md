@@ -45,10 +45,10 @@
 - [x] 2.2 **vendored SQLite 3.55.0 amalgamation**：`third_party/sqlite/{sqlite3.c,h,sqlite3ext.h}`；加入 `ASRCORE_SOURCES`，include `${ECHOLRC_THIRD_PARTY}/sqlite`；CMake 定义 `SQLITE_THREADSAFE=1`、`SQLITE_DEFAULT_FOREIGN_KEYS=1`、`SQLITE_OMIT_LOAD_EXTENSION=1`、`SQLITE_OMIT_DEPRECATED=1`、`SQLITE_DQS=0`、`SQLITE_USE_URI=0`。三平台同一份源码。
 - [x] 2.3 `SqliteModelRepository`：`src/core/model/sqlite_model_repository.cpp`，`SqliteModelRepository::open` 真实文件 DB（UTF-8 路径），PRAGMA `foreign_keys=ON`/`journal_mode=WAL`/`synchronous=FULL`/`busy_timeout=5000`；六表 CRUD（descriptors/instances/engine compatibility/meta/operations/preferences）、`integrityCheck`、`backupTo`/`restoreFromBackup`（SQLite backup API + integrity_check）。错误统一 `Result<T>`。
 - [x] 2.4 migration runner：`include/echolrc/model/sqlite_migrations.h` + `src/core/model/sqlite_migrations.cpp`；`SqliteMigration{version,sql}`，逐版本独立 `BEGIN IMMEDIATE`，执行 SQL+integrity/foreign_key_check+`PRAGMA user_version`，异常 ROLLBACK；列表连续从 1 开始；DB 版本高于 supported 返回 `INCOMPATIBLE_RUNTIME`。v1 含六表、索引、operations terminal trigger。
-- [x] 2.5 Repository 单元/集成测试 `tests/model_registry/model_registry_tests.cpp`：195 checks（domain validation、真实文件迁移创建/失败回滚/幂等/版本过新拒绝、CRUD、enabled/integrity 正交、FK RESTRICT / SET NULL、terminal op 不可改、重试新 op、backup/restore、坏备份不污染 live DB、关闭后重开持久化）。
+- [x] 2.5 Repository 单元/集成测试 `tests/model_registry/model_registry_tests.cpp`：246 checks（domain validation、真实文件迁移创建/失败回滚/幂等/版本过新拒绝、CRUD、enabled/integrity 正交、FK RESTRICT / SET NULL、terminal op 不可改、重试新 op、backup/restore、坏备份不污染 live DB、关闭后重开持久化）。
 - [x] 2.6 真实临时文件 SQLite 数据库（`test-tmp-registry-*/registry...db`）；**未用 :memory: 替代**；关闭/重开数据持久化测试；实际表完整性检查。
 - [x] 2.7 CMake 新目标 `echolrc-model-registry-tests` + `add_test(echolrc_model_registry)`；`ASRCORE_SOURCES` 新源/SQLite。Android NDK/JNI 构建接入同源（`android/app/src/main/jni/CMakeLists.txt` 会 add_subdirectory 根项目，`ASRCORE_SOURCES` 自动包含）。
-- [x] 2.8 本地构建证据：MinGW/Vulkan+Qwen 全目标构建成功；`echolrc-model-registry-tests` 195 checks passed；`ctest` 3/3 passed（echolrc_unit / echolrc_model_registry / echolrc_cli_smoke）；NDK r27 arm64-v8a `libasrcore.so`/`libecholrc_jni.so` 构建成功；CI 三平台待提交后核验。
+- [x] 2.8 本地构建证据：MinGW/Vulkan+Qwen 全目标构建成功；`echolrc-model-registry-tests` 246 checks passed；`ctest` 3/3 passed（echolrc_unit / echolrc_model_registry / echolrc_cli_smoke）；NDK r27 arm64-v8a `libasrcore.so`/`libecholrc_jni.so` 构建成功；CI 三平台待提交后核验。
 
 本阶段明确**未做**：ModelFileStore 文件搬迁/导入、ModelLease、ModelResolver、EngineRegistry、ModelRegistry UI、现有 ASR 改造、旧模型扫描删除、旧存储位置改变。审查指出的设计修订已同步到 ARCHITECTURE/DATABASE/MIGRATION 文档。
 
@@ -261,7 +261,7 @@ Android: JVM Transaction tests（保留）+ JNI build
 
 ## 9. Phase 2 验证记录（本次提交）
 
-- 新增测试：`ModelRegistry Phase 2 tests passed (195 checks)`（真实临时文件 SQLite）。
+- 新增测试：`ModelRegistry Phase 2 tests passed (246 checks)`（真实临时文件 SQLite）。
 - `ctest`（MinGW/Vulkan+Qwen `_vkbuild_out`）：3/3 通过（既有 `echolrc_unit`、`echolrc_cli_smoke` 保持通过）。
 - NDK r27 arm64-v8a 本地构建 `libasrcore.so`（41,444,704 bytes）/ `libecholrc_jni.so` 成功，`llvm-nm` 可见 `SqliteModelRepository` 符号与 SQLite 对象编译。
 - 运行时版本保持 `0.6.5.3`；未改 ASR 引擎/旧扫描/旧模型存储位置；未做安装包。
@@ -274,4 +274,12 @@ Android: JVM Transaction tests（保留）+ JNI build
 - `setPreference`：写入前 JOIN `model_instances→model_descriptors` 校验 `Preference.model_type == descriptor.model_type`；ASR 指向 VAD 实例返回 `InvalidMetadata`；不存在实例返回 NotFound。
 - `model_operations_terminal_immutable` 改为任何 UPDATE 都拒绝（不再只限 stage）；新增 `...terminal_delete_immutable` 禁止普通 DELETE 终态；`eraseOperation` 对终态返回 InvalidState；非终态可删；重试插入新 op 保留历史。
 - 统一 bind：新增 `Binder`（text/int/i64）对新增/修复方法的所有绑定检查，且原有显式检查逐项覆盖；所有绑定失败返回 DatabaseError；静态核查无未检查的 sqlite3_bind_*。
-- 测试总数 **195 checks**；CI 待提交后验证；运行版本仍 0.6.5.3，无 Phase3 代码。
+- 测试总数 **246 checks**；CI 待提交后验证；运行版本仍 0.6.5.3，无 Phase3 代码。
+
+## 11. Phase 2 修复2（Schema Fingerprint / 回滚失败验证）
+
+- 新增 `sqliteRegistrySchemaFingerprint()/currentModelRegistrySchemaFingerprint()/validateSqliteRegistrySchema()`（`sqlite_migrations.h/cpp`）：sqlite_master 完整 SQL + PRAGMA table_xinfo/foreign_key_list/index_list/index_info canonical snapshot；禁止只靠表名/列名通过。
+- `SqliteModelRepository::open()`、`integrityCheck()`、`restoreFromBackup()` 都要求完整指纹一致；新增 `schemaFingerprint()`。当前 v1 指纹 `fnv1a64:4e779c9cdb75a1aa:len:10186`。
+- 新增篡改 Schema 测试：六表/同名列/同名 trigger 但 ①删 model_instances→model_descriptors 外键 ②删 integrity READY CHECK ③把 trigger 弱化为 BEFORE UPDATE OF stage ④删显式索引；逐项 `open()` 拒绝、restore 拒绝（fingerprint mismatch）、live 原库 marker/数据不变。
+- 新增 `RestoreFaults.failDuringRollback=true` 测试：错误包含 `rollback FAILED` 与 `safety snapshot retained at`；保留的 `.pre-restore-*.bak` 快照 integrity_check==ok，且含替换前原库 marker（可恢复原库）；live 未被错误地声称为已恢复。
+- 测试总数 **246 checks**；MinGW/Windows MSVC/Android NDK 构建与 CI 待提交后核验；版本仍 0.6.5.3，Phase 3 仍未开始。

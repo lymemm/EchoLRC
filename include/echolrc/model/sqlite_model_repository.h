@@ -78,6 +78,8 @@ public:
     const std::string &databasePath() const { return databasePath_; }
     Result<int> schemaVersion() const;
     Result<void> integrityCheck() const;
+    // 完整 Schema 指纹（sqlite_master + PRAGMA 结构快照）与当前内建 v1 相同才返回成功。
+    Result<std::string> schemaFingerprint() const;
 
     // descriptors
     Result<void> saveDescriptor(const ModelDescriptor &descriptor);

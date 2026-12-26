@@ -4,8 +4,11 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
+#include <cstdio>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace echolrc {
@@ -154,6 +157,126 @@ CREATE TABLE model_preferences (
 );
 )SQL";
 
+std::string columnValueOrNull(sqlite3_stmt *stmt, int column) {
+    if (sqlite3_column_type(stmt, column) == SQLITE_NULL) return "<NULL>";
+    const unsigned char *text = sqlite3_column_text(stmt, column);
+    return text ? std::string(reinterpret_cast<const char *>(text)) : std::string();
+}
+
+std::string normalizeSchemaSql(const std::string &sql) {
+    std::string out;
+    bool pendingSpace = false;
+    for (unsigned char c : sql) {
+        if (std::isspace(c)) { pendingSpace = true; continue; }
+        if (pendingSpace && !out.empty()) out.push_back(' ');
+        pendingSpace = false;
+        out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::string quoteSqlIdentifier(const std::string &name) {
+    std::string out = "\"";
+    for (char c : name) { if (c == '"') out += "\"\""; else out.push_back(c); }
+    out += "\"";
+    return out;
+}
+
+bool collectPragmaLines(sqlite3 *db, const std::string &sql, std::vector<std::string> *lines, std::string *error) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
+        if (error) *error = sqlite3_errmsg(db);
+        return false;
+    }
+    const int columns = sqlite3_column_count(stmt);
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        std::string line;
+        for (int i = 0; i < columns; ++i) {
+            if (i) line.push_back('|');
+            line += columnValueOrNull(stmt, i);
+        }
+        lines->push_back(std::move(line));
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) { if (error) *error = sqlite3_errmsg(db); return false; }
+    return true;
+}
+
+std::string schemaFingerprintFromSnapshot(const std::string &snapshot) {
+    // FNV-1a 64 仅用于稳定的诊断 ID；真正的校验是对完整 canonical snapshot 做逐字节相等比较。
+    std::uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : snapshot) { h ^= c; h *= 1099511628211ULL; }
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "fnv1a64:%016llx:len:%zu", static_cast<unsigned long long>(h), snapshot.size());
+    return std::string(buf);
+}
+
+Result<std::string> buildSchemaSnapshot(sqlite3 *db) {
+    if (!db) return Result<std::string>::failure(ModelErrorCode::DatabaseError, "schema snapshot: null database");
+    std::string snapshot;
+    std::string err;
+
+    // 1) sqlite_master 的完整原始定义：表/显式索引/trigger 的 SQL（含 CHECK、FK、DEFAULT、UNIQUE、trigger 实现）。
+    sqlite3_stmt *stmt = nullptr;
+    const char *objectsSql = "SELECT type,name,tbl_name,sql FROM sqlite_master "
+                             "WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY type,name";
+    if (sqlite3_prepare_v2(db, objectsSql, -1, &stmt, nullptr) != SQLITE_OK)
+        return Result<std::string>::failure(ModelErrorCode::DatabaseError, sqlite3_errmsg(db));
+    int rc = SQLITE_OK;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        snapshot += "object|";
+        snapshot += columnText(stmt, 0) + "|" + columnText(stmt, 1) + "|" + columnText(stmt, 2) + "|";
+        snapshot += normalizeSchemaSql(columnText(stmt, 3)) + "\n";
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return Result<std::string>::failure(ModelErrorCode::DatabaseError, sqlite3_errmsg(db));
+
+    // 2) PRAGMA 结构化快照：列类型/约束/default/PK、外键、索引（含 autoindex）。
+    std::vector<std::string> tables;
+    if (sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type='table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY name", -1, &stmt, nullptr) != SQLITE_OK)
+        return Result<std::string>::failure(ModelErrorCode::DatabaseError, sqlite3_errmsg(db));
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) tables.push_back(columnText(stmt, 0));
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) return Result<std::string>::failure(ModelErrorCode::DatabaseError, sqlite3_errmsg(db));
+
+    for (const auto &table : tables) {
+        const std::string quoted = quoteSqlIdentifier(table);
+        snapshot += "table|" + table + "\n";
+
+        std::vector<std::string> lines;
+        if (!collectPragmaLines(db, "PRAGMA table_xinfo(" + quoted + ")", &lines, &err))
+            return Result<std::string>::failure(ModelErrorCode::DatabaseError, err);
+        std::sort(lines.begin(), lines.end());
+        for (const auto &line : lines) snapshot += "column|" + table + "|" + line + "\n";
+
+        lines.clear();
+        if (!collectPragmaLines(db, "PRAGMA foreign_key_list(" + quoted + ")", &lines, &err))
+            return Result<std::string>::failure(ModelErrorCode::DatabaseError, err);
+        std::sort(lines.begin(), lines.end());
+        for (const auto &line : lines) snapshot += "fk|" + table + "|" + line + "\n";
+
+        std::vector<std::string> indexLines;
+        if (!collectPragmaLines(db, "PRAGMA index_list(" + quoted + ")", &indexLines, &err))
+            return Result<std::string>::failure(ModelErrorCode::DatabaseError, err);
+        std::sort(indexLines.begin(), indexLines.end());
+        for (const auto &indexLine : indexLines) {
+            snapshot += "index|" + table + "|" + indexLine + "\n";
+            // index_list columns: seq|name|unique|origin|partial
+            const std::string::size_type p1 = indexLine.find('|');
+            const std::string::size_type p2 = p1 == std::string::npos ? p1 : indexLine.find('|', p1 + 1);
+            if (p1 == std::string::npos || p2 == std::string::npos) continue;
+            const std::string indexName = indexLine.substr(p1 + 1, p2 - p1 - 1);
+            lines.clear();
+            if (!collectPragmaLines(db, "PRAGMA index_info(" + quoteSqlIdentifier(indexName) + ")", &lines, &err))
+                return Result<std::string>::failure(ModelErrorCode::DatabaseError, err);
+            std::sort(lines.begin(), lines.end());
+            for (const auto &line : lines) snapshot += "index_column|" + table + "|" + indexName + "|" + line + "\n";
+        }
+    }
+    return Result<std::string>::success(std::move(snapshot));
+}
+
 }  // namespace
 
 const std::vector<SqliteMigration> &builtinModelRegistryMigrations() {
@@ -238,6 +361,43 @@ Result<void> runSqliteMigrations(sqlite3 *db, const std::vector<SqliteMigration>
         currentVersion = m.version;
     }
     if (versionAfter) *versionAfter = currentVersion;
+    return Result<void>::success();
+}
+
+Result<std::string> sqliteRegistrySchemaFingerprint(sqlite3 *db) {
+    Result<std::string> snapshot = buildSchemaSnapshot(db);
+    if (!snapshot.ok) return snapshot;
+    return Result<std::string>::success(schemaFingerprintFromSnapshot(snapshot.value));
+}
+
+const std::string &currentModelRegistrySchemaFingerprint() {
+    static const std::string expected = []() {
+        sqlite3 *reference = nullptr;
+        if (sqlite3_open_v2(":memory:", &reference, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+            if (reference) sqlite3_close_v2(reference);
+            return std::string("unavailable:reference-open-failed");
+        }
+        const Result<void> migrated = runSqliteMigrations(reference, builtinModelRegistryMigrations());
+        Result<std::string> fp = migrated.ok ? sqliteRegistrySchemaFingerprint(reference)
+                                             : Result<std::string>::failure(migrated.error.code, migrated.error.message);
+        sqlite3_close_v2(reference);
+        if (!fp.ok) return std::string("unavailable:") + fp.error.message;
+        return fp.value;
+    }();
+    return expected;
+}
+
+Result<void> validateSqliteRegistrySchema(sqlite3 *db) {
+    Result<std::string> actual = sqliteRegistrySchemaFingerprint(db);
+    if (!actual.ok) return Result<void>::failure(actual.error.code, "schema fingerprint failed: " + actual.error.message);
+    const std::string &expected = currentModelRegistrySchemaFingerprint();
+    if (expected.rfind("unavailable:", 0) == 0) {
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "cannot compute expected schema fingerprint: " + expected);
+    }
+    if (actual.value != expected) {
+        return Result<void>::failure(ModelErrorCode::DatabaseError,
+                                     "schema fingerprint mismatch: expected " + expected + ", actual " + actual.value);
+    }
     return Result<void>::success();
 }
 

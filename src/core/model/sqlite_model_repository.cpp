@@ -242,63 +242,11 @@ bool backupConnection(sqlite3 *destinationDb, sqlite3 *sourceDb, std::string *er
     return true;
 }
 
-bool tableHasColumn(sqlite3 *db, const char *table, const char *column) {
-    sqlite3_stmt *stmt = nullptr;
-    std::string sql = std::string("PRAGMA table_info(") + table + ")";
-    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
-    bool found = false;
-    while (sqlite3_step(stmt) == SQLITE_ROW) {
-        if (columnText(stmt, 1) == column) { found = true; break; }
-    }
-    sqlite3_finalize(stmt);
-    return found;
-}
-
-bool tableExists(sqlite3 *db, const char *table) {
-    sqlite3_stmt *stmt = nullptr;
-    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", -1, &stmt, nullptr) != SQLITE_OK) return false;
-    if (sqlite3_bind_text(stmt, 1, table, -1, SQLITE_STATIC) != SQLITE_OK) { sqlite3_finalize(stmt); return false; }
-    const int rc = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-    return rc == SQLITE_ROW;
-}
-
-// 对临时库校验 v1 必需表/列/终态触发器，避免接受“完整性 OK 但 Schema 不兼容”的 SQLite 文件。
 bool validateRegistrySchema(sqlite3 *db, std::string *error) {
-    struct Required { const char *table; std::initializer_list<const char *> columns; };
-    static const Required required[] = {
-        {"model_descriptors", {"id","name","version","format","model_type","architecture","languages_json","capabilities_json","expected_size_bytes","expected_sha256","source","description","created_at","updated_at"}},
-        {"model_instances", {"instance_id","model_id","local_path","actual_size_bytes","actual_sha256","integrity","enabled","origin","error_message","imported_at","last_verified_at","updated_at"}},
-        {"model_engine_compatibility", {"model_id","engine_id","engine_version_min","engine_version_max","runtime_requirements_json"}},
-        {"model_registry_meta", {"key","value"}},
-        {"model_operations", {"op_id","op_type","instance_id","model_id","stage","payload_json","staging_path","backup_path","quarantine_path","object_sha256","created_at","updated_at","error_message"}},
-        {"model_preferences", {"model_type","instance_id","updated_at"}},
-    };
-    for (const auto &req : required) {
-        if (!tableExists(db, req.table)) {
-            if (error) *error = std::string("missing schema table ") + req.table;
-            return false;
-        }
-        for (const char *col : req.columns) {
-            if (!tableHasColumn(db, req.table, col)) {
-                if (error) *error = std::string("missing schema column ") + req.table + "." + col;
-                return false;
-            }
-        }
-    }
-    for (const char *name : {"model_operations_terminal_immutable", "model_operations_terminal_delete_immutable"}) {
-        sqlite3_stmt *stmt = nullptr;
-        if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", -1, &stmt, nullptr) != SQLITE_OK) {
-            if (error) *error = sqlite3_errmsg(db);
-            return false;
-        }
-        if (sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC) != SQLITE_OK) { sqlite3_finalize(stmt); if (error) *error = sqlite3_errmsg(db); return false; }
-        const int rc = sqlite3_step(stmt);
-        sqlite3_finalize(stmt);
-        if (rc != SQLITE_ROW) {
-            if (error) *error = std::string("missing schema trigger ") + name;
-            return false;
-        }
+    const Result<void> result = validateSqliteRegistrySchema(db);
+    if (!result.ok) {
+        if (error) *error = result.error.message;
+        return false;
     }
     return true;
 }
@@ -390,6 +338,13 @@ Result<std::unique_ptr<SqliteModelRepository>> SqliteModelRepository::open(const
         sqlite3_close_v2(db);
         return Result<std::unique_ptr<SqliteModelRepository>>::failure(migration.error.code, migration.error.message);
     }
+    // 已有数据库的 user_version 即使为 1，也必须结构指纹完全一致；缺 FK/CHECK/index/trigger 定义均拒绝打开。
+    const Result<void> schema = validateSqliteRegistrySchema(db);
+    if (!schema.ok) {
+        sqlite3_close_v2(db);
+        return Result<std::unique_ptr<SqliteModelRepository>>::failure(ModelErrorCode::DatabaseError,
+                                                                       "database schema validation failed: " + schema.error.message);
+    }
     return Result<std::unique_ptr<SqliteModelRepository>>::success(
         std::unique_ptr<SqliteModelRepository>(new SqliteModelRepository(db, databasePath)));
 }
@@ -403,7 +358,13 @@ Result<void> SqliteModelRepository::integrityCheck() const {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     std::string err;
     if (!checkIntegrity(db_, &err)) return Result<void>::failure(ModelErrorCode::DatabaseError, "integrity_check failed: " + err);
+    if (!validateRegistrySchema(db_, &err)) return Result<void>::failure(ModelErrorCode::DatabaseError, "integrity_check failed: " + err);
     return Result<void>::success();
+}
+
+Result<std::string> SqliteModelRepository::schemaFingerprint() const {
+    std::lock_guard<std::recursive_mutex> lock(mutex_);
+    return sqliteRegistrySchemaFingerprint(db_);
 }
 
 Result<void> SqliteModelRepository::saveDescriptor(const ModelDescriptor &descriptor) {

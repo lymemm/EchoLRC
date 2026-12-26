@@ -98,6 +98,18 @@ int rawScalarInt(sqlite3 *db, const char *sql) {
     return value;
 }
 
+std::string rawScalarText(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return {};
+    std::string out;
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *t = sqlite3_column_text(stmt, 0);
+        if (t) out = reinterpret_cast<const char *>(t);
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
 std::vector<std::string> rawStrings(sqlite3 *db, const char *sql) {
     std::vector<std::string> out;
     sqlite3_stmt *stmt = nullptr;
@@ -177,6 +189,22 @@ void testMigrationCreateAndRollback() {
                               "('model_descriptors','model_instances','model_engine_compatibility','model_registry_meta',"
                               "'model_operations','model_preferences')") == 6);
         CHECK(rawScalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_model_instances_model'") == 1);
+        CHECK(currentModelRegistrySchemaFingerprint().rfind("fnv1a64:", 0) == 0);
+        // This migration DB deliberately also has preexisting_data (rollback fixture), so full schema fingerprint is not v1.
+        CHECK(sqliteRegistrySchemaFingerprint(db).ok);
+        CHECK(!validateSqliteRegistrySchema(db).ok);
+
+        // A clean v1 DB created only by builtin migrations must match the expected fingerprint.
+        const fs::path cleanFpPath = dir / "clean-v1.db";
+        sqlite3 *cleanFp = openRaw(cleanFpPath);
+        CHECK(cleanFp != nullptr);
+        if (cleanFp) {
+            CHECK(runSqliteMigrations(cleanFp, all).ok);
+            auto cleanFpValue = sqliteRegistrySchemaFingerprint(cleanFp);
+            CHECK(cleanFpValue.ok && cleanFpValue.value == currentModelRegistrySchemaFingerprint());
+            CHECK(validateSqliteRegistrySchema(cleanFp).ok);
+            closeRaw(cleanFp);
+        }
 
         // a failing v2 migration: first statement creates a table, second fails → whole v2 must rollback.
         auto withBad = all;
@@ -193,6 +221,7 @@ void testMigrationCreateAndRollback() {
         CHECK(runSqliteMigrations(db, goodV2).ok);
         CHECK(sqliteUserVersion(db).ok && sqliteUserVersion(db).value == 2);
         CHECK(rawScalarInt(db, "SELECT count(*) FROM sqlite_master WHERE name='test_v2'") == 1);
+        CHECK(!validateSqliteRegistrySchema(db).ok);  // extra schema object changes fingerprint (v2 != built-in v1)
         CHECK(runSqliteMigrations(db, goodV2).ok);
         CHECK(sqliteUserVersion(db).value == 2);
         CHECK(rawScalarInt(db, "SELECT count(*) FROM preexisting_data WHERE value='keep-on-failure'") == 1);
@@ -219,6 +248,8 @@ void testRepositoryCrudAndPersistence() {
             auto ver = repo->schemaVersion();
             CHECK(ver.ok && ver.value == 1);
             CHECK(repo->integrityCheck().ok);
+            auto fp = repo->schemaFingerprint();
+            CHECK(fp.ok && fp.value == currentModelRegistrySchemaFingerprint());
 
             ModelDescriptor d = descriptorFor();
             CHECK(repo->saveDescriptor(d).ok);
@@ -469,6 +500,65 @@ void testAllTablesAndBackupRestore() {
     CHECK(!wrongSchemaRestore.ok);
     CHECK(repo->integrityCheck().ok && repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
 
+    // 同名六表+所有列+同名 trigger 都齐，但结构细节不同（缺 FK / 缺 CHECK / trigger 定义弱化 / 缺索引）：
+    // 旧验证会误接受；现在 Schema Fingerprint 必须拒绝且 live 原库不变，open() 也必须拒绝。
+    const std::string cleanSchema = builtinModelRegistryMigrations().at(0).sql;
+    auto makeTamperedSchema = [&](const std::string &name, const std::string &sql) -> fs::path {
+        const fs::path p = dir / fs::u8path(name);
+        sqlite3 *d = openRaw(p);
+        CHECK(d != nullptr);
+        if (d) {
+            std::string full = sql + "\nPRAGMA user_version=1;";
+            CHECK(rawExec(d, full.c_str()));
+            closeRaw(d);
+        }
+        return p;
+    };
+    struct BadVariant { const char *name; std::string sql; };
+    std::vector<BadVariant> badVariants;
+    {
+        std::string noFk = cleanSchema;
+        const std::string fk = "REFERENCES model_descriptors(id) ON DELETE RESTRICT";
+        const auto at = noFk.find(fk);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) noFk.erase(at, fk.size());
+        badVariants.push_back({"tampered-no-fk.db", noFk});
+    }
+    {
+        std::string noCheck = cleanSchema;
+        const std::string chk = "CHECK (integrity != 'READY' OR (actual_size_bytes > 0 AND length(actual_sha256) = 64)),";
+        const auto at = noCheck.find(chk);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) noCheck.erase(at, chk.size());
+        badVariants.push_back({"tampered-no-check.db", noCheck});
+    }
+    {
+        std::string weakTrigger = cleanSchema;
+        const std::string trig = "BEFORE UPDATE ON model_operations";
+        const auto at = weakTrigger.find(trig);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) weakTrigger.replace(at, trig.size(), "BEFORE UPDATE OF stage ON model_operations");
+        badVariants.push_back({"tampered-trigger.db", weakTrigger});
+    }
+    {
+        std::string noIndex = cleanSchema;
+        const std::string idx = "CREATE INDEX idx_model_instances_model ON model_instances(model_id);";
+        const auto at = noIndex.find(idx);
+        CHECK(at != std::string::npos);
+        if (at != std::string::npos) noIndex.erase(at, idx.size());
+        badVariants.push_back({"tampered-no-index.db", noIndex});
+    }
+    for (const auto &variant : badVariants) {
+        const fs::path p = makeTamperedSchema(variant.name, variant.sql);
+        auto openedBad = SqliteModelRepository::open(pathU8(p));
+        CHECK(!openedBad.ok && openedBad.error.code == ModelErrorCode::DatabaseError);
+        auto rejected = repo->restoreFromBackup(pathU8(p));
+        CHECK(!rejected.ok && rejected.error.code == ModelErrorCode::DatabaseError);
+        CHECK(rejected.error.message.find("fingerprint mismatch") != std::string::npos);
+        CHECK(repo->integrityCheck().ok && repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
+        CHECK(repo->getDescriptor("extra-after-backup").ok && !repo->getDescriptor("extra-after-backup").value.has_value());
+    }
+
     // 有效但较旧(v0)的 SQLite 备份：只在临时库上迁移到 v1，验证通过后才可替换。
     const fs::path emptyV0 = dir / "empty-v0.db";
     raw = openRaw(emptyV0);
@@ -493,6 +583,32 @@ void testAllTablesAndBackupRestore() {
     CHECK(repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
     CHECK(repo->integrityCheck().ok);
     CHECK(!repo->backupTo("").ok);
+
+    // 回滚失败注入：必须明确报告 rollback FAILED，并保留可人工恢复的安全快照（含替换前原始内容）。
+    CHECK(repo->setMeta("rollback-failure-marker", "original-before-fault").ok);
+    RestoreFaults rollbackFault; rollbackFault.failAfterApply = true; rollbackFault.failDuringRollback = true;
+    auto rbFailed = repo->restoreFromBackup(pathU8(backupPath), rollbackFault);
+    CHECK(!rbFailed.ok);
+    CHECK(rbFailed.error.message.find("rollback FAILED") != std::string::npos);
+    CHECK(rbFailed.error.message.find("safety snapshot retained at") != std::string::npos);
+    fs::path retainedSnapshot;
+    for (const auto &entry : fs::directory_iterator(dir)) {
+        const std::string n = entry.path().filename().u8string();
+        if (n.find(".pre-restore") != std::string::npos && n.size() >= 4 && n.substr(n.size() - 4) == ".bak") retainedSnapshot = entry.path();
+    }
+    CHECK(!retainedSnapshot.empty() && fs::is_regular_file(retainedSnapshot));
+    if (!retainedSnapshot.empty()) {
+        sqlite3 *safety = nullptr;
+        CHECK(sqlite3_open_v2(pathU8(retainedSnapshot).c_str(), &safety, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) == SQLITE_OK);
+        if (safety) {
+            CHECK(rawScalarText(safety, "PRAGMA integrity_check") == "ok");
+            CHECK(rawScalarText(safety, "SELECT value FROM model_registry_meta WHERE key='rollback-failure-marker'") == "original-before-fault");
+            CHECK(rawScalarText(safety, "SELECT value FROM model_registry_meta WHERE key='backup-marker'") == "before");
+            sqlite3_close_v2(safety);
+        }
+    }
+    // 回滚失败是故障注入路径；live 保留为备份内容（未声称恢复成功），安全快照可手工/程序恢复原库。
+    CHECK(repo->getMeta("backup-marker").ok && repo->getMeta("backup-marker").value && *repo->getMeta("backup-marker").value == "before");
     fs::remove_all(dir, ec);
     std::cout << "[ok] engine compatibility / meta / operations / preferences / backup-restore\n";
 }
@@ -501,6 +617,7 @@ void testAllTablesAndBackupRestore() {
 
 int main() {
     CHECK(std::string(sqlite3_libversion()) == "3.55.0");  // vendored SQLite actual runtime version
+    std::cout << "[schema] v1 fingerprint: " << currentModelRegistrySchemaFingerprint() << "\n";
     testDomainValidation();
     testMigrationCreateAndRollback();
     testRepositoryCrudAndPersistence();

@@ -28,4 +28,13 @@ Result<int> sqliteUserVersion(sqlite3 *db);
 Result<void> runSqliteMigrations(sqlite3 *db, const std::vector<SqliteMigration> &migrations,
                                  int *versionAfter = nullptr);
 
+// v0.6.6 Phase 2 修复：Schema 完整性指纹。
+// 对数据库的 sqlite_master（table/index/trigger 的原始定义）与 PRAGMA table_xinfo /
+// foreign_key_list / index_list / index_info 的完整结构快照做规范化，再以稳定指纹标识。
+// 不是仅比较表名/列名：列类型、NOT NULL、DEFAULT、CHECK、外键、唯一/普通索引、trigger SQL
+// 的差异都会改变 fingerprint，恢复/启动时必须与 currentModelRegistrySchemaFingerprint() 完全一致。
+Result<std::string> sqliteRegistrySchemaFingerprint(sqlite3 *db);
+const std::string &currentModelRegistrySchemaFingerprint();
+Result<void> validateSqliteRegistrySchema(sqlite3 *db);
+
 }  // namespace echolrc
