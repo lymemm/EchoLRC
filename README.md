@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/BUILD.md">Build guide</a> · <a href="docs/ARCHITECTURE.md">Architecture</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/BUILD.md">Build guide</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/DEVELOPMENT_ROADMAP.md">Refactor roadmap</a> · <a href="docs/AUDIT_0.6.3.md">0.6.3 audit</a> · <a href="docs/MODEL_MANIFEST.md">Model manifest</a>
 </p>
 
 ![EchoLRC desktop UI](docs/screenshots/gui-main.png)

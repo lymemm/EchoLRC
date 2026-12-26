@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/BUILD.md">详细构建文档</a> · <a href="docs/ARCHITECTURE.md">架构设计</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/BUILD.md">详细构建文档</a> · <a href="docs/ARCHITECTURE.md">架构设计</a> · <a href="docs/DEVELOPMENT_ROADMAP.md">改造路线</a> · <a href="docs/AUDIT_0.6.3.md">0.6.3 审计</a> · <a href="docs/MODEL_MANIFEST.md">模型 Manifest</a>
 </p>
 
 ![EchoLRC 桌面端主界面](docs/screenshots/gui-main.png)
