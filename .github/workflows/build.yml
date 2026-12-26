@@ -4,6 +4,7 @@ name: build
 on:
   push:
     branches: [main, "fix/**"]
+    tags: ["v*"]  # v0.6.5.1：tag 构建启用正式发布门禁（--require-all / APK 内模型校验）
   pull_request:
   workflow_dispatch:
 
@@ -30,6 +31,8 @@ jobs:
           else
             python3 scripts/check_builtin_manifest.py
           fi
+      - name: 校验版本号一致性（kVersion/CMake/app.rc/NSIS/Android/Linux 脚本/Release Notes）
+        run: python3 scripts/check_version_consistency.py
       - name: 配置 Linux CLI + GUI
         run: cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DECHOLRC_BUILD_GUI=ON -DECHOLRC_BUILD_TESTS=ON
       - name: 编译 Linux CLI、GUI 与测试（含 Qt6 Widgets/Multimedia 与 Wayland 平台插件依赖）
@@ -199,6 +202,9 @@ jobs:
           "$ANDROID_SDK_ROOT/build-tools/36.0.0/aapt" dump badging "$APK" | tee /tmp/echolrc-apk-badging.txt
           grep -E '^native-code:.*arm64-v8a' /tmp/echolrc-apk-badging.txt
           if grep -q 'android.permission.INTERNET' /tmp/echolrc-apk-badging.txt; then exit 1; fi
+      - name: 校验最终 APK 内 Android 内置模型（正式 tag 构建必须齐全；普通 CI debug 允许缺本地大模型）
+        if: ${{ github.ref_type == 'tag' }}
+        run: python3 scripts/check_builtin_manifest.py --apk build-android-project/app/build/outputs/apk/debug/app-debug.apk
       - uses: actions/upload-artifact@v4
         with:
           name: echolrc-android-ci-debug

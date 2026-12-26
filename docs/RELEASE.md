@@ -2,14 +2,14 @@
 
 ## 当前状态（2026-12-25）
 
-- 当前发布版本 **0.6.5**（Android versionCode 9）；Windows 构建同时启用 `ECHOLRC_WITH_VULKAN=ON` 与 `ECHOLRC_WITH_QWEN3_ASR=ON`（whisper Vulkan GPU + 内置 Qwen3-ASR 0.6B Q8_0）；Android 内置 Qwen3-ASR Q4_K_M。Qwen 的时间轴为 Silero VAD 句级估算（见 RELEASE_NOTES v0.6.5）。
+- 当前版本 **0.6.5.1**（Android versionCode 15）；Windows 构建同时启用 `ECHOLRC_WITH_VULKAN=ON` 与 `ECHOLRC_WITH_QWEN3_ASR=ON`（whisper Vulkan GPU + 内置 Qwen3-ASR 0.6B Q8_0）；Android 内置 Qwen3-ASR Q4_K_M。Qwen 的时间轴为 Silero VAD 句级估算（见 RELEASE_NOTES v0.6.5.1）。
 - 历史：0.5.1 已合并社区 PR #1（可靠性修复）并包含维护者跟进提交。
 - 本轮新增约定：Windows CI 的 MSVC 环境不再写死 Visual Studio 安装路径，而是用 `vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath` 定位安装目录，再调用其 `VC\Auxiliary\Build\vcvars64.bat`；新增 `--overwrite`（CLI）与 `ExportOptions.overwrite` 的「默认不覆盖已有产物」导出策略，使用真实导出文件前请先读本文件与 RELEASE_NOTES。
 - Android 的 `jniLibs` 预编译 `.so` 必须在修改 JNI 源码后用 NDK 重编并提交（`tools\build-android-jni.cmd`）；否则 Gradle 只会复制旧 `.so`，新 native 方法会在运行时 `UnsatisfiedLinkError`。
 
 ## 0. 版本与标签约定
 
-- 语义化版本：当前 `0.6.5`（历史版本 `0.4.0`…`0.5.2`）。源码内 `include/echolrc/echolrc.h` 的 `kVersion`、`CMakeLists.txt` 的 `project(VERSION)`、`packaging/windows/installer.nsi` 的 `APP_VERSION`、`resources/windows/app.rc` 的版本、`android/app/build.gradle.kts` 的 `versionName/versionCode`、`scripts/linux/build_packages.py` 的 `VERSION` 需同步。
+- 语义化版本：当前 `0.6.5.1`（历史版本 `0.4.0`…`0.5.2`）。源码内 `include/echolrc/echolrc.h` 的 `kVersion`、`CMakeLists.txt` 的 `project(VERSION)`、`packaging/windows/installer.nsi` 的 `APP_VERSION`、`resources/windows/app.rc` 的版本、`android/app/build.gradle.kts` 的 `versionName/versionCode`、`scripts/linux/build_packages.py` 的 `VERSION` 需同步。
 - 标签：`v0.4.0-src`（核心源码阶段）；`v0.4.0`（完整交付）。下一版本在完成全部验证后打 `vX.Y.Z`。
 
 ## 1. 本地发布脚本（无需网络）
@@ -18,7 +18,7 @@
 # 清理并重新构建各产物（按 BUILD.md 步骤），然后：
 python scripts\linux\build_packages.py --x86-cli <build-linux>/echolrc-cli --arm64-cli <build-linux-arm64>/echolrc-cli --models resources\models --out dist\linux --nfpm <nfpm.exe>
 # Windows：在与 dist-win/EchoLRC 同级的 ASCII 路径运行 NSIS（见 PACKAGING.md）
-Copy-Item <ascii>/dist-win/EchoLRC-0.6.5-win64-setup.exe dist\
+Copy-Item <ascii>/dist-win/EchoLRC-0.6.5.1-win64-setup.exe dist\
 Copy-Item <android>/app/build/outputs/apk/release/app-release.apk dist\android\EchoLRC-0.5.1-arm64-v8a-release.apk  # release 需本机 keystore
 # 更新 dist/SHA256SUMS.txt（见 PACKAGING.md §4）
 git tag -a v0.5.1 -m "EchoLRC v0.5.1：PR #1 可靠性修复"  # 历史：v0.4.0 等旧 tag 保留

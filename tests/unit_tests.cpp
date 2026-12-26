@@ -68,7 +68,8 @@ void testTimeFormats() {
     CHECK(shiftedLrc.find("[00:00.50]") != std::string::npos);
     // 负偏移不产生负时间码
     auto neg = shiftSegments(segs, -10.0);
-    CHECK(neg.front().start < 0);
+    // v0.6.5.1：负偏移整体钳到 0（Segment 与 Token 一致）；旧行为只钳输出时间码，见新约定测试
+    CHECK(neg.front().start == 0.0 && neg.front().end == 0.0);
     std::string negLrc = toLrc(neg);
     CHECK(negLrc.find("[-") == std::string::npos);
     CHECK(negLrc.find("[00:00.00]") != std::string::npos);
@@ -544,6 +545,7 @@ void testWhisperNativeTokens() {
 }
 
 // ---------------- v0.6.5 时间轴与编辑一致性回归 ----------------
+Segment tokenSegment();
 void testTimelineClock() {
     const TimelineClock c = asrTimelineClock(48000);
     CHECK(c.sampleRate == 16000 && c.totalSamples == 48000);
@@ -555,6 +557,85 @@ void testTimelineClock() {
     CHECK(clampSampleRange(&a, &b, c));
     CHECK(a == 0 && b == 48000);
     CHECK(clampSampleRange(&a, &b, c));
+    // v0.6.5.1 边界防御：NaN/Inf/非法采样率/极端时长/空区间
+    CHECK(secondsToSamples(std::numeric_limits<double>::quiet_NaN(), c) == 0);
+    CHECK(secondsToSamples(std::numeric_limits<double>::infinity(), c) == 0);
+    CHECK(secondsToSamples(-std::numeric_limits<double>::infinity(), c) == 0);
+    TimelineClock bad; bad.sampleRate = 0; bad.totalSamples = 100;
+    CHECK(!isValidTimelineClock(bad));
+    CHECK(secondsToSamples(1.0, bad) == 0);
+    CHECK(samplesToSeconds(100, bad) == 0.0);
+    CHECK(secondsToSamples(-0.5, c) == -8000);
+    CHECK(secondsToSamples(1e300, c) == std::numeric_limits<int64_t>::max());
+    CHECK(secondsToSamples(-1e300, c) == std::numeric_limits<int64_t>::min());
+    int64_t ea = 100, eb = 100;
+    CHECK(!clampSampleRange(&ea, &eb, c));
+    CHECK(ea == 100 && eb == 100);
+    // 极端/负偏移约定：有限负偏移整体钳到 0；NaN/Inf 不修改；极大有限偏移不溢出
+    auto neg = TimelineEditor::shift({tokenSegment()}, -1.5);
+    CHECK(neg.size() == 1 && neg[0].start == 0.0);
+    CHECK_NEAR(neg[0].end, 2.5, 1e-9);
+    for (const auto &tok : neg[0].tokens) CHECK(tok.startSample >= 0 && tok.endSample >= tok.startSample);
+    CHECK(neg[0].tokens.back().endSample == 40000);
+    auto rawSeg = tokenSegment();
+    auto infShift = TimelineEditor::shift({rawSeg}, std::numeric_limits<double>::infinity());
+    CHECK(infShift[0].start == rawSeg.start && infShift[0].timestampSource == TimestampSource::Native);
+    auto hugeShift = TimelineEditor::shift({rawSeg}, 1e300);
+    CHECK(hugeShift[0].tokens.back().startSample >= 0);
+    auto hugeNeg = TimelineEditor::shift({rawSeg}, -1e300);
+    CHECK(hugeNeg[0].start == 0.0 && hugeNeg[0].end == 0.0);
+    for (const auto &tok : hugeNeg[0].tokens) CHECK(tok.startSample == 0 && tok.endSample == 0);
+}
+
+void testTimelineBoundaryReviewFixes() {
+    // A：长句切分落在 Token 边界时，必须优先用 Token 时间（不按字符比例均匀分配）。
+    // 中文/英文不均匀时长：tok1 0.1–0.3s，tok2 0.3–4.0s；若按字符比例会得到 2.0s。
+    Segment uneven; uneven.start = 0.0; uneven.end = 4.0; uneven.text = "abcdef"; uneven.timestampSource = TimestampSource::Native;
+    uneven.texts.rawText = uneven.texts.normalizedText = uneven.texts.editedText = uneven.text;
+    uneven.tokens.push_back(Token{"abc", 1600, 4800, 0.9f, TimestampSource::Native});
+    uneven.tokens.push_back(Token{"def", 4800, 64000, 0.9f, TimestampSource::Native});
+    auto pieces = TimelineEditor::splitLong({uneven}, 3);
+    CHECK(pieces.size() == 2 && pieces[0].text == "abc" && pieces[1].text == "def");
+    if (pieces.size() == 2) {
+        CHECK_NEAR(pieces[0].end, 0.3, 1e-6);
+        CHECK_NEAR(pieces[1].start, 0.3, 1e-6);
+        CHECK(pieces[0].timestampSource == TimestampSource::Estimated && pieces[1].timestampSource == TimestampSource::Estimated);
+        CHECK(pieces[0].tokens.size() == 1 && pieces[0].tokens[0].timestampSource == TimestampSource::Native);
+        CHECK(pieces[1].tokens.size() == 1 && pieces[1].tokens[0].timestampSource == TimestampSource::Native);
+    }
+
+    // B：无时间戳 Token 在文本映射失败拆分时不能被丢弃
+    std::vector<Segment> missing(1);
+    missing[0].start = 0; missing[0].end = 4; missing[0].text = "abcd"; missing[0].timestampSource = TimestampSource::Native;
+    missing[0].tokens.push_back(Token{"旧0", -1, -1, 0.5f, TimestampSource::Unknown});
+    missing[0].tokens.push_back(Token{"旧1", -1, -1, 0.5f, TimestampSource::Native});
+    CHECK(TimelineEditor::splitByText(missing, 0, 2));  // token 文本非 "abcd"：走时间 fallback
+    int kept = static_cast<int>(missing[0].tokens.size() + (missing.size() > 1 ? missing[1].tokens.size() : 0));
+    CHECK(kept == 2);
+    if (missing.size() > 1) {
+        bool hasUnknown = false;
+        for (const auto &t : missing[0].tokens) hasUnknown |= (t.timestampSource == TimestampSource::Unknown);
+        CHECK(hasUnknown);  // 不清空、不冒充 Native/Estimated
+    }
+
+    // C：归一化改变 Segment 边界后，Segment 来源必须降级（不再 Native）
+    std::vector<Segment> clampNorm(1);
+    clampNorm[0].start = 0; clampNorm[0].end = 4; clampNorm[0].text = "abc"; clampNorm[0].timestampSource = TimestampSource::Native;
+    clampNorm[0].tokens.push_back(Token{"abc", 0, 64000, 0.9f, TimestampSource::Native});
+    TimelineEditor::normalize(clampNorm, 2.0);
+    CHECK(clampNorm.size() == 1 && clampNorm[0].end == 2.0);
+    CHECK(clampNorm[0].timestampSource == TimestampSource::Estimated);
+    CHECK(clampNorm[0].tokens.size() == 1 && clampNorm[0].tokens[0].timestampSource == TimestampSource::Estimated);
+    CHECK(clampNorm[0].tokens[0].endSample == 32000);
+    // 重叠截断前句也应降级
+    std::vector<Segment> overlap;
+    Segment o1; o1.start = 0; o1.end = 3; o1.text = "a"; o1.timestampSource = TimestampSource::Native;
+    Segment o2; o2.start = 1; o2.end = 4; o2.text = "b"; o2.timestampSource = TimestampSource::Native;
+    overlap.push_back(o1); overlap.push_back(o2);
+    TimelineEditor::normalize(overlap);
+    CHECK(overlap.size() == 2);
+    CHECK(overlap[0].timestampSource == TimestampSource::Estimated);
+    CHECK(overlap[1].timestampSource == TimestampSource::Native);  // 后段边界未被改；仅被截断的前段降级
 }
 
 Segment tokenSegment() {
@@ -689,6 +770,7 @@ int main() {
     testWhisperNativeTokens();
     testTimelineClock();
     testTokenEditConsistency();
+    testTimelineBoundaryReviewFixes();
     if (g_failures == 0) {
         std::cout << "全部单元测试通过\n";
         return 0;

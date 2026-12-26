@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace echolrc {
 
@@ -25,8 +26,12 @@ double samplesToSeconds(int64_t samples, int sampleRate) {
     TimelineClock c; c.sampleRate = sampleRate; return samplesToSeconds(samples, c);
 }
 int64_t secondsToSamples(double seconds, const TimelineClock &clock) {
+    // v0.6.5.1 防御：NaN/Inf/非法采样率返回 0；超出 int64 的极端输入饱和到边界，避免 llround 溢出 UB。
     if (clock.sampleRate <= 0 || !std::isfinite(seconds)) return 0;
-    return static_cast<int64_t>(std::llround(seconds * static_cast<double>(clock.sampleRate)));
+    const long double scaled = static_cast<long double>(seconds) * static_cast<long double>(clock.sampleRate);
+    if (scaled >= static_cast<long double>(std::numeric_limits<int64_t>::max())) return std::numeric_limits<int64_t>::max();
+    if (scaled <= static_cast<long double>(std::numeric_limits<int64_t>::min())) return std::numeric_limits<int64_t>::min();
+    return static_cast<int64_t>(std::llround(scaled));
 }
 int64_t secondsToSamples(double seconds, int sampleRate) {
     TimelineClock c; c.sampleRate = sampleRate; return secondsToSamples(seconds, c);

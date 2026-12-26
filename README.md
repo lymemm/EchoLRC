@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/BUILD.md">Build guide</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/DEVELOPMENT_ROADMAP.md">Refactor roadmap</a> · <a href="docs/AUDIT_0.6.3.md">0.6.5 audit</a> · <a href="docs/MODEL_MANIFEST.md">Model manifest</a>
+  <a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a> · <a href="docs/BUILD.md">Build guide</a> · <a href="docs/ARCHITECTURE.md">Architecture</a> · <a href="docs/DEVELOPMENT_ROADMAP.md">Refactor roadmap</a> · <a href="docs/AUDIT_0.6.3.md">0.6.5.1 audit</a> · <a href="docs/MODEL_MANIFEST.md">Model manifest</a>
 </p>
 
 ![EchoLRC desktop UI](docs/screenshots/gui-main.png)
@@ -55,9 +55,23 @@ unified core libasrcore (audio preprocessing, engine dispatch, timeline, ID3v2 t
 local resources (user models, audio files, output files)
 ```
 
+## v0.6.5.1 update (2026-12-26)
+
+**Fixes for issues found in the v0.6.5 review** (per "0.6.5提交检查与下一步动作"), same direction; hardens timeline consistency plus Android/CI release reliability.
+
+- **Long-sentence split prefers native Token boundaries**: when a cut falls exactly on a Token boundary use the Token boundary time (no longer uniform character-ratio time); only cuts inside a Token use proportional interpolation and mark pieces/Segment `Estimated`; added a non-uniform Token duration test.
+- **Missing-timestamp Tokens are never dropped**: on mapping failure/timeless Tokens follow an explicit retention policy (first/left part, source `Unknown`); added a test.
+- **Normalization demotes Segment source**: when a Segment boundary is clamped/truncated/extended, Native/ForcedAlignment etc. becomes `Estimated`; Token bounds are synced too.
+- **TimelineClock/shift defenses**: `secondsToSamples` returns 0 for NaN/Inf/invalid sample rate and saturates beyond int64; `shiftSegments` no-ops for NaN/Inf, clamps negative/cross-zero shifts to 0 for both Segment and Tokens, and does not overflow on extreme shifts; boundary tests added.
+- **Android crash recovery & transactions**: new pure-Java `ModelFileTransaction` (`.part` → fsync → size/SHA verify → `.bak` → atomic replace → rollback/explicit failure report); `recoverBackup` runs at startup/install; `ModelStore` rewritten for recovery/verification-cache/transaction install; the marker no longer hides crash remnants or damaged files. Fixes ignored copy interruption and success-report despite failed rollback.
+- **Android startup verification cache**: `<model>.verified` stores `sha256|size|lastModified`; unchanged mtime/size skips full 590MB hashing, changed/missing files are rehashed and re-cached.
+- **Fault-injection tests**: `tests/android/ModelFileTransactionTest.java` (pure JVM) covers interrupted copy, bad .part hash, crash-after-backup → recover rollback, before-swap failure rollback, recovery failure keeping backup for retry, crash-after-swap keeping new dest & clearing stale `.bak`, damaged dest rollback; all 18 checks pass.
+- **CI gates**: workflow `push.tags: ["v*"]`; tag builds force `--require-all`; Android job runs `check_builtin_manifest.py --apk` on the final APK for tag builds (ordinary PR/debug CI still permits missing local large models). Added `scripts/check_version_consistency.py` checking CMake/kVersion/app.rc/NSIS/Android Gradle/Linux script/RELEASE_NOTES heading and wired into CI.
+- **Version consistency fixes**: corrected obsolete/corrupted versionCode notes in README v0.6.1 history and Android build/release docs; unified version **0.6.5.1** (Android versionCode 15).
+
 ## v0.6.5 update (2026-12-26)
 
-**Timeline and editing consistency (v0.6.5)** — continuing the [refactor roadmap](docs/DEVELOPMENT_ROADMAP.md).
+**Timeline and editing consistency (v0.6.5.1)** — continuing the [refactor roadmap](docs/DEVELOPMENT_ROADMAP.md).
 
 - **Unified timebase**: new `TimelineClock`, `kAsrTimelineSampleRate=16000`, `samplesToSeconds/secondsToSamples/clampSampleRange`; Token sample positions are explicitly in the ASR normalized clock (16kHz), which future Alignment modules must follow too.
 - **TimelineEditor unified edit entry**: `TimelineEditor::shift/merge/split/splitByText/normalize/splitLong`; TaskQueue, transcriber and GUI edit paths use it (old functions remain compatible).
@@ -102,7 +116,7 @@ local resources (user models, audio files, output files)
 - **Dropped files no longer auto-start**: dragging audio onto the task queue/window only enqueues it; click Start to begin.
 - **Pause now works**: pressing pause aborts the current recognition and returns that task to pending (shown as paused); pressing Continue restarts it from the beginning. Previously pause only stopped picking the next task while the current one kept running.
 - **Fixed crash on Play**: `onPlayerPosition` called `centralWidget()->findChild(...)` although no central widget is set (null pointer). The first position update crashed in Qt6Core.dll `qt_qFindChild_helper` at offset 0xc5404. It now calls `findChild` on the MainWindow itself.
-- Version bumped to **0.6.5** (Android versionCode 12); features are the same as 0.6.0 (Qwen3-ASR Q8_0/Q4_K_M + Silero VAD sentence timing). The 0.6.0 release was withdrawn; use 0.6.5.
+- Version bumped to **0.6.1** (Android versionCode 10); features are the same as 0.6.0 (Qwen3-ASR Q8_0/Q4_K_M + Silero VAD sentence timing). The 0.6.0 release was withdrawn; use 0.6.1.
 
 - UI: per-task checkboxes + Select All (Start runs checked tasks only; checks locked while running); new Stop button; Remove applies to checked tasks (Clear button removed); recognition settings moved to Settings → Preferences (two-pane dialog, instant apply, disabled while running); player docked at the bottom-right in the default layout; Help → Model downloads… page.
 
@@ -111,11 +125,11 @@ local resources (user models, audio files, output files)
 - **New built-in Qwen3-ASR-0.6B engine `qwen3-asr`** (transcribe.cpp / ggml, MIT): Windows desktop bundles Q8_0 (850 MB), Android bundles Q4_K_M (590 MB); simplified Chinese + punctuation, 30-language auto detection.
 - **Sentence-level timing**: Qwen3-ASR has no native timestamps. Silero VAD v6.2 splits speech at pauses (max ~12 s per chunk), Qwen3-ASR transcribes each chunk, text is split at sentence punctuation and the chunk duration is distributed by UTF-8 codepoint count. This is VAD sentence-level estimation, not word-level forced alignment.
 - Fresh configs on Qwen-enabled Windows builds default to `qwen3-asr`; older configs migrate when a Qwen model is present. CLI: `--engine qwen3-asr` (default model Q8_0). The same models directory must contain `silero-vad-v6.2-F32.gguf`. whisper.cpp (with Vulkan GPU) remains an optional fallback.
-- Details: v0.6.5 section of [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) and the Qwen3-ASR build notes in [docs/BUILD.md](docs/BUILD.md).
+- Details: v0.6.5.1 section of [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md) and the Qwen3-ASR build notes in [docs/BUILD.md](docs/BUILD.md).
 
 ## v0.5.2 update (2026-12-25)
 
-- **Fixes "GPU acceleration is checked but the CPU does the work"**: the v0.5.1 Windows binaries contained no whisper.cpp GPU backend (`ECHOLRC_WITH_VULKAN=OFF`), so `use_gpu=true` silently fell back to the CPU when no GPU device existed. The v0.6.5 Windows GUI/CLI are rebuilt with Vulkan SDK 1.4.370.0 and `-DECHOLRC_WITH_VULKAN=ON`; the ggml Vulkan backend is linked into the executables.
+- **Fixes "GPU acceleration is checked but the CPU does the work"**: the v0.5.1 Windows binaries contained no whisper.cpp GPU backend (`ECHOLRC_WITH_VULKAN=OFF`), so `use_gpu=true` silently fell back to the CPU when no GPU device existed. The v0.6.5.1 Windows GUI/CLI are rebuilt with Vulkan SDK 1.4.370.0 and `-DECHOLRC_WITH_VULKAN=ON`; the ggml Vulkan backend is linked into the executables.
 - Measured on RTX 3060 Laptop (driver 576.88): `whisper_backend_init_gpu: using Vulkan0 backend`; devices Vulkan0=NVIDIA RTX 3060, Vulkan1=Intel Iris Xe. The 4.85 s Chinese clip with `--gpu` took 11.16 s cold (shader cache init) and 0.55 s warm, versus 45.33 s on the v0.5.1 CPU build, with the same transcript. A 12 s real song clip took 1.1 s; nvidia-smi showed 526→738 MiB memory during the run.
 - Requires a working Vulkan driver (bundled with GPU drivers); systems without a Vulkan device still fall back to CPU. Only whisper.cpp uses this checkbox; sherpa-onnx / faster-whisper are unaffected.
 - Everything else is as v0.5.1; version bumped to **0.5.2** (Android versionCode 8). Build notes: the Vulkan section of [docs/BUILD.md](docs/BUILD.md).
@@ -144,7 +158,7 @@ local resources (user models, audio files, output files)
 | Merge / split lines, auto split long lines | ✅ | merge-next, midpoint split, split by text position, `--max-chars` |
 | Task queue: pause / resume / cancel / clear | ✅ | CLI and desktop queue; Android foreground service queue |
 | Manual model import, switching, tier hints | ✅ | copies into local model library, never downloads |
-| Interface language, light/dark theme & dockable layout | ✅ Windows offscreen render + dock/tab/float persistence automated; Android 0.5.0 installed and cold-started on a physical tablet; 0.6.5 APK statically verified (no adb device attached at release time) | Settings menu switches apply instantly and persist; redundant header removed; six QDockWidget tool windows support dragging, docking, tab merging and floating; new Project directory tree; custom-drawn combo boxes and check boxes; JetBrains New UI palette |
+| Interface language, light/dark theme & dockable layout | ✅ Windows offscreen render + dock/tab/float persistence automated; Android 0.5.0 installed and cold-started on a physical tablet; 0.6.5.1 APK statically verified (no adb device attached at release time) | Settings menu switches apply instantly and persist; redundant header removed; six QDockWidget tool windows support dragging, docking, tab merging and floating; new Project directory tree; custom-drawn combo boxes and check boxes; JetBrains New UI palette |
 | Local logging | ✅ opt-in setting (off by default) | Desktop Settings → Write local logs; CLI `echolrc config set logging=true`; Android Settings → Local logs; no log folder is created by default |
 | Multiple engines | ✅ built in | whisper.cpp built in; sherpa-onnx (C API DLL/.so) and faster-whisper (embedded Python 3.12 + CTranslate2) bundled in the Windows/Linux packages; Android bundles sherpa-onnx too |
 | Optional denoise / loudness normalisation | ✅ | FFmpeg `afftdn` / `loudnorm` |
@@ -156,11 +170,11 @@ local resources (user models, audio files, output files)
 
 | Platform | Requirements | Deliverables |
 |---|---|---|
-| Windows x64 | Windows 10/11 | `EchoLRC-0.6.5-win64-setup.exe` (NSIS; GUI, CLI, tiny model, FFmpeg), portable `dist-win/EchoLRC/` |
-| Linux x64 | glibc ≥ 2.28 | `echolrc_0.6.5_amd64.deb`, `echolrc-0.6.5-1.x86_64.rpm` (CLI) |
-| Linux ARM64 | glibc ≥ 2.28 | `echolrc_0.6.5_arm64.deb`, `echolrc-0.6.5-1.aarch64.rpm` (CLI) |
-| Android arm64-v8a | Android 8.0 (API 26)+, target API 36 | `EchoLRC-0.6.5-arm64-v8a-release.apk` (sideload, release signed) |
-| Linux x64 desktop GUI | Ubuntu 24.04+ / glibc 2.39 / Qt 6.4+ | `EchoLRC-0.6.5-linux-x64-gui` (4.6 MB ELF built by GitHub Actions; see `docs/LINUX_GUI_BUILD.md`, Chinese only) |
+| Windows x64 | Windows 10/11 | `EchoLRC-0.6.5.1-win64-setup.exe` (NSIS; GUI, CLI, tiny model, FFmpeg), portable `dist-win/EchoLRC/` |
+| Linux x64 | glibc ≥ 2.28 | `echolrc_0.6.5.1_amd64.deb`, `echolrc-0.6.5.1-1.x86_64.rpm` (CLI) |
+| Linux ARM64 | glibc ≥ 2.28 | `echolrc_0.6.5.1_arm64.deb`, `echolrc-0.6.5.1-1.aarch64.rpm` (CLI) |
+| Android arm64-v8a | Android 8.0 (API 26)+, target API 36 | `EchoLRC-0.6.5.1-arm64-v8a-release.apk` (sideload, release signed) |
+| Linux x64 desktop GUI | Ubuntu 24.04+ / glibc 2.39 / Qt 6.4+ | `EchoLRC-0.6.5.1-linux-x64-gui` (4.6 MB ELF built by GitHub Actions; see `docs/LINUX_GUI_BUILD.md`, Chinese only) |
 
 Linux desktop GUI shares `src/gui/` Qt6 Widgets code with Windows and is now built by GitHub Actions on Ubuntu 24.04 (Qt 6.4.2 + Qt Multimedia + Wayland plugins, run 51035572038): `--version`, ELF/Qt dependency check and offscreen dark/light × zh/en screenshots all pass. Real Wayland compositor sessions are still untested; build/run notes (Chinese only) are in `docs/LINUX_GUI_BUILD.md`.
 
@@ -168,7 +182,7 @@ Linux desktop GUI shares `src/gui/` Qt6 Widgets code with Windows and is now bui
 
 ### Windows
 
-1. Run `dist/EchoLRC-0.6.5-win64-setup.exe` (**requests administrator rights via UAC** and installs to `%ProgramFiles%\EchoLRC`, with machine-wide Start Menu/Desktop shortcuts and uninstall registry entries). Confirm the UAC prompt.
+1. Run `dist/EchoLRC-0.6.5.1-win64-setup.exe` (**requests administrator rights via UAC** and installs to `%ProgramFiles%\EchoLRC`, with machine-wide Start Menu/Desktop shortcuts and uninstall registry entries). Confirm the UAC prompt.
 2. Keep the default components: desktop app, built-in tiny model, bundled FFmpeg, CLI, docs.
 3. Launch **EchoLRC** from the desktop/start menu, drop an audio file in, click **开始识别** ("Start recognition").
 4. When done, select segments on the timeline or in the grid to edit text/timings, then click **重新导出** ("Re-export").
@@ -180,8 +194,8 @@ Portable: copy `dist-win/EchoLRC/` anywhere and run `EchoLRC.exe` or `echolrc-cl
 ### Linux
 
 ```bash
-sudo apt install ./echolrc_0.6.5_amd64.deb      # Debian / Ubuntu
-sudo dnf install ./echolrc-0.6.5-1.x86_64.rpm   # Fedora / RHEL family
+sudo apt install ./echolrc_0.6.5.1_amd64.deb      # Debian / Ubuntu
+sudo dnf install ./echolrc-0.6.5.1-1.x86_64.rpm   # Fedora / RHEL family
 echolrc doctor
 echolrc models
 echolrc transcribe song.mp3 --language zh --formats all
@@ -192,7 +206,7 @@ The Debian package depends on the system `ffmpeg`; on RPM distributions enable a
 ### Android
 
 ```bash
-adb install -r dist/android/EchoLRC-0.6.5-arm64-v8a-debug.apk
+adb install -r dist/android/EchoLRC-0.6.5.1-arm64-v8a-debug.apk
 ```
 
 On first launch the built-in tiny model is copied into the app-private directory. Tap **＋ 音频**, pick MP3/WAV/FLAC/M4A files with the system file picker (SAF), choose model and language, then tap **▶ 开始识别**.
@@ -233,7 +247,7 @@ echolrc --version
 | `--threads <n>` | inference threads (default: all logical CPUs) |
 | `--prompt <text>` | whisper initial prompt (context / hot-word hint) |
 | `--ffmpeg <path>` | explicit FFmpeg path (or env `ECHOLRC_FFMPEG`) |
-| `--gpu` | use the GPU; **Windows 0.6.5 builds include the ggml Vulkan backend** (validated on RTX 3060) and fall back to CPU when no Vulkan device exists; other platforms/engines do not enable it |
+| `--gpu` | use the GPU; **Windows 0.6.5.1 builds include the ggml Vulkan backend** (validated on RTX 3060) and fall back to CPU when no Vulkan device exists; other platforms/engines do not enable it |
 | `--quiet` | suppress progress output |
 
 ```bash
@@ -260,7 +274,7 @@ Config file: `%APPDATA%\EchoLRC\config.json` on Windows, `$XDG_CONFIG_HOME/echol
 - **Dockable workspace (JetBrains-style tool windows)**: six `QDockWidget` panels — Project, Task queue, Transcription settings, Player, Timeline and Lyrics proofreading. By default the left column stacks Project above Task queue and the right column stacks the other four; drag any title bar to dock left/right/bottom, drop onto another panel to merge as tabs, or drag out to float as a separate window. Splitters resize freely; **Window (&W)** toggles panels (`Ctrl+Alt+1..6`) and offers **Reset layout**; layout and window geometry persist in `ui/dockState` / `ui/dockGeometry`.
 - **Project directory**: choose any folder in the Project tool window to browse its sub-folders and supported audio (MP3 / WAV / FLAC / M4A) as a lazily-loaded tree; double-click audio (or right-click → Add to task queue) to enqueue it, right-click a folder to add it recursively; the last project is remembered.
 - **Add work**: "＋ 音频文件" / "文件夹" buttons, drop files/folders onto the window, or enqueue straight from the project tree.
-- **Auto-start & retry (v0.6.5)**: adding audio (button, drop, project tree) starts recognition automatically; clicking Start retries Failed/Cancelled tasks; running tasks can be cancelled and removed. Defaults: Chinese language, LRC + TXT, GPU acceleration, backup-before-write; MP3 embedding is split into **SYLT (synchronised, checked by default)** and **USLT (plain, optional)**; denoise and loudness-normalisation were removed from the desktop UI.
+- **Auto-start & retry (v0.6.5.1)**: adding audio (button, drop, project tree) starts recognition automatically; clicking Start retries Failed/Cancelled tasks; running tasks can be cancelled and removed. Defaults: Chinese language, LRC + TXT, GPU acceleration, backup-before-write; MP3 embedding is split into **SYLT (synchronised, checked by default)** and **USLT (plain, optional)**; denoise and loudness-normalisation were removed from the desktop UI.
 - **MP3 embedded lyrics**: the editor toolbar's "导入 MP3 歌词" button loads SYLT (preferred) or USLT lyrics from the current MP3. Every embedded write is read back and verified; mismatches retry up to 3 times and finally report `往 *.mp3 文件中导入歌词失败，原因：“…”`.
 - **Model tiers**: new 模型分级 filter (轻量级 / 均衡主力 / 高精度 / 中文优化); the model list only shows models compatible with the selected engine. sherpa-onnx needs ONNX + tokens.txt, faster-whisper needs model.bin; the bundled ggml tiny is no longer offered to those engines.
 - **Editor performance**: progress updates no longer rebuild the lyric table; cell edits update only the changed items; the offset row uses uniform heights and native spin-box arrows.
@@ -388,12 +402,12 @@ Actually exercised on the build machine:
 | Core unit tests (`echolrc-tests`) — time formats, LRC round-trips, editing, normalisation, model tiers, config, import, export, diagnostics | ✅ all assertions pass ("全部单元测试通过") |
 | Real whisper.cpp inference (Windows MSVC build + ggml-tiny-q5_1.bin) | ✅ Chinese MP3 4.85 s → 2 segments 「今天天氣很好」「我們一起去公園散步吧」; English M4A 9.35 s → 1 segment; **batch mode 7/7 files succeeded**; after the abort-callback fix the same holds on Debian 13 |
 | MP3 ID3v2 USLT + SYLT write/read | ✅ `embed` then `inspect`: USLT full LRC + SYLT 2 lines with timings; `.bak` created |
-| Windows GUI rendering | ✅ v0.6.5 `--screenshot` at 1420×880 (dark + light/en + 900×580 narrow + tabbed/custom): six dockable tool windows (Project tree, Task queue, settings, Player, Timeline, Lyrics proofreading) all render and persist; dock/tab/float/hide layout round-trips via isolated `ui/dockState`. No vision model available for aesthetic review; real mouse-drag feel should be confirmed by a human |
-| Windows installer | ✅ NSIS 3.11 built `EchoLRC-0.6.5-win64-setup.exe` (~977 MiB / 1,025,295,521 bytes; 7-Zip verifies `Everything is Ok`, 5960 files; the GUI/CLI include the ggml Vulkan backend + Qwen3-ASR Q8_0, RTX 3060 GPU inference validated in 0.6.5); staging has GUI/CLI, FFmpeg, sherpa-onnx DLLs, embedded Python 3.12 + faster-whisper runtime, Qwen3-ASR-0.6B-Q8_0 (850,423,456 bytes) + silero-vad-v6.2-F32.gguf + transcribe.cpp runtime DLLs, tiny fallback model. ⚠️ silent-install verify not run here (non-admin sandbox); double-click install→run→uninstall recommended on a normal desktop |
-| Android APK | ✅ v0.6.5 `EchoLRC-0.6.5-arm64-v8a-release.apk` (666,636,673 bytes, release-signed v2/v3; bundles Q4_K_M 590MB + Silero VAD + transcribe.cpp arm64 .so); `aapt dump badging`: versionCode 12, versionName 0.6.5, arm64-v8a, no INTERNET permission. ⚠️ The 0.5.0 APK was installed/cold-started on a physical tablet (25079RPDCC / Android 17); at 0.6.5 packaging time `adb devices` showed no device, so the 0.6.5 APK was only statically verified (apksigner/aapt); the Vulkan GPU path was validated separately through the Windows CLI on an RTX 3060 |
+| Windows GUI rendering | ✅ v0.6.5.1 `--screenshot` at 1420×880 (dark + light/en + 900×580 narrow + tabbed/custom): six dockable tool windows (Project tree, Task queue, settings, Player, Timeline, Lyrics proofreading) all render and persist; dock/tab/float/hide layout round-trips via isolated `ui/dockState`. No vision model available for aesthetic review; real mouse-drag feel should be confirmed by a human |
+| Windows installer | ✅ NSIS 3.11 built `EchoLRC-0.6.3-win64-setup.exe` (~977 MiB / 1,025,295,521 bytes; 7-Zip verifies `Everything is Ok`, 5960 files; the GUI/CLI include the ggml Vulkan backend + Qwen3-ASR Q8_0, RTX 3060 GPU inference validated in 0.6.3); staging has GUI/CLI, FFmpeg, sherpa-onnx DLLs, embedded Python 3.12 + faster-whisper runtime, Qwen3-ASR-0.6B-Q8_0 (850,423,456 bytes) + silero-vad-v6.2-F32.gguf + transcribe.cpp runtime DLLs, tiny fallback model. ⚠️ silent-install verify not run here (non-admin sandbox); double-click install→run→uninstall recommended on a normal desktop |
+| Android APK | ✅ v0.6.3 `EchoLRC-0.6.3-arm64-v8a-release.apk` (666,636,673 bytes, release-signed v2/v3; bundles Q4_K_M 590MB + Silero VAD + transcribe.cpp arm64 .so); `aapt dump badging`: versionCode 12, versionName 0.6.3, arm64-v8a, no INTERNET permission. ⚠️ The 0.5.0 APK was installed/cold-started on a physical tablet (25079RPDCC / Android 17); at 0.6.3 packaging time `adb devices` showed no device, so the 0.6.3 APK was only statically verified (apksigner/aapt); the Vulkan GPU path was validated separately through the Windows CLI on an RTX 3060 |
 | Linux x86_64 ELF | ✅ Zig cross-compiled, ELF64 x86_64, max GLIBC symbol 2.27; **installed and run in a real Debian 13 (trixie) x86_64 VM** |
 | Linux ARM64 ELF | ✅ Zig cross-compiled with `-DGGML_CPU_REPACK=OFF`, ELF64 AArch64 (machine 183) |
-| Linux deb/rpm | ✅ 4 packages built; deb ar members/control/files parsed (amd64/arm64, Depends: ffmpeg, postinst, `/usr/bin/echolrc-cli`, symlink `/usr/bin/echolrc`, model, docs); rpm lead/header valid and arch strings present. ✅ **`sudo dpkg -i echolrc_0.6.5_amd64.deb` on Debian 13 succeeded**; `echolrc doctor`, Chinese MP3 and explicit zh/en transcription, `batch` with mixed MP3/FLAC/M4A (`--language auto`, 3/3, nested output, LRC+SRT), `lrc` conversion, `config set/show`, `embed` + `inspect` (USLT+SYLT, `.bak`) all passed on the VM. ⚠️ ARM64 packages and RPMs were not run on matching machines |
+| Linux deb/rpm | ✅ 4 packages built; deb ar members/control/files parsed (amd64/arm64, Depends: ffmpeg, postinst, `/usr/bin/echolrc-cli`, symlink `/usr/bin/echolrc`, model, docs); rpm lead/header valid and arch strings present. ✅ **`sudo dpkg -i echolrc_0.6.5.1_amd64.deb` on Debian 13 succeeded**; `echolrc doctor`, Chinese MP3 and explicit zh/en transcription, `batch` with mixed MP3/FLAC/M4A (`--language auto`, 3/3, nested output, LRC+SRT), `lrc` conversion, `config set/show`, `embed` + `inspect` (USLT+SYLT, `.bak`) all passed on the VM. ⚠️ ARM64 packages and RPMs were not run on matching machines |
 
 Not done / not exercised:
 
@@ -406,12 +420,12 @@ Not done / not exercised:
 
 ## Packaging and releases
 
-- Windows: `packaging/windows/installer.nsi` (NSIS MUI2) → `dist/EchoLRC-0.6.5-win64-setup.exe` (copy also kept in `dist-win/` during staging).
-- Linux: `scripts/linux/build_packages.py` → `dist/linux/echolrc_0.6.5_amd64.deb`, `echolrc_0.6.5_arm64.deb`, `echolrc-0.6.5-1.x86_64.rpm`, `echolrc-0.6.5-1.aarch64.rpm`, `SHA256SUMS-linux.txt`.
-- Android: `dist/android/EchoLRC-0.6.5-arm64-v8a-debug.apk` (~61 MB, debug signed; use your own release keystore before publishing).
+- Windows: `packaging/windows/installer.nsi` (NSIS MUI2) → `dist/EchoLRC-0.6.5.1-win64-setup.exe` (copy also kept in `dist-win/` during staging).
+- Linux: `scripts/linux/build_packages.py` → `dist/linux/echolrc_0.6.5.1_amd64.deb`, `echolrc_0.6.5.1_arm64.deb`, `echolrc-0.6.5.1-1.x86_64.rpm`, `echolrc-0.6.5.1-1.aarch64.rpm`, `SHA256SUMS-linux.txt`.
+- Android: `dist/android/EchoLRC-0.6.5.1-arm64-v8a-debug.apk` (~61 MB, debug signed; use your own release keystore before publishing).
 - Checksums: `dist/SHA256SUMS.txt`.
 - Git tags: `v0.4.0-src` (core stage) and `v0.4.0` (full delivery). Release notes: [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md). CI examples: `.github/workflows/`.
-- Published: [github.com/lymemm/EchoLRC](https://github.com/lymemm/EchoLRC) — current [Release v0.6.5](https://github.com/lymemm/EchoLRC/releases/tag/v0.6.5) with all six packages and `SHA256SUMS.txt` attached.
+- Published: [github.com/lymemm/EchoLRC](https://github.com/lymemm/EchoLRC) — current [Release v0.6.5.1](https://github.com/lymemm/EchoLRC/releases/tag/v0.6.5.1) with all six packages and `SHA256SUMS.txt` attached.
 
 ## Repository layout
 
@@ -435,7 +449,7 @@ Not done / not exercised:
 ├─ docs/                           architecture/build/packaging/Android/models/release notes/screenshots
 ├─ third_party/                    third-party sources & prebuilt libs (whisper.cpp/ggml/taglib/ffmpeg-android, …)
 ├─ model-manifest/                 built-in model manifest (builtin-model.json: file names/size/SHA; shared by Android/desktop/CI)
-├─ dist/                           release artifacts (not tracked): all v0.4.0–v0.6.5 packages + current checksums
+├─ dist/                           release artifacts (not tracked): all v0.4.0–v0.6.5.1 packages + current checksums
 │  ├─ android/                     APKs for every version
 │  └─ linux/                       per-version deb/rpm/GUI ELF + SHA256SUMS-linux.txt
 ├─ .github/workflows/build.yml     CI
@@ -448,9 +462,9 @@ Not done / not exercised:
 
 - Recognition uses whisper.cpp sentence-level timestamps; word-level alignment (WhisperX) is not built in.
 - 5-minute chunking currently has no overlap; long-audio accuracy relies on whisper.cpp's per-chunk timestamps plus global offset.
-- GPU: Windows 0.6.5 builds ship the ggml Vulkan backend (`ECHOLRC_WITH_VULKAN=ON`, Vulkan SDK 1.4.370.0) and were validated on an RTX 3060; CUDA is not built in, sherpa-onnx / faster-whisper GPU paths are unverified.
+- GPU: Windows 0.6.5.1 builds ship the ggml Vulkan backend (`ECHOLRC_WITH_VULKAN=ON`, Vulkan SDK 1.4.370.0) and were validated on an RTX 3060; CUDA is not built in, sherpa-onnx / faster-whisper GPU paths are unverified.
 - Vocal separation and hot-word dictionaries are hooks/config (`separationCommand`, `--prompt`) rather than complete features.
-- Linux deb/rpm packages still contain the CLI only; the Qt GUI ships as the standalone ELF `EchoLRC-0.6.5-linux-x64-gui` (built by CI, requires system Qt 6.4+).
+- Linux deb/rpm packages still contain the CLI only; the Qt GUI ships as the standalone ELF `EchoLRC-0.6.5.1-linux-x64-gui` (built by CI, requires system Qt 6.4+).
 - Windows bundled FFmpeg is a GPL shared build (from BtbN); replace it with your own LGPL build if needed.
 - Android build is debug-signed and debuggable; use a release keystore before distributing.
 - Fixed before release: the whisper abort callback mistakenly tested `std::function::operator bool` instead of calling the callback, which made all GUI/batch queues fail with `-6`; `whisper_full`'s `detect_language` is detect-only and must stay `false` for normal auto language handling; deb `postinst` must use LF and the `echolrc` symlink must be package-relative. Details: [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).

@@ -100,86 +100,122 @@ public final class ModelStore {
         return "asr".equals(role) ? BUILTIN_QWEN_MODEL : VAD_MODEL;
     }
 
-    private static String sha256Hex(File file) {
-        try (InputStream in = new java.io.FileInputStream(file)) {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] buf = new byte[4 * 1024 * 1024];
-            int n;
-            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
-            StringBuilder sb = new StringBuilder();
-            for (byte b : md.digest()) sb.append(String.format("%02x", b & 0xff));
-            return sb.toString();
-        } catch (Exception e) {
-            return "";
+    // v0.6.5.1：启动验证缓存后缀 <model>.verified，内容为 sha256|size|lastModified。mtime/size 未变时跳过全量哈希；
+    // 文件被修改/替换/缓存缺失时重新计算 SHA-256，避免每次启动都对 590MB 模型做全量哈希。
+    private static final String VERIFY_CACHE_SUFFIX = ".verified";
+    public static volatile String lastBuiltinModelError = "";
+
+    private static String verifyCacheKey(File f, BuiltinModel spec) {
+        return spec.sha256.toLowerCase() + "|" + f.length() + "|" + f.lastModified();
+    }
+
+    private static void writeVerifyCache(File f, BuiltinModel spec) {
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(new File(f.getAbsolutePath() + VERIFY_CACHE_SUFFIX))) {
+            out.write(verifyCacheKey(f, spec).getBytes(StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
         }
     }
 
-    private static boolean verifyFile(File file, BuiltinModel expected) {
-        if (!file.isFile() || file.length() != expected.sizeBytes) return false;
-        if (expected.sha256.isEmpty()) return false;
-        return expected.sha256.equals(sha256Hex(file));
+    private static boolean isIntactVerified(File f, BuiltinModel spec) {
+        if (spec == null) return f.isFile() && f.length() > 500L * 1024 * 1024;
+        if (!f.isFile() || f.length() != spec.sizeBytes) return false;
+        final File cache = new File(f.getAbsolutePath() + VERIFY_CACHE_SUFFIX);
+        try {
+            if (cache.isFile()) {
+                final byte[] raw = java.nio.file.Files.readAllBytes(cache.toPath());
+                if (new String(raw, StandardCharsets.UTF_8).equals(verifyCacheKey(f, spec))) return true;
+            }
+        } catch (Exception ignored) {
+        }
+        if (!ModelFileTransaction.matches(f, spec.sizeBytes, spec.sha256)) return false;
+        writeVerifyCache(f, spec);
+        return true;
     }
 
-    /** 写入并校验 .part 后事务式替换：旧文件先改名备份，新文件 rename 成功才删备份，失败回滚旧文件。 */
-    private static boolean copyAsset(Context context, String asset, File dest, BuiltinModel expected) {
+    /** 极旧 APK 无 manifest 时的 legacy 回退（无哈希校验，仅用于兼容旧资源）；0.6.4+ 的正常路径都有 Manifest。 */
+    private static boolean copyLegacyAsset(Context context, String asset, File dest) {
         final File tmp = new File(dest.getAbsolutePath() + ".part");
-        try (InputStream in = context.getAssets().open(asset);
-             FileOutputStream out = new FileOutputStream(tmp)) {
+        try (InputStream in = context.getAssets().open(asset); FileOutputStream out = new FileOutputStream(tmp)) {
             byte[] buf = new byte[4 * 1024 * 1024];
             int n;
             while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
             out.flush();
-            try { out.getFD().sync(); } catch (Exception ignored) {}
+            out.getFD().sync();
+            if (dest.exists()) dest.delete();
+            return tmp.renameTo(dest);
         } catch (Exception e) {
-            if (tmp.exists()) tmp.delete();
-            return false;
-        }
-        if (expected != null && !verifyFile(tmp, expected)) {
             tmp.delete();
             return false;
         }
+    }
+
+    private static File recoverBuiltinFile(File dest, BuiltinModel spec) {
+        if (spec == null) return dest;
         final File backup = new File(dest.getAbsolutePath() + ".bak");
-        if (backup.exists()) backup.delete();
-        final boolean hadDest = dest.exists();
-        if (hadDest && !dest.renameTo(backup)) { tmp.delete(); return false; }
-        if (!tmp.renameTo(dest)) {
-            tmp.delete();
-            if (hadDest) backup.renameTo(dest);
-            return false;
-        }
-        if (hadDest) backup.delete();
-        return true;
+        final ModelFileTransaction.Outcome rec = ModelFileTransaction.recoverBackup(dest, backup, spec.sizeBytes, spec.sha256, ModelFileTransaction.NONE);
+        if (!rec.ok) { lastBuiltinModelError = rec.error; return null; }
+        return dest;
     }
 
     /**
-     * 首次启动时从 assets 复制内置 Qwen3-ASR Q4_K_M（约 590 MB）与 Silero VAD。
-     * v0.6.4：文件名、大小、SHA-256 由 builtin-model.json 提供。
-     * v0.6.5：复制/替换前校验 .part 大小与 SHA-256；替换采用备份+回滚事务；已有损坏文件即使 marker 存在也修复；
-     *           marker 只表示“用户主动删除后不再自动复制”，不表示文件一定健康。
+     * v0.6.5.1：内置模型事务安装/恢复。
+     * - 先用 recoverBackup 处理 .bak（dest 缺失/损坏但备份有效 → 回滚）；
+     * - 再按 size/mtime 的验证缓存决定是否全量 SHA；缓存失效则重算；
+     * - 重新复制走 ModelFileTransaction.install（.part→fsync→校验→备份→替换→回滚/报告失败）。
+     * marker 只表示“用户主动删除后不自动重装”；有 .bak/.part 残余或损坏文件时仍恢复/修复。
+     */
+    private static File ensureBuiltinFile(Context context, File dir, String fallbackName, BuiltinModel spec, File marker, boolean respectDeletionMarker) {
+        final String name = spec != null && !spec.fileName.isEmpty() ? spec.fileName : fallbackName;
+        final File dest = new File(dir, name);
+        final File backup = new File(dest.getAbsolutePath() + ".bak");
+        final File part = new File(dest.getAbsolutePath() + ".part");
+        if (spec != null) {
+            if (recoverBuiltinFile(dest, spec) == null) return null;
+            if (isIntactVerified(dest, spec)) {
+                part.delete();
+                return dest;
+            }
+        } else if (dest.isFile() && dest.length() > 500L * 1024 * 1024) {
+            return dest;
+        } else if (!dest.exists() && marker != null && marker.exists()) {
+            return null;
+        }
+        if (respectDeletionMarker && !dest.exists() && marker != null && marker.exists() && !backup.exists() && !part.exists()) {
+            return null;  // 用户明确删除且无崩溃残留
+        }
+        final String asset = spec != null && !spec.assetPath.isEmpty() ? spec.assetPath : "models/" + name;
+        if (spec != null) {
+            try (InputStream in = context.getAssets().open(asset)) {
+                final ModelFileTransaction.Outcome inst = ModelFileTransaction.install(in, dest, spec.sizeBytes, spec.sha256, ModelFileTransaction.NONE);
+                if (!inst.ok) { lastBuiltinModelError = inst.error; return null; }
+                writeVerifyCache(dest, spec);
+                return dest;
+            } catch (Exception e) {
+                lastBuiltinModelError = "cannot read asset " + asset + ": " + e;
+                return null;
+            }
+        }
+        if (!copyLegacyAsset(context, asset, dest)) { lastBuiltinModelError = "legacy asset copy failed"; return null; }
+        return dest;
+    }
+
+    /**
+     * 首次启动时从 assets 复制内置 Qwen3-ASR Q4_K_M（约 590 MB）与 Silero VAD；v0.6.5.1 起使用事务+恢复状态机。
+     * 已有文件走验证缓存（mtime/size 变化才重算 SHA），减少启动耗时。
      */
     public static File ensureBuiltinModel(Context context) {
-        File dir = modelsDir(context);
-        BuiltinModel asrSpec = manifestModel(context, "asr");
-        BuiltinModel vadSpec = manifestModel(context, "vad");
-        String asrName = asrSpec != null && !asrSpec.fileName.isEmpty() ? asrSpec.fileName : BUILTIN_QWEN_MODEL;
-        String vadName = vadSpec != null && !vadSpec.fileName.isEmpty() ? vadSpec.fileName : VAD_MODEL;
-        File dest = new File(dir, asrName);
-        File marker = new File(context.getFilesDir(), ".builtin_qwen3_model_installed");
-        if (!dest.exists() && marker.exists()) return null;  // 用户已主动删除，不自动重装
-        boolean asrPresent = dest.isFile() && (asrSpec != null ? verifyFile(dest, asrSpec) : dest.length() > 500L * 1024 * 1024);
-        if (!asrPresent) {
-            String asrAsset = asrSpec != null && !asrSpec.assetPath.isEmpty() ? asrSpec.assetPath : "models/" + asrName;
-            // copyAsset 内部会校验 .part 的 size/SHA256，先备份旧文件，再原子替换；失败回滚旧文件。
-            if (!copyAsset(context, asrAsset, dest, asrSpec)) return null;
-        }
-        File vad = new File(dir, vadName);
-        boolean vadPresent = vad.isFile() && (vadSpec != null ? verifyFile(vad, vadSpec) : vad.length() > 1024 * 1024);
-        if (!vadPresent) {
-            String vadAsset = vadSpec != null && !vadSpec.assetPath.isEmpty() ? vadSpec.assetPath : "models/" + vadName;
-            if (!copyAsset(context, vadAsset, vad, vadSpec)) vad.delete();
-        }
+        lastBuiltinModelError = "";
+        final File dir = modelsDir(context);
+        final BuiltinModel asrSpec = manifestModel(context, "asr");
+        final BuiltinModel vadSpec = manifestModel(context, "vad");
+        final File dirMarker = new File(context.getFilesDir(), ".builtin_qwen3_model_installed");
+        final File dest = ensureBuiltinFile(context, dir, BUILTIN_QWEN_MODEL, asrSpec, dirMarker, true);
+        if (dest == null) return null;
+        final String vadName = vadSpec != null && !vadSpec.fileName.isEmpty() ? vadSpec.fileName : VAD_MODEL;
+        final File vadFile = ensureBuiltinFile(context, dir, vadName, vadSpec, null, false);
+        if (vadFile == null) return null;
         try {
-            if (!marker.exists()) marker.createNewFile();
+            if (!dirMarker.exists()) dirMarker.createNewFile();
         } catch (Exception ignored) {
         }
         return dest;

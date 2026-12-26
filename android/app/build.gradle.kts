@@ -11,8 +11,8 @@ android {
         applicationId = "com.lymemm.echolrc"
         minSdk = 26
         targetSdk = 36
-        versionCode = 14
-        versionName = "0.6.5"
+        versionCode = 15
+        versionName = "0.6.5.1"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

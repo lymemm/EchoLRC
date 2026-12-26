@@ -1,6 +1,6 @@
 # EchoLRC 模型 Manifest 规范（草案 v1）
 
-> 状态：**规范草案；v0.6.5 已落地内置模型部分**（`model-manifest/builtin-model.json`、Android ModelStore 读取/大小/SHA 校验、CI 脚本）。完整 C++ ModelRegistry 与 ASR/Alignment/Runtime 多类目 Manifest 仍是后续阶段；现有 `classifyModel` 文件名分类仍作 legacy fallback。
+> 状态：**规范草案；v0.6.5.1 已落地内置模型部分**（`model-manifest/builtin-model.json`、Android ModelStore 读取/大小/SHA 校验、CI 脚本）。完整 C++ ModelRegistry 与 ASR/Alignment/Runtime 多类目 Manifest 仍是后续阶段；现有 `classifyModel` 文件名分类仍作 legacy fallback。
 
 ## 1. 目的与边界
 
@@ -117,12 +117,12 @@ Qwen3-ASR-0.6B-Q8/
 
 - 目标：安装包最多内置一款 ASR 模型，不内置 Alignment 模型；目标安装包 < 1.5 GB，硬上限 < 2 GB。Android 仅 arm64-v8a，避免多 ABI 堆叠；APK 应统计压缩后大小 + 安装后占用 + 首次复制临时空间。
 - 候选内置：**Whisper large-v3-turbo Q5_0（约 574 MB）**；理由：现有 whisper.cpp 依赖，自带原生时间信息，无需新增运行时。若更偏歌词优先，也可评估 Qwen3-ASR-0.6B Q8_0，但首次安装无 Alignment 时时间戳只能是估算/原生段级，不是逐字对齐。
-- **当前 v0.6.5 实际不是上述目标**：Windows 内置 Qwen3-ASR-0.6B-Q8_0（850 MB）+ Silero VAD + tiny 回退；Android 打包时加入 Qwen3-ASR-0.6B-Q4_K_M（约 590 MB）+ Silero VAD（两者为本地大文件，不入 git；git 只跟踪 tiny）。Android `ModelStore.java` 仍写死 `BUILTIN_QWEN_MODEL` / `VAD_MODEL`。是否切换内置 Whisper Turbo、如何迁移旧用户模型、如何更新 Android 资源，是阶段 1/决策项，不能直接假定。
+- **当前 v0.6.5.1 实际不是上述目标**：Windows 内置 Qwen3-ASR-0.6B-Q8_0（850 MB）+ Silero VAD + tiny 回退；Android 打包时加入 Qwen3-ASR-0.6B-Q4_K_M（约 590 MB）+ Silero VAD（两者为本地大文件，不入 git；git 只跟踪 tiny）。Android `ModelStore.java` 仍写死 `BUILTIN_QWEN_MODEL` / `VAD_MODEL`。是否切换内置 Whisper Turbo、如何迁移旧用户模型、如何更新 Android 资源，是阶段 1/决策项，不能直接假定。
 - 其余五款 ASR + Alignment 模型应走独立 Release 资产/用户主动导入，不塞进主安装包。
 
 ## 7. 文档/CI 生成（后续）
 
-Manifest 应成为单一事实来源，用脚本生成：`MODEL_DOWNLOADS.md` 的模型表/大小/SHA、README 支持语言表、Release 资产列表、`SHA256SUMS`、CI 的 Manifest 校验。CI 至少检查：声明的内置模型存在、字节数/SHA 匹配、Java/desktop 引用同一模型 ID、APK/安装包实际包含的模型与 Manifest 一致。未实现前，现有 `docs/MODEL_DOWNLOADS.md` 与 README 仍为人工维护的 0.6.5 事实文档。
+Manifest 应成为单一事实来源，用脚本生成：`MODEL_DOWNLOADS.md` 的模型表/大小/SHA、README 支持语言表、Release 资产列表、`SHA256SUMS`、CI 的 Manifest 校验。CI 至少检查：声明的内置模型存在、字节数/SHA 匹配、Java/desktop 引用同一模型 ID、APK/安装包实际包含的模型与 Manifest 一致。未实现前，现有 `docs/MODEL_DOWNLOADS.md` 与 README 仍为人工维护的 0.6.5.1 事实文档。
 
 ## 8. 示例（目标形态，非已发布事实）
 

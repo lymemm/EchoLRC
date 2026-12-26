@@ -10,6 +10,7 @@
 #include <iomanip>
 #include <regex>
 #include <sstream>
+#include <limits>
 
 namespace echolrc {
 
@@ -222,11 +223,15 @@ std::vector<Token> sliceTokensExact(const std::vector<Token> &tokens, const Toke
 }
 
 // 无法建立文本↔token 对应时：按时间中点分配到 [rangeStartSample, rangeEndSample)（末段包含终点），不丢原始 token，但标 Estimated。
-std::vector<Token> tokensByTimeRange(const std::vector<Token> &tokens, int64_t rangeStartSample, int64_t rangeEndSample, bool lastRange) {
+std::vector<Token> tokensByTimeRange(const std::vector<Token> &tokens, int64_t rangeStartSample, int64_t rangeEndSample, bool lastRange, bool includeUntimed = false) {
     std::vector<Token> out;
     for (const auto &tok : tokens) {
         const int64_t mid = (tok.startSample >= 0 && tok.endSample >= 0) ? tok.startSample + (tok.endSample - tok.startSample) / 2 : tok.startSample;
-        if (mid < 0) continue;  // 无时间信息的 token 不能安全分配；上层会在编码时标 total source Estimated
+        if (mid < 0) {
+            // v0.6.5.1：无时间信息的原始 Token 不能静默丢失。按调用方约定归入首段/左段，标记 Unknown（不冒充 Native/Estimated）。
+            if (includeUntimed) { Token t = tok; t.timestampSource = TimestampSource::Unknown; out.push_back(std::move(t)); }
+            continue;
+        }
         const bool afterStart = mid >= rangeStartSample;
         const bool beforeEnd = lastRange ? mid <= rangeEndSample : mid < rangeEndSample;
         if (afterStart && beforeEnd) { Token t = tok; t.timestampSource = TimestampSource::Estimated; out.push_back(std::move(t)); }
@@ -424,14 +429,44 @@ void splitSegmentAtDisplayChar(std::vector<Segment> &segments, std::size_t index
         seg.tokens = sliceTokensExact(seg.tokens, map, 0, pos);
     } else {
         // 文本已被编辑或 token 文本不匹配：原始 tokens 仍按时间归属保留，但不再声称与编辑文本精确 Native 对应。
-        second.tokens = tokensByTimeRange(seg.tokens, splitS, segEndS, true);
-        seg.tokens = tokensByTimeRange(seg.tokens, segStartS, splitS, false);
+        second.tokens = tokensByTimeRange(seg.tokens, splitS, segEndS, true, false);
+        seg.tokens = tokensByTimeRange(seg.tokens, segStartS, splitS, false, true);
     }
     seg.end = atSeconds;
     seg.text = trim(left);
     seg.timestampSource = TimestampSource::Manual;
     seg.texts.rawText = rawSplit.first; seg.texts.normalizedText = normSplit.first; seg.texts.editedText = editSplit.first;
     segments.insert(segments.begin() + static_cast<std::ptrdiff_t>(index + 1), std::move(second));
+}
+
+// 精确映射时：码点位置正好是 Token 边界 → 取前后 Token 时间中点；落在 Token 内部 → 按起止采样比例插值。
+// 无法匹配/无效采样时回退到 Segment 起止按码点比例的估算（该结果属于 Estimated，而不是 Native）。
+double timeAtDisplayChar(const Segment &seg, const TokenDisplayMap &map, std::size_t cp, std::size_t totalCps) {
+    if (cp == 0) return seg.start;
+    if (cp >= totalCps) return seg.end;
+    if (map.exact) {
+        for (std::size_t i = 0; i < seg.tokens.size(); ++i) {
+            const std::size_t a = map.dispBegin[i], b = map.dispEnd[i];
+            if (b <= a) continue;
+            if (cp == b && i + 1 < seg.tokens.size()) {
+                const auto &ta = seg.tokens[i], &tb = seg.tokens[i + 1];
+                if (ta.endSample >= 0 && tb.startSample >= 0) {
+                    const double t = samplesToSeconds((ta.endSample + tb.startSample) / 2, kAsrTimelineSampleRate);
+                    return std::max(seg.start, std::min(seg.end, t));
+                }
+            }
+            if (cp > a && cp < b) {
+                const auto &tok = seg.tokens[i];
+                if (tok.startSample >= 0 && tok.endSample >= tok.startSample) {
+                    const double ratio = static_cast<double>(cp - a) / static_cast<double>(b - a);
+                    const double t = samplesToSeconds(tok.startSample + static_cast<int64_t>(std::llround((tok.endSample - tok.startSample) * ratio)), kAsrTimelineSampleRate);
+                    return std::max(seg.start, std::min(seg.end, t));
+                }
+            }
+        }
+    }
+    const double duration = std::max(0.0, seg.end - seg.start);
+    return seg.start + duration * static_cast<double>(cp) / static_cast<double>(std::max<std::size_t>(1, totalCps));
 }
 
 // 精确映射下找与 atSeconds 最近的 token 边界（返回 display 码点位置）；失败返回 false。
@@ -520,14 +555,29 @@ std::vector<Segment> parseLrc(const std::string &lrc) {
 std::vector<Segment> shiftSegments(const std::vector<Segment> &segments, double deltaSeconds) {
     auto out = segments;
     if (std::fabs(deltaSeconds) < 1e-12) return out;
+    // v0.6.5.1 行为约定：NaN/Inf 偏移视为无效输入，不修改数据；有限偏移把 Segment 与 Token 一起平移；
+    // 跨零/负偏移时结果整体钳制到 0（start/end 均不小于 0，Token 采样位置也不小于 0），保证时间轴不出现负值。
+    if (!std::isfinite(deltaSeconds)) return out;
     const int64_t deltaSamples = secondsToSamples(deltaSeconds, kAsrTimelineSampleRate);
+    auto shiftedSample = [deltaSamples](int64_t s) -> int64_t {
+        if (s < 0) return s;
+        const long double v = static_cast<long double>(s) + static_cast<long double>(deltaSamples);
+        if (v <= 0) return 0;
+        if (v >= static_cast<long double>(std::numeric_limits<int64_t>::max())) return std::numeric_limits<int64_t>::max();
+        return static_cast<int64_t>(v);
+    };
     for (auto &seg : out) {
-        seg.start += deltaSeconds;
-        seg.end += deltaSeconds;
+        double ns = seg.start + deltaSeconds;
+        double ne = seg.end + deltaSeconds;
+        if (!std::isfinite(ns) || !std::isfinite(ne)) continue;  // 极端双精度溢出：不产生 inf/NaN 时间轴
+        if (ns < 0.0) ns = 0.0;
+        if (ne < 0.0) ne = 0.0;
+        if (ne < ns) ne = ns;
+        seg.start = ns; seg.end = ne;
         seg.timestampSource = TimestampSource::Manual;  // 用户整体移动时间轴
         for (auto &tok : seg.tokens) {
-            if (tok.startSample >= 0) tok.startSample = std::max<int64_t>(0, tok.startSample + deltaSamples);
-            if (tok.endSample >= 0) tok.endSample = std::max<int64_t>(0, tok.endSample + deltaSamples);
+            if (tok.startSample >= 0) tok.startSample = shiftedSample(tok.startSample);
+            if (tok.endSample >= 0) tok.endSample = shiftedSample(tok.endSample);
             if (tok.endSample >= 0 && tok.endSample < tok.startSample) tok.endSample = tok.startSample;
             tok.timestampSource = TimestampSource::Manual;
         }
@@ -632,17 +682,22 @@ bool splitSegmentByText(std::vector<Segment> &segments, std::size_t index, std::
 void normalizeSegments(std::vector<Segment> &segments, double audioDuration) {
     std::vector<Segment> sorted;
     sorted.reserve(segments.size());
+    auto degradeBoundary = [](Segment &s) {
+        if (s.timestampSource != TimestampSource::Unknown) s.timestampSource = TimestampSource::Estimated;
+    };
     for (auto seg : segments) {
         seedTranscriptText(seg);
         seg.text = trim(seg.text);
         if (seg.text.empty()) continue;
-        if (seg.start < 0) seg.start = 0;
-        if (seg.end < 0) seg.end = 0;
+        bool adjusted = false;
+        if (seg.start < 0) { seg.start = 0; adjusted = true; }
+        if (seg.end < 0) { seg.end = 0; adjusted = true; }
         if (audioDuration > 0) {
-            if (seg.start > audioDuration) seg.start = audioDuration;
-            if (seg.end > audioDuration) seg.end = audioDuration;
+            if (seg.start > audioDuration) { seg.start = audioDuration; adjusted = true; }
+            if (seg.end > audioDuration) { seg.end = audioDuration; adjusted = true; }
         }
-        if (seg.end < seg.start) seg.end = seg.start;
+        if (seg.end < seg.start) { seg.end = seg.start; adjusted = true; }
+        if (adjusted) degradeBoundary(seg);  // v0.6.5.1：边界被归一化改动 → 不再声称原始 Native/ForcedAlignment
         sorted.push_back(seg);
     }
     std::stable_sort(sorted.begin(), sorted.end(), [](const Segment &a, const Segment &b) { return a.start < b.start; });
@@ -654,8 +709,8 @@ void normalizeSegments(std::vector<Segment> &segments, double audioDuration) {
             if (seg.start < prev.end - 1e-6) {
                 if (seg.start <= prev.start + 1e-6 && seg.end <= prev.end + 1e-6) continue;  // 完全重叠
                 if (seg.end <= prev.end + 1e-6) continue;                                   // 被前句包含
-                if (seg.start > prev.start + 0.05) prev.end = seg.start;                    // 截断前句保持单调
-                else seg.start = prev.end;                                                  // 起点过近，顺延
+                if (seg.start > prev.start + 0.05) { prev.end = seg.start; degradeBoundary(prev); }  // 截断前句保持单调
+                else { seg.start = prev.end; degradeBoundary(seg); }                                // 起点过近，顺延
             }
         }
         if (seg.end - seg.start <= 1e-6) {
@@ -665,13 +720,14 @@ void normalizeSegments(std::vector<Segment> &segments, double audioDuration) {
             double end = std::min(nextStart, seg.start + 2.0);
             if (end <= seg.start + 1e-6) end = seg.start + 0.3;
             seg.end = end;
+            degradeBoundary(seg);  // 零时长补 0.3/2 秒为估算边界
         }
         cleaned.push_back(seg);
     }
     for (std::size_t i = 1; i < cleaned.size(); ++i)
-        if (cleaned[i].start < cleaned[i - 1].end) cleaned[i - 1].end = cleaned[i].start;
+        if (cleaned[i].start < cleaned[i - 1].end) { cleaned[i - 1].end = cleaned[i].start; degradeBoundary(cleaned[i - 1]); }
     for (auto &seg : cleaned)
-        if (seg.end <= seg.start + 1e-6) seg.end = seg.start + 0.3;
+        if (seg.end <= seg.start + 1e-6) { seg.end = seg.start + 0.3; degradeBoundary(seg); }
     // v0.6.5：归一化修正 Segment 边界后同步裁剪 Token，避免 token 落在 Segment 显示区间之外。
     for (auto &seg : cleaned) {
         const int64_t s = secondsToSamples(seg.start, kAsrTimelineSampleRate);
@@ -721,8 +777,15 @@ std::vector<Segment> splitLongSegments(const std::vector<Segment> &segments, std
                 }
             }
             Segment part;
-            part.start = src.start + duration * static_cast<double>(begin) / static_cast<double>(cps.size());
-            part.end = src.start + duration * static_cast<double>(end) / static_cast<double>(cps.size());
+            // v0.6.5.1：能精确匹配 Token 时，内部分割点优先采用 Token 原生边界/插值时间；否则才按字符比例估算。
+            if (map.exact) {
+                part.start = timeAtDisplayChar(src, map, begin, cps.size());
+                part.end = timeAtDisplayChar(src, map, end, cps.size());
+            } else {
+                part.start = src.start + duration * static_cast<double>(begin) / static_cast<double>(cps.size());
+                part.end = src.start + duration * static_cast<double>(end) / static_cast<double>(cps.size());
+            }
+            if (part.end < part.start) part.end = part.start;
             part.text = trim(joinCodepoints(cps, begin, end));
             part.timestampSource = TimestampSource::Estimated;  // 按字符宽度估算的再切分（Segment 来源）
             part.confidence = src.confidence;
@@ -731,7 +794,7 @@ std::vector<Segment> splitLongSegments(const std::vector<Segment> &segments, std
             part.texts.editedText = sliceState(src.texts.editedText, begin, end);
             if (!src.tokens.empty()) {
                 if (map.exact) part.tokens = sliceTokensExact(src.tokens, map, begin, end);
-                else part.tokens = tokensByTimeRange(src.tokens, secondsToSamples(part.start, kAsrTimelineSampleRate), secondsToSamples(part.end, kAsrTimelineSampleRate), end == cps.size());
+                else part.tokens = tokensByTimeRange(src.tokens, secondsToSamples(part.start, kAsrTimelineSampleRate), secondsToSamples(part.end, kAsrTimelineSampleRate), end == cps.size(), begin == 0);
             }
             if (!part.text.empty()) out.push_back(std::move(part));
             begin = end;

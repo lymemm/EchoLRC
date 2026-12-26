@@ -1,3 +1,50 @@
+# EchoLRC v0.6.5.1 发布说明
+
+发布日期：2026-12-26 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.5.1）
+
+按《0.6.5提交检查与下一步动作》审查意见修复 v0.6.5 的边界缺陷与 Android/CI 发布可靠性问题（不改总体方向、不推倒重来）。
+
+### P0
+
+1. **Android 崩溃恢复状态机**：新增纯 Java `ModelFileTransaction`（无 Android 依赖，可 JVM 测试）：
+   - 状态：`dest` / `dest.part` / `dest.bak` / `dest.verified`。
+   - 安装：写 `.part` → flush + `FileDescriptor.sync()`（IOException 不再被忽略）→ 校验 `.part` 的 size+SHA-256 → 旧 `dest` rename 为 `.bak` → `.part` rename 为 `dest` → 校验 `dest` → 删 `.bak`。
+   - `recoverBackup()`：`dest` 有效则保留新文件并清 stale `.bak`；`dest` 缺失/损坏且 `.bak` 有效则把 `.bak` 重命名回 `dest` 并校验；备份也坏/不存在时交由调用方重装（不假成功）。
+   - 失败回滚：备份后任一失败尝试恢复旧 `dest`；若回滚也失败，`error` 明确写 "rollback FAILED; backup retained at ..."，不返回成功；`tmp` 清理。
+   - `ModelStore.ensureBuiltinModel` 重写：先 `recoverBackup` 再进行 marker/校验/复制；marker 不再遮蔽 `.bak`/`.part` 崩溃残留或损坏文件；ASR 与 VAD 都走同一恢复/事务/缓存路径；新增 `lastBuiltinModelError` 记录失败原因。
+2. **CI 真正触发 tag + 校验 APK**：
+   - `.github/workflows/build.yml` push 增加 `tags: ["v*"]`（tag vX.Y.Z 会触发）。
+   - Linux job 的 Manifest 校验：普通 PR 执行默认 `check_builtin_manifest.py`；`GITHUB_REF_TYPE == tag` 强制 `--require-all`。
+   - Android job 增加 tag-only 步骤 `python3 scripts/check_builtin_manifest.py --apk build-android-project/app/build/outputs/apk/debug/app-debug.apk`，实际校验最终 APK 内 android 模型 assets 的字节数与 SHA-256。普通 CI debug APK 缺大模型是预期的（大模型不入 git），所以此步骤只在 tag 发布候选执行。
+
+### P1
+
+3. **长句切分优先原生 Token 边界**（问题 A）：`splitLongSegments` 在 Token↔文本精确匹配时，用新 `timeAtDisplayChar()`：内部切分点正好落在 Token 边界 → 取前后 Token 时间的边界；落在 Token 内部 → 按该 Token 采样区间比例插值并标 Estimated；无法匹配才用字符比例估算。新增不均匀 Token 测试：tok1 0.1–0.3s / tok2 0.3–4.0s，按文本 3/3 切分得到 split=0.3s（旧逻辑会得到 2.0s）。
+4. **无时间戳 Token 不丢**（问题 B）：`tokensByTimeRange()` 增加 `includeUntimed`：无有效时间戳的 Token 明确归入首段/左段（调用方传 true），来源标 `Unknown`，不冒充 Native/Estimated、不跳过；右段/后续段 includeUntimed=false 以免重复。新增测试：映射失败拆分中两个无时间戳 Token 完整保留且来源 Unknown。
+5. **归一化降级 Segment 来源**（问题 C）：`normalizeSegments` 记录边界调整（钳制/裁到音频时长/重叠截断前句/起点顺延/零时长补 0.3 或 2 秒）；凡 Segment 边界被改，Segment 的 Native/ForcedAlignment 等来源降级为 `Estimated`（Unknown 保持）；Token 仍同步裁剪且被改 token 标 Estimated。新增重叠/超时长测试（前段被截断→Estimated，后段未改→保持 Native）。
+6. **TimelineClock/偏移防御**：
+   - `secondsToSamples`：NaN/Inf/非法 sampleRate → 0；超 int64 输入饱和到 min/max，不再 llround 溢出 UB。
+   - `shiftSegments`：NaN/Inf 不修改（no-op）；有限偏移同时平移 Segment 与 Token；负偏移/跨零整体钳到 0（Segment start/end 与 token 都不小于 0，零时长不产生负值）；极大有限偏移对 double/token 采样做饱和/不溢出保护。
+   - 新测试覆盖：NaN/Inf/负值/非法采样率/空区间/极值饱和/负偏移跨零/极大正负偏移/超范围 Token 归一化。
+
+### P2
+
+7. **Android 启动验证缓存**：`ModelStore` 改 `isIntactVerified()`：`<model>.verified` 保存 `sha256|size|lastModified`；`dest` 存在且 size/mtime 未变时跳过全量 SHA-256（不再每次启动对 590MB 模型哈希）；mtime/size 变更或缓存缺失时重新校验并写回缓存。安装成功/recover 校验通过后写缓存。
+8. **Android 文件操作故障注入测试**：`tests/android/ModelFileTransactionTest.java`（纯 JVM，main 可直接跑；javac 只编译 `ModelFileTransaction.java` + 测试），18 项断言通过：正常安装、复制中断、.part 哈希错误、备份后崩溃重启 recover 回滚旧模型、before-swap 注入失败回滚、恢复失败保留 .bak 后重试成功、swap 后崩溃保留新 dest 清旧 bak、损坏 dest 回滚。
+9. **版本一致性**：新增 `scripts/check_version_consistency.py`，检查 kVersion / CMake project VERSION / app.rc FILEVERSION+FileVersion+ProductVersion / NSIS APP_VERSION+VIProductVersion / Android versionName/versionCode / android echolrcVersion / build_packages.py VERSION / RELEASE_NOTES 顶部标题；已加入 CI Linux 步骤。修正 README v0.6.1 历史注记被旧全局替换改坏为 v0.6.5/12 的问题（恢复 v0.6.1/10）；`docs/ANDROID_BUILD.md` 删除错误“v0.6.5.1 为 versionCode 8”，改为指向 Gradle 唯一来源；`docs/RELEASE.md` 当前 versionCode 改为 15。版本统一 **0.6.5.1**（Android versionCode 15）。
+
+### 验证
+
+- `echolrc-tests.exe`（MinGW Vulkan+Qwen `_vkbuild_out`）：全部通过。新增 `testTimelineBoundaryReviewFixes` 及扩充 `testTimelineClock` 覆盖上述边界。
+- 纯 JVM `ModelFileTransactionTest`：`all 18 checks passed`。
+- Android debug Gradle assembleDebug 成功（含新 `ModelFileTransaction.java`/`ModelStore.java`）；APK 内 Manifest 资产校验 `--apk` 通过（Qwen Q4、Silero、tiny）。
+- `scripts/check_builtin_manifest.py` OK（6 条）；`scripts/check_version_consistency.py` OK（kVersion 0.6.5.1，Android versionCode 15）。
+- 未重新打包正式 Windows 安装器/Android release/Linux 包，未创建 GitHub Release；本轮改动以源码+文档提交+CI 为准。
+
+---
+
 # EchoLRC v0.6.5 发布说明
 
 发布日期：2026-12-26 · 许可：GPL-3.0-or-later
