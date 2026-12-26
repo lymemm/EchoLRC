@@ -362,6 +362,13 @@ void testAllTablesAndBackupRestore() {
     auto terminal = repo->updateOperation(op);
     CHECK(!terminal.ok && terminal.error.code == ModelErrorCode::InvalidState);
     CHECK(repo->getOperation(op.opId).value->stage == "DB_COMMITTED");  // history not rewritten
+    // terminal record: cannot silently modify payload_json/error_message/other fields either
+    ModelOperation tamper = *repo->getOperation(op.opId).value;
+    tamper.payloadJson = R"({"tampered":true})"; tamper.errorMessage = "silently changed"; tamper.instanceId = "tampered-instance";
+    auto tamperResult = repo->updateOperation(tamper);
+    CHECK(!tamperResult.ok && tamperResult.error.code == ModelErrorCode::InvalidState);
+    auto unchangedOp = repo->getOperation(op.opId).value;
+    CHECK(unchangedOp && unchangedOp->payloadJson != R"({"tampered":true})" && unchangedOp->errorMessage.empty() && unchangedOp->instanceId == "pending-inst-1");
     ModelOperation retry = op; retry.opId = 0; retry.stage = "IMPORT_STARTED"; retry.errorMessage.clear();
     auto retryId = repo->insertOperation(retry);
     CHECK(retryId.ok && retryId.value > op.opId);
@@ -369,13 +376,36 @@ void testAllTablesAndBackupRestore() {
     CHECK(repo->updateOperation(failed).ok);
     failed.stage = "IMPORT_STARTED";
     CHECK(!repo->updateOperation(failed).ok && repo->getOperation(failed.opId).value->errorMessage == "injected failure");
+    failed.stage = "FAILED"; failed.errorMessage = "silently rewritten failure";
+    auto failedTamper = repo->updateOperation(failed);
+    CHECK(!failedTamper.ok && failedTamper.error.code == ModelErrorCode::InvalidState);
+    CHECK(repo->getOperation(failed.opId).value->errorMessage == "injected failure");
     auto ops = repo->listOperations();
     CHECK(ops.ok && ops.value.size() == 2 && ops.value[0].opId == op.opId && ops.value[1].opId == retryId.value);
-    CHECK(repo->eraseOperation(retryId.value).ok);
-    CHECK(!repo->eraseOperation(retryId.value).ok);
-    CHECK(repo->listOperations().value.size() == 1);
+    auto eraseTerminal = repo->eraseOperation(retryId.value);
+    CHECK(!eraseTerminal.ok && eraseTerminal.error.code == ModelErrorCode::InvalidState);  // terminal history cannot be deleted via generic erase
+    CHECK(repo->listOperations().value.size() == 2);
+    ModelOperation removable; removable.opType = "UPDATE"; removable.instanceId = "removable-inst"; removable.stage = "IMPORT_STARTED";
+    auto removableId = repo->insertOperation(removable);
+    CHECK(removableId.ok && repo->eraseOperation(removableId.value).ok);
+    CHECK(!repo->eraseOperation(removableId.value).ok);
+    CHECK(repo->listOperations().value.size() == 2);
 
     // preferences + ON DELETE SET NULL + erase
+    ModelDescriptor vadDesc = descriptorFor("vad-model");
+    vadDesc.name = "Silero VAD"; vadDesc.modelType = ModelType::Vad; vadDesc.sha256 = shaOfChar('c'); vadDesc.sizeBytes = 1241056;
+    vadDesc.capabilities = ModelCapabilities{}; vadDesc.capabilities.supportsTranscription = false;
+    CHECK(repo->saveDescriptor(vadDesc).ok);
+    ModelInstance vadInst = instanceFor("vad-inst", "vad-model");
+    vadInst.localPath = "objects/sha256/cc/" + shaOfChar('c'); vadInst.actualSha256 = shaOfChar('c'); vadInst.actualSizeBytes = 1241056;
+    CHECK(repo->insertInstance(vadInst).ok);
+    // v0.6.6 Phase 2 修复：类型不匹配的偏好必须在写入前被拒绝（ASR 不能指向 VAD 实例）。
+    auto mismatch = repo->setPreference(ModelType::Asr, vadInst.instanceId);
+    CHECK(!mismatch.ok && mismatch.error.code == ModelErrorCode::InvalidMetadata);
+    CHECK(repo->getPreference(ModelType::Asr).ok && !repo->getPreference(ModelType::Asr).value.has_value());
+    CHECK(repo->setPreference(ModelType::Vad, vadInst.instanceId).ok);
+    CHECK(repo->getPreference(ModelType::Vad).value && repo->getPreference(ModelType::Vad).value->instanceId == vadInst.instanceId);
+
     ModelInstance i = instanceFor("pref-inst", d.id);
     CHECK(repo->insertInstance(i).ok);
     CHECK(repo->setPreference(ModelType::Asr, i.instanceId).ok);
@@ -419,6 +449,49 @@ void testAllTablesAndBackupRestore() {
     auto badRestore = repo->restoreFromBackup(pathU8(junk));
     CHECK(!badRestore.ok);
     CHECK(repo->integrityCheck().ok && repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
+
+    // 结构有效但 Schema version 高于当前程序：拒绝，原库不得改变（旧实现会先覆盖）。
+    const fs::path highVersionDb = dir / "high-version.db";
+    sqlite3 *raw = openRaw(highVersionDb);
+    CHECK(raw != nullptr && rawExec(raw, "PRAGMA user_version=99;"));
+    closeRaw(raw);
+    auto highRestore = repo->restoreFromBackup(pathU8(highVersionDb));
+    CHECK(!highRestore.ok && highRestore.error.code == ModelErrorCode::IncompatibleRuntime);
+    CHECK(repo->integrityCheck().ok && repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
+    CHECK(repo->getDescriptor("extra-after-backup").ok && !repo->getDescriptor("extra-after-backup").value.has_value());
+
+    // SQLite integrity_check 通过但 user_version=1 且 Schema 不符：拒绝，原库不得改变。
+    const fs::path wrongSchemaDb = dir / "wrong-schema.db";
+    raw = openRaw(wrongSchemaDb);
+    CHECK(raw != nullptr && rawExec(raw, "CREATE TABLE wrong_table(x INTEGER); PRAGMA user_version=1;"));
+    closeRaw(raw);
+    auto wrongSchemaRestore = repo->restoreFromBackup(pathU8(wrongSchemaDb));
+    CHECK(!wrongSchemaRestore.ok);
+    CHECK(repo->integrityCheck().ok && repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
+
+    // 有效但较旧(v0)的 SQLite 备份：只在临时库上迁移到 v1，验证通过后才可替换。
+    const fs::path emptyV0 = dir / "empty-v0.db";
+    raw = openRaw(emptyV0);
+    CHECK(raw != nullptr && rawExec(raw, "PRAGMA user_version=0;"));
+    closeRaw(raw);
+    auto v0Restore = repo->restoreFromBackup(pathU8(emptyV0));
+    CHECK(v0Restore.ok);
+    CHECK(repo->schemaVersion().ok && repo->schemaVersion().value == 1);
+    CHECK(repo->listDescriptors().ok && repo->listDescriptors().value.empty());
+    CHECK(repo->integrityCheck().ok);
+    // restore original backup again so subsequent tests see original content.
+    CHECK(repo->restoreFromBackup(pathU8(backupPath)).ok);
+    CHECK(repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
+
+    // 恢复替换后注入错误：必须回滚到替换前的原库（不是回滚到备份）。
+    CHECK(repo->setMeta("fault-marker", "keep-original").ok);
+    RestoreFaults fault; fault.failAfterApply = true;
+    auto faultRestore = repo->restoreFromBackup(pathU8(backupPath), fault);
+    CHECK(!faultRestore.ok);
+    CHECK(faultRestore.error.message.find("rolled back") != std::string::npos);
+    CHECK(repo->getMeta("fault-marker").ok && repo->getMeta("fault-marker").value && *repo->getMeta("fault-marker").value == "keep-original");
+    CHECK(repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
+    CHECK(repo->integrityCheck().ok);
     CHECK(!repo->backupTo("").ok);
     fs::remove_all(dir, ec);
     std::cout << "[ok] engine compatibility / meta / operations / preferences / backup-restore\n";
@@ -427,6 +500,7 @@ void testAllTablesAndBackupRestore() {
 }  // namespace
 
 int main() {
+    CHECK(std::string(sqlite3_libversion()) == "3.55.0");  // vendored SQLite actual runtime version
     testDomainValidation();
     testMigrationCreateAndRollback();
     testRepositoryCrudAndPersistence();

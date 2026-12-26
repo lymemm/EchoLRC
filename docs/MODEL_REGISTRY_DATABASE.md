@@ -1,7 +1,7 @@
 # EchoLRC v0.6.6 Phase 1 — ModelRegistry 数据库与存储设计
 
 > 状态：**Phase 2 已实现 schema v1 / migration runner / SqliteModelRepository / 备份恢复，并已按审查意见修订**（基线 `9bec5bd` / v0.6.5.3）。实际代码：`include/echolrc/model/` 与 `src/core/model/`、`third_party/sqlite/`；本文件同步为实际实现。
-> 历史审计事实（`e2387e2` Phase 1 之前）：仓库没有 SQLite 代码或依赖。Phase 2 已把 SQLite 3.45.0 amalgamation 放入 `third_party/sqlite/` 并加入 `ASRCORE_SOURCES`（现在 `CMakeLists.txt` 与 `.github` CI 都编译它）。本文 §3 的 DDL 与实现一致。
+> 历史审计事实（`e2387e2` Phase 1 之前）：仓库没有 SQLite 代码或依赖。Phase 2 已把 SQLite 3.55.0 amalgamation 放入 `third_party/sqlite/` 并加入 `ASRCORE_SOURCES`（现在 `CMakeLists.txt` 与 `.github` CI 都编译它）。本文 §3 的 DDL 与实现一致。
 > 配套：`MODEL_REGISTRY_ARCHITECTURE.md`（领域对象/职责）、`MODEL_REGISTRY_MIGRATION.md`（文件与旧数据迁移）、`MODEL_REGISTRY_IMPLEMENTATION_PLAN.md`（阶段/测试/文件清单）。
 
 ## 1. 设计目标与不变量
@@ -51,13 +51,13 @@ PRAGMA busy_timeout = 5000;
 
 ## 2.2 已确定的 SQLite 供应/编译/备份策略（审查后）
 
-- **版本**：vendored **SQLite 3.45.0** amalgamation（`third_party/sqlite/sqlite3.c/.h/sqlite3ext.h`，源自 sqlite.org 2024-01-30 `sqlite-amalgamation-3450000.zip`，压缩包 SHA-256 `bde30d13ebdf84926ddd5e8b6df145be03a577a48fd075a087a5dd815bcdf740`；public domain）。
+- **版本**：vendored **SQLite 3.55.0** amalgamation（`third_party/sqlite/sqlite3.c/.h/sqlite3ext.h`，源自 sqlite.org 2026-12-07 `sqlite-amalgamation-3550000.zip`，压缩包 SHA-256 `c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782`；public domain）。
 - **三平台一致**：Windows / Linux / Android NDK 都编译同一个 `third_party/sqlite/sqlite3.c`（已加入 `ASRCORE_SOURCES`）；不依赖系统 libsqlite3，不引入 Qt SQL/Room 第二实现。Android JNI/核心库和桌面核心共用同一版本。
 - **编译选项**（CMake `target_compile_definitions(asrcore PRIVATE ...)`）：`SQLITE_THREADSAFE=1`、`SQLITE_DEFAULT_FOREIGN_KEYS=1`、`SQLITE_OMIT_LOAD_EXTENSION=1`、`SQLITE_OMIT_DEPRECATED=1`、`SQLITE_DQS=0`、`SQLITE_USE_URI=0`。不使用加载扩展/URI；不用 DQS 宽松字面量。
 - **连接与线程**：每个 repository 实例一个 `sqlite3*`（`SQLITE_OPEN_FULLMUTEX`），`SqliteModelRepository` 内 `recursive_mutex` 串行化该连接；WAL 下未来多线程查询必须各自打开独立连接（每连接重新 apply `foreign_keys=ON`/`busy_timeout`）；不要跨线程共享未加锁的 sqlite3*。不把长 hash/文件 I/O 放进 DB 事务。
 - **WAL/SHM 崩溃**：WAL 模式由 SQLite 自身恢复；`synchronous=FULL` 保证已 COMMIT 的事务在断电后可恢复；应用异常退出不手工删 `-wal/-shm`（下一次 open 让 SQLite recovery 正常回放/截断）；DB 路径只在 app-private/用户本地可写目录，禁止 SAF、网络盘、不可靠外部存储。
 - **Android**：同一个 C++ `SqliteModelRepository` 由 JNI 暴露（Phase 4/6 接入）；SQLite DB 文件是 app-private `files/models/registry/registry.db`，与桌面语义相同；Java 只做 SAF/ContentResolver 流输入与平台 adapter，不另建元数据 DB。Phase 2 先保证 `libasrcore.so`/JNI 能编译包含 SQLite + Repository 符号。
-- **在线备份/恢复**：用 `sqlite3_backup_init/step(-1)/finish`（不是直接复制正在写的文件）；备份完成后对目标做 `PRAGMA integrity_check`（含 foreign_key_check）；`restoreFromBackup` 先验证源备份 integrity，再写入 live connection，重设 PRAGMA，核对 `user_version<=CURRENT`（更旧则 migrate，更新则拒绝），最后 integrity_check。Phase 2 的 `backupTo/restoreFromBackup` 已由真实文件 DB 测试覆盖；应用级“迁移前自动备份”策略只在 Phase 2/3 上层调用（尚未自动接线）。
+- **在线备份/恢复（审查后加强，Phase 2 已实现并测试）**：用 `sqlite3_backup_init/step(-1)/finish`（不是直接复制正在写的文件）；备份完成后对目标做 `PRAGMA integrity_check` + `PRAGMA foreign_key_check`。`restoreFromBackup` **不直接覆盖 live**：① 打开备份并验证 integrity；② 把备份恢复到同目录的唯一临时 DB；③ 在临时 DB 设置 PRAGMA、运行同一个 migration runner（允许 0→1，拒绝 `user_version>CURRENT`）、校验 `user_version == CURRENT` + `validateRegistrySchema`（六表必需列、两条终态 trigger）；④ 通过后才用 SQLite backup API 生成 live 的 `pre-release safety snapshot`；⑤ 以已验证临时库替换 live；⑥ 最终重新校验 PRAGMA/version/integrity/schema，任何失败或注入错误均从 safety snapshot 回滚到原库。非 SQLite、Schema 不兼容（例如 `user_version=1` 但缺表/错表）、版本过高都只在临时库失败，live 原库保持不变。`backupTo/restoreFromBackup` 由真实文件 DB 测试覆盖（含高版本/错 Schema/故障注入回滚）；应用级迁移前自动备份尚未自动接线。
 - **编译证据**（本机，Phase 2）：MinGW asrcore + tests 构建通过；NDK r27 arm64-v8a `libasrcore.so`/`libecholrc_jni.so` 构建通过（41,444,704-byte libasrcore，含 `SqliteModelRepository` 与 sqlite3 符号）；CI Linux/Windows ctest 与 Android JNI 构建在提交后核验。
 
 ## 3. Schema v1（初始迁移 `user_version = 1`）
@@ -155,6 +155,21 @@ CREATE TABLE model_operations (
 );
 CREATE INDEX idx_model_operations_stage ON model_operations(stage);
 CREATE INDEX idx_model_operations_instance ON model_operations(instance_id);
+CREATE INDEX idx_model_operations_object ON model_operations(object_sha256);
+
+CREATE TRIGGER model_operations_terminal_immutable
+BEFORE UPDATE ON model_operations
+WHEN OLD.stage IN ('DB_COMMITTED','DB_DELETED','FAILED')
+BEGIN
+    SELECT RAISE(ABORT, 'model_operations terminal record is immutable; create a new operation to retry');
+END;
+
+CREATE TRIGGER model_operations_terminal_delete_immutable
+BEFORE DELETE ON model_operations
+WHEN OLD.stage IN ('DB_COMMITTED','DB_DELETED','FAILED')
+BEGIN
+    SELECT RAISE(ABORT, 'model_operations terminal record is immutable; controlled purge required');
+END;
 -- 同一 instance 同一时刻最多一条未完成 op：由应用在 beginOperation 的 IMMEDIATE 事务内检查；
 -- 可选部分唯一索引（SQLite >= 3.8）:
 -- CREATE UNIQUE INDEX idx_one_active_op_per_instance
@@ -176,7 +191,7 @@ CREATE TABLE model_preferences (
 - **状态模型（审查后修订，Phase 2 已实现）**：`model_instances.integrity` 只允许 `VERIFYING/READY/CORRUPTED/INCOMPATIBLE/MISSING/ERROR` 六种完整性状态；`enabled` 是独立的用户启用偏好。`READY + enabled=0` 表示已校验但用户停用；`CORRUPTED/MISSING/INCOMPATIBLE/ERROR + enabled=1` 表示保留用户启用意图但不可推理。`DISABLED` 不再是完整性枚举，`IMPORTING/DELETING` 只在 `model_operations` 与 Lifecycle 协调层出现，不写入 `model_instances.integrity`。推理资格唯一公式：`isModelUsableForInference(integrity, enabled) == (integrity == 'READY' && enabled == 1)`；Resolver/Repository 的查询必须强制该条件。数据库 CHECK 还要求 READY 时 actual_size_bytes>0 且 actual_sha256 长度 64。
 - `UNIQUE(model_id, actual_sha256, local_path)` 防止同描述、同内容、同路径重复实例；同 SHA 不同 modelId 仍允许（不同 descriptor 可指向同一 object，不重复复制文件）。
 - `ON DELETE RESTRICT` descriptors↔instances：删除 descriptor 前必须先移除或迁移所有 instances。`model_engine_compatibility` 随 descriptor 删除；preferences 随 instance 删除置 NULL。
-- `model_operations` 不设 `instance_id` FK：导入开始时 instance 行尚未存在；删除完成后行已不存在，仍需保留日志用于审计/恢复。`FAILED` 可由重试或恢复转为新 op，不能静默忽略。
+- `model_operations` 不设 `instance_id` FK：导入开始时 instance 行尚未存在；删除完成后行已不存在，仍需保留日志用于审计/恢复。`DB_COMMITTED/DB_DELETED/FAILED` 是**不可变终态**：SQL 两条 trigger 禁止任何 UPDATE、DELETE（含 payload/error_message/路径等所有字段）；重试必须插入新 op 行（保留 FAILED 历史），需要清理历史时再设计受控 purge，不能走普通 CRUD。
 - `model_preferences.model_type` 当前只关注 ASR（VAD 由 ASR 关联依赖解析；Alignment 将来扩展）。默认选择失败（偏好实例被禁用/丢失/删除）时 Resolver 返回 `NOT_FOUND`/`INVALID_STATE` 并让 UI 明确提示，不能悄悄用不兼容模型。
 
 ## 4. Repository 接口与事务约定（C++）

@@ -56,6 +56,12 @@ struct ModelPreference {
     int64_t updatedAt = 0;
 };
 
+// 故障注入只供恢复流程测试使用；生产调用使用默认值（不注入故障）。
+struct RestoreFaults {
+    bool failAfterApply = false;
+    bool failDuringRollback = false;  // 用测试确认回滚失败时错误明确且备份保留（不声称原库已恢复）
+};
+
 class SqliteModelRepository {
 public:
     ~SqliteModelRepository();
@@ -113,8 +119,9 @@ public:
 
     // 在线 SQLite backup API；备份完成前执行 integrity_check，失败返回 DatabaseError。
     Result<void> backupTo(const std::string &destinationPath) const;
-    // 验证备份完整性后把 main database 恢复为备份内容；恢复后重新应用必需 PRAGMA 并校验 schema。
-    Result<void> restoreFromBackup(const std::string &backupPath);
+    // 验证备份完整性/兼容性/migration 都在临时 DB 上完成；通过后才替换 live DB。
+    // 替换失败或最终校验失败则用改前安全快照回滚；失败时原库保持/恢复，绝不先覆盖再检查版本。
+    Result<void> restoreFromBackup(const std::string &backupPath, const RestoreFaults &faults = {});
 
 private:
     SqliteModelRepository(sqlite3 *db, std::string databasePath);

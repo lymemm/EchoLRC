@@ -1,11 +1,11 @@
-# SQLite 3.45.0 amalgamation（vendored）
+# SQLite 3.55.0 amalgamation（vendored）
 
-本目录的 `sqlite3.c`、`sqlite3.h`、`sqlite3ext.h` 来自 SQLite 官方 2024-01-30 发布的
-`sqlite-amalgamation-3450000.zip`：
+本目录的 `sqlite3.c`、`sqlite3.h`、`sqlite3ext.h` 来自 SQLite 官方 2026-12-07 发布的
+`sqlite-amalgamation-3550000.zip`：
 
-- 来源：https://www.sqlite.org/2024/sqlite-amalgamation-3450000.zip
-- 压缩包 SHA-256：`bde30d13ebdf84926ddd5e8b6df145be03a577a48fd075a087a5dd815bcdf740`
-- SQLite 版本：3.45.0（`#define SQLITE_VERSION "3.45.0"`）
+- 来源：https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+- 压缩包 SHA-256：`c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782`
+- SQLite 版本：3.55.0（`#define SQLITE_VERSION "3.55.0"`）
 - 许可证：Public Domain（SQLite 官方声明；见 https://www.sqlite.org/copyright.html）
 
 EchoLRC v0.6.6 Phase 2 将 amalgamation 直接加入 `ASRCORE_SOURCES` 编译，Windows / Linux / Android

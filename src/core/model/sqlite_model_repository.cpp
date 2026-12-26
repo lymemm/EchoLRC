@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <mutex>
 #include <string>
+#include <atomic>
+#include <initializer_list>
 #include <system_error>
 #include <utility>
 
@@ -34,6 +36,30 @@ Result<void> bindText(sqlite3_stmt *stmt, int index, const std::string &value) {
     if (rc != SQLITE_OK) return Result<void>::failure(ModelErrorCode::DatabaseError, "sqlite3_bind_text failed");
     return Result<void>::success();
 }
+
+// 统一参数绑定器：每一个参数绑定失败都会令 ok=false，调用方必须在第一步后检查并返回 DatabaseError。
+// 避免 sqlite3_bind_* 失败后继续 sqlite3_step 产生 NULL/默认值等静默语义。
+struct Binder {
+    sqlite3_stmt *stmt = nullptr;
+    int index = 1;
+    bool ok = true;
+    explicit Binder(sqlite3_stmt *s) : stmt(s) {}
+    Binder &text(const std::string &value) {
+        if (ok && sqlite3_bind_text(stmt, index, value.c_str(), static_cast<int>(value.size()), SQLITE_TRANSIENT) != SQLITE_OK) ok = false;
+        ++index;
+        return *this;
+    }
+    Binder &integer(int value) {
+        if (ok && sqlite3_bind_int(stmt, index, value) != SQLITE_OK) ok = false;
+        ++index;
+        return *this;
+    }
+    Binder &i64(int64_t value) {
+        if (ok && sqlite3_bind_int64(stmt, index, static_cast<sqlite3_int64>(value)) != SQLITE_OK) ok = false;
+        ++index;
+        return *this;
+    }
+};
 
 std::string columnText(sqlite3_stmt *stmt, int column) {
     const unsigned char *text = sqlite3_column_text(stmt, column);
@@ -199,6 +225,90 @@ bool checkIntegrity(sqlite3 *db, std::string *error) {
     if (rc == SQLITE_ROW) { if (error) *error = "PRAGMA foreign_key_check reported a violation"; ok = false; }
     sqlite3_finalize(stmt);
     return ok && (rc == SQLITE_DONE || rc == SQLITE_ROW);
+}
+
+bool backupConnection(sqlite3 *destinationDb, sqlite3 *sourceDb, std::string *error) {
+    sqlite3_backup *backup = sqlite3_backup_init(destinationDb, "main", sourceDb, "main");
+    if (!backup) {
+        if (error) *error = destinationDb ? sqlite3_errmsg(destinationDb) : "backup init failed";
+        return false;
+    }
+    const int stepRc = sqlite3_backup_step(backup, -1);
+    const int finishRc = sqlite3_backup_finish(backup);
+    if (stepRc != SQLITE_DONE || finishRc != SQLITE_OK) {
+        if (error) *error = destinationDb ? sqlite3_errmsg(destinationDb) : "backup failed";
+        return false;
+    }
+    return true;
+}
+
+bool tableHasColumn(sqlite3 *db, const char *table, const char *column) {
+    sqlite3_stmt *stmt = nullptr;
+    std::string sql = std::string("PRAGMA table_info(") + table + ")";
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return false;
+    bool found = false;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        if (columnText(stmt, 1) == column) { found = true; break; }
+    }
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+bool tableExists(sqlite3 *db, const char *table) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", -1, &stmt, nullptr) != SQLITE_OK) return false;
+    if (sqlite3_bind_text(stmt, 1, table, -1, SQLITE_STATIC) != SQLITE_OK) { sqlite3_finalize(stmt); return false; }
+    const int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_ROW;
+}
+
+// 对临时库校验 v1 必需表/列/终态触发器，避免接受“完整性 OK 但 Schema 不兼容”的 SQLite 文件。
+bool validateRegistrySchema(sqlite3 *db, std::string *error) {
+    struct Required { const char *table; std::initializer_list<const char *> columns; };
+    static const Required required[] = {
+        {"model_descriptors", {"id","name","version","format","model_type","architecture","languages_json","capabilities_json","expected_size_bytes","expected_sha256","source","description","created_at","updated_at"}},
+        {"model_instances", {"instance_id","model_id","local_path","actual_size_bytes","actual_sha256","integrity","enabled","origin","error_message","imported_at","last_verified_at","updated_at"}},
+        {"model_engine_compatibility", {"model_id","engine_id","engine_version_min","engine_version_max","runtime_requirements_json"}},
+        {"model_registry_meta", {"key","value"}},
+        {"model_operations", {"op_id","op_type","instance_id","model_id","stage","payload_json","staging_path","backup_path","quarantine_path","object_sha256","created_at","updated_at","error_message"}},
+        {"model_preferences", {"model_type","instance_id","updated_at"}},
+    };
+    for (const auto &req : required) {
+        if (!tableExists(db, req.table)) {
+            if (error) *error = std::string("missing schema table ") + req.table;
+            return false;
+        }
+        for (const char *col : req.columns) {
+            if (!tableHasColumn(db, req.table, col)) {
+                if (error) *error = std::string("missing schema column ") + req.table + "." + col;
+                return false;
+            }
+        }
+    }
+    for (const char *name : {"model_operations_terminal_immutable", "model_operations_terminal_delete_immutable"}) {
+        sqlite3_stmt *stmt = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name=?", -1, &stmt, nullptr) != SQLITE_OK) {
+            if (error) *error = sqlite3_errmsg(db);
+            return false;
+        }
+        if (sqlite3_bind_text(stmt, 1, name, -1, SQLITE_STATIC) != SQLITE_OK) { sqlite3_finalize(stmt); if (error) *error = sqlite3_errmsg(db); return false; }
+        const int rc = sqlite3_step(stmt);
+        sqlite3_finalize(stmt);
+        if (rc != SQLITE_ROW) {
+            if (error) *error = std::string("missing schema trigger ") + name;
+            return false;
+        }
+    }
+    return true;
+}
+
+void removeSqliteFiles(const fs::path &path) {
+    std::error_code ec;
+    fs::remove(path, ec);
+    fs::remove(fs::u8path(path.u8string() + "-wal"), ec);
+    fs::remove(fs::u8path(path.u8string() + "-shm"), ec);
+    fs::remove(fs::u8path(path.u8string() + "-journal"), ec);
 }
 
 Result<void> applyPragmas(sqlite3 *db) {
@@ -467,9 +577,9 @@ Result<void> SqliteModelRepository::setInstanceEnabled(const std::string &instan
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "UPDATE model_instances SET enabled=?,updated_at=? WHERE instance_id=?", -1, &stmt, nullptr) != SQLITE_OK) return dbError(db_, "prepare setEnabled");
-    sqlite3_bind_int(stmt, 1, enabled ? 1 : 0);
-    sqlite3_bind_int64(stmt, 2, nowMs());
-    bindText(stmt, 3, instanceId);
+    Binder b(stmt);
+    b.integer(enabled ? 1 : 0).i64(nowMs()).text(instanceId);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<void>::failure(ModelErrorCode::DatabaseError, "bind setInstanceEnabled: " + e); }
     const int rc = sqlite3_step(stmt); const int changes = sqlite3_changes(db_); const std::string err = sqlite3_errmsg(db_); sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return Result<void>::failure(ModelErrorCode::DatabaseError, err);
     if (changes == 0) return Result<void>::failure(ModelErrorCode::NotFound, "model instance not found: " + instanceId);
@@ -481,11 +591,9 @@ Result<void> SqliteModelRepository::updateInstanceIntegrity(const std::string &i
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "UPDATE model_instances SET integrity=?,error_message=?,last_verified_at=?,updated_at=? WHERE instance_id=?", -1, &stmt, nullptr) != SQLITE_OK) return dbError(db_, "prepare updateIntegrity");
-    bindText(stmt, 1, modelIntegrityStatusName(integrity));
-    bindText(stmt, 2, errorMessage);
-    sqlite3_bind_int64(stmt, 3, verifiedAt);
-    sqlite3_bind_int64(stmt, 4, nowMs());
-    bindText(stmt, 5, instanceId);
+    Binder b(stmt);
+    b.text(modelIntegrityStatusName(integrity)).text(errorMessage).i64(verifiedAt).i64(nowMs()).text(instanceId);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<void>::failure(ModelErrorCode::DatabaseError, "bind updateInstanceIntegrity: " + e); }
     const int rc = sqlite3_step(stmt); const int changes = sqlite3_changes(db_); const std::string err = sqlite3_errmsg(db_); sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return Result<void>::failure(ModelErrorCode::DatabaseError, "updateInstanceIntegrity failed: " + err);
     if (changes == 0) return Result<void>::failure(ModelErrorCode::NotFound, "model instance not found: " + instanceId);
@@ -506,8 +614,9 @@ Result<void> SqliteModelRepository::upsertEngineCompatibility(const EngineCompat
         "engine_version_max=excluded.engine_version_max,runtime_requirements_json=excluded.runtime_requirements_json";
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) return dbError(db_, "prepare upsertEngineCompatibility");
-    bindText(stmt, 1, c.modelId); bindText(stmt, 2, c.engineId); bindText(stmt, 3, c.engineVersionMin); bindText(stmt, 4, c.engineVersionMax);
-    bindText(stmt, 5, c.runtimeRequirementsJson.empty() ? "{}" : c.runtimeRequirementsJson);
+    Binder b(stmt);
+    b.text(c.modelId).text(c.engineId).text(c.engineVersionMin).text(c.engineVersionMax).text(c.runtimeRequirementsJson.empty() ? "{}" : c.runtimeRequirementsJson);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<void>::failure(ModelErrorCode::DatabaseError, "bind upsertEngineCompatibility: " + e); }
     const int rc = sqlite3_step(stmt); const std::string err = sqlite3_errmsg(db_); sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return Result<void>::failure(ModelErrorCode::DatabaseError, "upsertEngineCompatibility failed: " + err);
     return Result<void>::success();
@@ -518,7 +627,8 @@ Result<std::vector<EngineCompatibility>> SqliteModelRepository::listEngineCompat
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "SELECT model_id,engine_id,engine_version_min,engine_version_max,runtime_requirements_json FROM model_engine_compatibility WHERE model_id=? ORDER BY engine_id", -1, &stmt, nullptr) != SQLITE_OK)
         return Result<std::vector<EngineCompatibility>>::failure(ModelErrorCode::DatabaseError, sqlite3_errmsg(db_));
-    bindText(stmt, 1, modelId);
+    Binder b(stmt); b.text(modelId);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<std::vector<EngineCompatibility>>::failure(ModelErrorCode::DatabaseError, "bind listEngineCompatibility: " + e); }
     std::vector<EngineCompatibility> out;
     int rc = SQLITE_OK;
     while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -536,7 +646,8 @@ Result<void> SqliteModelRepository::eraseEngineCompatibility(const std::string &
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "DELETE FROM model_engine_compatibility WHERE model_id=? AND engine_id=?", -1, &stmt, nullptr) != SQLITE_OK) return dbError(db_, "prepare eraseEngineCompatibility");
-    bindText(stmt, 1, modelId); bindText(stmt, 2, engineId);
+    Binder b(stmt); b.text(modelId).text(engineId);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<void>::failure(ModelErrorCode::DatabaseError, "bind eraseEngineCompatibility: " + e); }
     const int rc = sqlite3_step(stmt); const int changes = sqlite3_changes(db_); sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return dbError(db_, "eraseEngineCompatibility");
     if (changes == 0) return Result<void>::failure(ModelErrorCode::NotFound, "engine compatibility not found");
@@ -548,7 +659,8 @@ Result<void> SqliteModelRepository::setMeta(const std::string &key, const std::s
     if (key.empty()) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "meta key is empty");
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "INSERT INTO model_registry_meta(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value", -1, &stmt, nullptr) != SQLITE_OK) return dbError(db_, "prepare setMeta");
-    bindText(stmt, 1, key); bindText(stmt, 2, value);
+    Binder b(stmt); b.text(key).text(value);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<void>::failure(ModelErrorCode::DatabaseError, "bind setMeta: " + e); }
     const int rc = sqlite3_step(stmt); const std::string err = sqlite3_errmsg(db_); sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return Result<void>::failure(ModelErrorCode::DatabaseError, "setMeta failed: " + err);
     return Result<void>::success();
@@ -558,7 +670,8 @@ Result<std::optional<std::string>> SqliteModelRepository::getMeta(const std::str
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "SELECT value FROM model_registry_meta WHERE key=?", -1, &stmt, nullptr) != SQLITE_OK) return Result<std::optional<std::string>>::failure(ModelErrorCode::DatabaseError, sqlite3_errmsg(db_));
-    bindText(stmt, 1, key);
+    Binder b(stmt); b.text(key);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<std::optional<std::string>>::failure(ModelErrorCode::DatabaseError, "bind getMeta: " + e); }
     const int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) { const std::string v = columnText(stmt, 0); sqlite3_finalize(stmt); return Result<std::optional<std::string>>::success(v); }
     sqlite3_finalize(stmt);
@@ -602,7 +715,8 @@ Result<std::optional<ModelOperation>> SqliteModelRepository::getOperation(int64_
     const std::string sql = std::string("SELECT ") + kOperationCols + " FROM model_operations WHERE op_id=?";
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) return Result<std::optional<ModelOperation>>::failure(ModelErrorCode::DatabaseError, sqlite3_errmsg(db_));
-    sqlite3_bind_int64(stmt, 1, opId);
+    Binder b(stmt); b.i64(opId);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<std::optional<ModelOperation>>::failure(ModelErrorCode::DatabaseError, "bind getOperation: " + e); }
     const int rc = sqlite3_step(stmt);
     if (rc == SQLITE_DONE) { sqlite3_finalize(stmt); return Result<std::optional<ModelOperation>>::success(std::nullopt); }
     if (rc != SQLITE_ROW) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<std::optional<ModelOperation>>::failure(ModelErrorCode::DatabaseError, e); }
@@ -644,7 +758,7 @@ Result<void> SqliteModelRepository::updateOperation(const ModelOperation &operat
     if (!ok) { sqlite3_finalize(stmt); return dbError(db_, "bind updateOperation"); }
     const int rc = sqlite3_step(stmt); const int changes = sqlite3_changes(db_); const std::string err = sqlite3_errmsg(db_); sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
-        if (err.find("terminal stage") != std::string::npos) return Result<void>::failure(ModelErrorCode::InvalidState, err);
+        if (err.find("terminal") != std::string::npos || err.find("immutable") != std::string::npos) return Result<void>::failure(ModelErrorCode::InvalidState, err);
         return Result<void>::failure(ModelErrorCode::DatabaseError, "updateOperation failed: " + err);
     }
     if (changes == 0) return Result<void>::failure(ModelErrorCode::NotFound, "model operation not found: " + std::to_string(operation.opId));
@@ -655,9 +769,13 @@ Result<void> SqliteModelRepository::eraseOperation(int64_t opId) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "DELETE FROM model_operations WHERE op_id=?", -1, &stmt, nullptr) != SQLITE_OK) return dbError(db_, "prepare eraseOperation");
-    sqlite3_bind_int64(stmt, 1, opId);
-    const int rc = sqlite3_step(stmt); const int changes = sqlite3_changes(db_); sqlite3_finalize(stmt);
-    if (rc != SQLITE_DONE) return dbError(db_, "eraseOperation");
+    Binder b(stmt); b.i64(opId);
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<void>::failure(ModelErrorCode::DatabaseError, "bind eraseOperation: " + e); }
+    const int rc = sqlite3_step(stmt); const int changes = sqlite3_changes(db_); const std::string err = sqlite3_errmsg(db_); sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) {
+        if (err.find("terminal") != std::string::npos || err.find("immutable") != std::string::npos) return Result<void>::failure(ModelErrorCode::InvalidState, err);
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "eraseOperation failed: " + err);
+    }
     if (changes == 0) return Result<void>::failure(ModelErrorCode::NotFound, "model operation not found: " + std::to_string(opId));
     return Result<void>::success();
 }
@@ -665,9 +783,26 @@ Result<void> SqliteModelRepository::eraseOperation(int64_t opId) {
 Result<void> SqliteModelRepository::setPreference(ModelType modelType, const std::string &instanceId, int64_t updatedAt) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (instanceId.empty()) return erasePreference(modelType);  // recursive lock, intentional
+    // v0.6.6 Phase 2 修复：偏好类型必须与实例的 descriptor.model_type 一致，不能把 VAD 实例设成 ASR 默认。
+    sqlite3_stmt *lookup = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT d.model_type FROM model_instances i JOIN model_descriptors d ON d.id=i.model_id WHERE i.instance_id=?", -1, &lookup, nullptr) != SQLITE_OK) return dbError(db_, "prepare setPreference lookup");
+    Binder lb(lookup); lb.text(instanceId);
+    if (!lb.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(lookup); return Result<void>::failure(ModelErrorCode::DatabaseError, "bind setPreference lookup: " + e); }
+    const int lrc = sqlite3_step(lookup);
+    if (lrc == SQLITE_DONE) { sqlite3_finalize(lookup); return Result<void>::failure(ModelErrorCode::NotFound, "model instance not found: " + instanceId); }
+    if (lrc != SQLITE_ROW) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(lookup); return Result<void>::failure(ModelErrorCode::DatabaseError, "lookup preference instance failed: " + e); }
+    ModelType actualType = ModelType::Unknown;
+    const bool parsed = parseModelType(columnText(lookup, 0), &actualType);
+    sqlite3_finalize(lookup);
+    if (!parsed) return Result<void>::failure(ModelErrorCode::DatabaseError, "stored descriptor has invalid model_type");
+    if (actualType != modelType) {
+        return Result<void>::failure(ModelErrorCode::InvalidMetadata,
+                                     std::string("preference type ") + modelTypeName(modelType) + " does not match instance model type " + modelTypeName(actualType));
+    }
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "INSERT INTO model_preferences(model_type,instance_id,updated_at) VALUES(?,?,?) ON CONFLICT(model_type) DO UPDATE SET instance_id=excluded.instance_id,updated_at=excluded.updated_at", -1, &stmt, nullptr) != SQLITE_OK) return dbError(db_, "prepare setPreference");
-    bindText(stmt, 1, modelTypeName(modelType)); bindText(stmt, 2, instanceId); sqlite3_bind_int64(stmt, 3, updatedAt > 0 ? updatedAt : nowMs());
+    Binder b(stmt); b.text(modelTypeName(modelType)).text(instanceId).i64(updatedAt > 0 ? updatedAt : nowMs());
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<void>::failure(ModelErrorCode::DatabaseError, "bind setPreference: " + e); }
     const int rc = sqlite3_step(stmt); const std::string err = sqlite3_errmsg(db_); sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) return Result<void>::failure(ModelErrorCode::DatabaseError, "setPreference failed: " + err);
     return Result<void>::success();
@@ -677,7 +812,8 @@ Result<std::optional<ModelPreference>> SqliteModelRepository::getPreference(Mode
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     sqlite3_stmt *stmt = nullptr;
     if (sqlite3_prepare_v2(db_, "SELECT model_type,instance_id,updated_at FROM model_preferences WHERE model_type=?", -1, &stmt, nullptr) != SQLITE_OK) return Result<std::optional<ModelPreference>>::failure(ModelErrorCode::DatabaseError, sqlite3_errmsg(db_));
-    bindText(stmt, 1, modelTypeName(modelType));
+    Binder b(stmt); b.text(modelTypeName(modelType));
+    if (!b.ok) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<std::optional<ModelPreference>>::failure(ModelErrorCode::DatabaseError, "bind getPreference: " + e); }
     const int rc = sqlite3_step(stmt);
     if (rc == SQLITE_DONE) { sqlite3_finalize(stmt); return Result<std::optional<ModelPreference>>::success(std::nullopt); }
     if (rc != SQLITE_ROW) { const std::string e = sqlite3_errmsg(db_); sqlite3_finalize(stmt); return Result<std::optional<ModelPreference>>::failure(ModelErrorCode::DatabaseError, e); }
@@ -718,41 +854,145 @@ Result<void> SqliteModelRepository::backupTo(const std::string &destinationPath)
     return Result<void>::success();
 }
 
-Result<void> SqliteModelRepository::restoreFromBackup(const std::string &backupPath) {
+Result<void> SqliteModelRepository::restoreFromBackup(const std::string &backupPath, const RestoreFaults &faults) {
     std::lock_guard<std::recursive_mutex> lock(mutex_);
     if (backupPath.empty() || backupPath == databasePath_) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "invalid backup source");
-    sqlite3 *src = nullptr;
-    if (sqlite3_open_v2(backupPath.c_str(), &src, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
-        const std::string e = src ? sqlite3_errmsg(src) : "open failed";
-        if (src) sqlite3_close_v2(src);
+    if (databasePath_ == ":memory:") return Result<void>::failure(ModelErrorCode::IncompatibleRuntime, "restoreFromBackup requires a file-backed repository database");
+    std::error_code fec;
+    if (!fs::is_regular_file(fs::u8path(backupPath), fec)) {
+        return Result<void>::failure(ModelErrorCode::FileNotFound, "backup file not found: " + backupPath);
+    }
+    static std::atomic<unsigned long long> seq{0};
+    const fs::path livePath = fs::u8path(databasePath_);
+    const std::string suffix = "." + std::to_string(nowMs()) + "-" + std::to_string(seq++);
+    const fs::path tempPath = fs::u8path(livePath.u8string() + ".restore" + suffix + ".tmp");
+    const fs::path safetyPath = fs::u8path(livePath.u8string() + ".pre-restore" + suffix + ".bak");
+    auto cleanupTemp = [&]() { removeSqliteFiles(tempPath); };
+    auto cleanupSafety = [&]() { removeSqliteFiles(safetyPath); };
+
+    // 1) 仅在临时库上做 backup + integrity/schema/migration 验证；此前绝不触碰 live DB。
+    sqlite3 *source = nullptr;
+    if (sqlite3_open_v2(backupPath.c_str(), &source, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+        const std::string e = source ? sqlite3_errmsg(source) : "open failed";
+        if (source) sqlite3_close_v2(source);
         return Result<void>::failure(ModelErrorCode::DatabaseError, "open backup source failed: " + e);
     }
     std::string err;
-    if (!checkIntegrity(src, &err)) {
-        sqlite3_close_v2(src);
-        return Result<void>::failure(ModelErrorCode::DatabaseError, "backup failed integrity_check: " + err);
+    const bool sourceIntegrity = checkIntegrity(source, &err);
+    if (!sourceIntegrity) {
+        sqlite3_close_v2(source);
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "backup validation failed; live database untouched: " + err);
     }
-    sqlite3_backup *backup = sqlite3_backup_init(db_, "main", src, "main");
-    if (!backup) { const std::string e = sqlite3_errmsg(db_); sqlite3_close_v2(src); return Result<void>::failure(ModelErrorCode::DatabaseError, "restore init failed: " + e); }
-    const int stepRc = sqlite3_backup_step(backup, -1);
-    const int finishRc = sqlite3_backup_finish(backup);
-    sqlite3_close_v2(src);
-    if (stepRc != SQLITE_DONE || finishRc != SQLITE_OK) {
-        return Result<void>::failure(ModelErrorCode::DatabaseError, "SQLite restore failed: " + std::string(sqlite3_errmsg(db_)));
+    const Result<int> sourceVersion = sqliteUserVersion(source);
+    if (!sourceVersion.ok) { sqlite3_close_v2(source); return Result<void>::failure(sourceVersion.error.code, sourceVersion.error.message); }
+    if (sourceVersion.value > currentModelRegistrySchemaVersion()) {
+        sqlite3_close_v2(source);
+        return Result<void>::failure(ModelErrorCode::IncompatibleRuntime,
+                                     "backup validation failed: schema user_version " + std::to_string(sourceVersion.value) +
+                                         " is newer than supported " + std::to_string(currentModelRegistrySchemaVersion()) +
+                                         "; live database untouched");
     }
-    const Result<void> pragmas = applyPragmas(db_);
-    if (!pragmas.ok) return pragmas;
-    const Result<int> version = sqliteUserVersion(db_);
-    if (!version.ok) return Result<void>::failure(version.error.code, version.error.message);
-    if (version.value > currentModelRegistrySchemaVersion()) {
-        return Result<void>::failure(ModelErrorCode::IncompatibleRuntime, "restored database schema is newer than this build supports");
+
+    sqlite3 *temp = nullptr;
+    if (sqlite3_open_v2(tempPath.u8string().c_str(), &temp, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+        const std::string e = temp ? sqlite3_errmsg(temp) : "open failed";
+        if (temp) sqlite3_close_v2(temp);
+        sqlite3_close_v2(source);
+        cleanupTemp();
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "open restore staging database failed: " + e);
     }
-    if (version.value < currentModelRegistrySchemaVersion()) {
-        const Result<void> migration = runSqliteMigrations(db_, builtinModelRegistryMigrations());
-        if (!migration.ok) return migration;
+    bool staged = backupConnection(temp, source, &err);
+    sqlite3_close_v2(source);
+    if (staged) {
+        const Result<void> pragmas = applyPragmas(temp);
+        if (!pragmas.ok) { staged = false; err = pragmas.error.message; }
     }
-    if (!checkIntegrity(db_, &err)) return Result<void>::failure(ModelErrorCode::DatabaseError, "restored database integrity check failed: " + err);
-    return Result<void>::success();
+    if (staged) {
+        // 在临时库上执行与启动时相同的 migration runner（0→1 或已有 1 无操作）；失败只影响 temp。
+        const Result<void> migrated = runSqliteMigrations(temp, builtinModelRegistryMigrations());
+        if (!migrated.ok) { staged = false; err = "restore staging migration failed: " + migrated.error.message; }
+    }
+    if (staged) {
+        const Result<int> v = sqliteUserVersion(temp);
+        if (!v.ok) { staged = false; err = v.error.message; }
+        else if (v.value != currentModelRegistrySchemaVersion()) { staged = false; err = "restore staging has unsupported schema version"; }
+    }
+    if (staged) {
+        staged = checkIntegrity(temp, &err) && validateRegistrySchema(temp, &err);
+    }
+    if (!staged) {
+        sqlite3_close_v2(temp);
+        cleanupTemp();
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "backup is not a compatible EchoLRC registry; live database untouched: " + err);
+    }
+
+    // 2) 已通过验证；给 live 创建安全快照（同样用 SQLite backup API + integrity_check）。
+    sqlite3 *safety = nullptr;
+    if (sqlite3_open_v2(safetyPath.u8string().c_str(), &safety, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+        const std::string e = safety ? sqlite3_errmsg(safety) : "open failed";
+        if (safety) sqlite3_close_v2(safety);
+        sqlite3_close_v2(temp); cleanupTemp(); cleanupSafety();
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "cannot create pre-restore safety snapshot: " + e + "; live database untouched");
+    }
+    bool safetyOk = backupConnection(safety, db_, &err) && checkIntegrity(safety, &err);
+    sqlite3_close_v2(safety);
+    if (!safetyOk) {
+        cleanupSafety(); sqlite3_close_v2(temp); cleanupTemp();
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "pre-restore safety snapshot failed; live database untouched: " + err);
+    }
+
+    // 3) 用已经验证过的临时库替换 live；之后做最终校验，任何失败都从 safety snapshot 回滚。
+    bool applied = backupConnection(db_, temp, &err);
+    sqlite3_close_v2(temp);
+    cleanupTemp();
+    if (applied) {
+        if (faults.failAfterApply) { applied = false; err = "injected restore failure after apply (test hook)"; }
+    }
+    if (applied) {
+        const Result<void> pragmas = applyPragmas(db_);
+        if (!pragmas.ok) { applied = false; err = pragmas.error.message; }
+        else {
+            const Result<int> v = sqliteUserVersion(db_);
+            if (!v.ok) { applied = false; err = v.error.message; }
+            else if (v.value != currentModelRegistrySchemaVersion()) { applied = false; err = "restored schema version mismatch"; }
+            else if (!checkIntegrity(db_, &err) || !validateRegistrySchema(db_, &err)) applied = false;
+        }
+    }
+    if (applied) {
+        cleanupSafety();
+        return Result<void>::success();
+    }
+
+    // 4) 回滚：把安全快照写回 live（同一 SQLite backup API，失败时如实报告并保留快照供手工恢复）。
+    bool rolledBack = false;
+    if (!faults.failDuringRollback) {
+        sqlite3 *rollback = nullptr;
+        if (sqlite3_open_v2(safetyPath.u8string().c_str(), &rollback, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nullptr) == SQLITE_OK) {
+            std::string rollbackError;
+            rolledBack = backupConnection(db_, rollback, &rollbackError);
+            sqlite3_close_v2(rollback);
+            if (rolledBack) {
+                const Result<void> pragmas = applyPragmas(db_);
+                std::string verifyError;
+                rolledBack = pragmas.ok && checkIntegrity(db_, &verifyError);
+                if (!rolledBack) err += "; rollback verification failed: " + (pragmas.ok ? verifyError : pragmas.error.message);
+            } else {
+                err += "; rollback backup failed: " + rollbackError;
+            }
+        } else {
+            err += "; cannot open pre-restore safety snapshot for rollback";
+        }
+    } else {
+        err += "; injected rollback failure (test hook)";
+    }
+    if (rolledBack) {
+        cleanupSafety();
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "restore failed after apply; original database rolled back: " + err);
+    }
+    // 回滚失败：绝不删安全快照；live 可能处于失败状态，错误里明确给出手工恢复来源。
+    return Result<void>::failure(ModelErrorCode::DatabaseError,
+                                 "restore failed after apply and rollback FAILED: " + err +
+                                     "; original safety snapshot retained at " + safetyPath.u8string());
 }
 
 }  // namespace echolrc

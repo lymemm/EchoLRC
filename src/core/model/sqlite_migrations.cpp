@@ -135,10 +135,16 @@ CREATE INDEX idx_model_operations_stage ON model_operations(stage);
 CREATE INDEX idx_model_operations_instance ON model_operations(instance_id);
 CREATE INDEX idx_model_operations_object ON model_operations(object_sha256);
 CREATE TRIGGER model_operations_terminal_immutable
-BEFORE UPDATE OF stage ON model_operations
-WHEN OLD.stage IN ('DB_COMMITTED','DB_DELETED','FAILED') AND NEW.stage <> OLD.stage
+BEFORE UPDATE ON model_operations
+WHEN OLD.stage IN ('DB_COMMITTED','DB_DELETED','FAILED')
 BEGIN
-    SELECT RAISE(ABORT, 'model_operations terminal stage is immutable; create a new operation to retry');
+    SELECT RAISE(ABORT, 'model_operations terminal record is immutable; create a new operation to retry');
+END;
+CREATE TRIGGER model_operations_terminal_delete_immutable
+BEFORE DELETE ON model_operations
+WHEN OLD.stage IN ('DB_COMMITTED','DB_DELETED','FAILED')
+BEGIN
+    SELECT RAISE(ABORT, 'model_operations terminal record is immutable; controlled purge required');
 END;
 
 CREATE TABLE model_preferences (

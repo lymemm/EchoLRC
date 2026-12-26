@@ -1,4 +1,4 @@
-# EchoLRC v0.6.6 Phase 1 — ModelRegistry 分阶段开发任务与测试计划
+﻿# EchoLRC v0.6.6 Phase 1 — ModelRegistry 分阶段开发任务与测试计划
 
 > 状态：**Phase 1 已审查；Phase 2（Domain Model & SQLite Repository）已实现，Phase 3+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.5.3`（按审查要求本阶段不升版本、不打包）。
 > 依据《0.6.6详细开发方案》十二/十三/十五/十六节。配套：`MODEL_REGISTRY_ARCHITECTURE.md`、`MODEL_REGISTRY_DATABASE.md`、`MODEL_REGISTRY_MIGRATION.md`。
@@ -42,13 +42,13 @@
 已完成：
 - [x] 2.1 领域头：`include/echolrc/model/model_error.h`（`ModelErrorCode`/`ModelError`/`Result<T>`）、`model_capabilities.h`、`model_descriptor.h`、`model_instance.h`；实现 `src/core/model/model_domain.cpp`（无 I/O 校验、枚举/字符串）。
 - [x] **设计修订**：`ModelIntegrityStatus { Verifying,Ready,Corrupted,Incompatible,Missing,Error }`；`enabled` 独立；`isModelUsableForInference()` 唯一资格判定 = Ready && enabled。删除旧 `DISABLED` 状态；操作状态在 `model_operations`/Lifecycle，不在 instance integrity。
-- [x] 2.2 **vendored SQLite 3.45.0 amalgamation**：`third_party/sqlite/{sqlite3.c,h,sqlite3ext.h}`；加入 `ASRCORE_SOURCES`，include `${ECHOLRC_THIRD_PARTY}/sqlite`；CMake 定义 `SQLITE_THREADSAFE=1`、`SQLITE_DEFAULT_FOREIGN_KEYS=1`、`SQLITE_OMIT_LOAD_EXTENSION=1`、`SQLITE_OMIT_DEPRECATED=1`、`SQLITE_DQS=0`、`SQLITE_USE_URI=0`。三平台同一份源码。
+- [x] 2.2 **vendored SQLite 3.55.0 amalgamation**：`third_party/sqlite/{sqlite3.c,h,sqlite3ext.h}`；加入 `ASRCORE_SOURCES`，include `${ECHOLRC_THIRD_PARTY}/sqlite`；CMake 定义 `SQLITE_THREADSAFE=1`、`SQLITE_DEFAULT_FOREIGN_KEYS=1`、`SQLITE_OMIT_LOAD_EXTENSION=1`、`SQLITE_OMIT_DEPRECATED=1`、`SQLITE_DQS=0`、`SQLITE_USE_URI=0`。三平台同一份源码。
 - [x] 2.3 `SqliteModelRepository`：`src/core/model/sqlite_model_repository.cpp`，`SqliteModelRepository::open` 真实文件 DB（UTF-8 路径），PRAGMA `foreign_keys=ON`/`journal_mode=WAL`/`synchronous=FULL`/`busy_timeout=5000`；六表 CRUD（descriptors/instances/engine compatibility/meta/operations/preferences）、`integrityCheck`、`backupTo`/`restoreFromBackup`（SQLite backup API + integrity_check）。错误统一 `Result<T>`。
 - [x] 2.4 migration runner：`include/echolrc/model/sqlite_migrations.h` + `src/core/model/sqlite_migrations.cpp`；`SqliteMigration{version,sql}`，逐版本独立 `BEGIN IMMEDIATE`，执行 SQL+integrity/foreign_key_check+`PRAGMA user_version`，异常 ROLLBACK；列表连续从 1 开始；DB 版本高于 supported 返回 `INCOMPATIBLE_RUNTIME`。v1 含六表、索引、operations terminal trigger。
-- [x] 2.5 Repository 单元/集成测试 `tests/model_registry/model_registry_tests.cpp`：162 checks（domain validation、真实文件迁移创建/失败回滚/幂等/版本过新拒绝、CRUD、enabled/integrity 正交、FK RESTRICT / SET NULL、terminal op 不可改、重试新 op、backup/restore、坏备份不污染 live DB、关闭后重开持久化）。
+- [x] 2.5 Repository 单元/集成测试 `tests/model_registry/model_registry_tests.cpp`：195 checks（domain validation、真实文件迁移创建/失败回滚/幂等/版本过新拒绝、CRUD、enabled/integrity 正交、FK RESTRICT / SET NULL、terminal op 不可改、重试新 op、backup/restore、坏备份不污染 live DB、关闭后重开持久化）。
 - [x] 2.6 真实临时文件 SQLite 数据库（`test-tmp-registry-*/registry...db`）；**未用 :memory: 替代**；关闭/重开数据持久化测试；实际表完整性检查。
 - [x] 2.7 CMake 新目标 `echolrc-model-registry-tests` + `add_test(echolrc_model_registry)`；`ASRCORE_SOURCES` 新源/SQLite。Android NDK/JNI 构建接入同源（`android/app/src/main/jni/CMakeLists.txt` 会 add_subdirectory 根项目，`ASRCORE_SOURCES` 自动包含）。
-- [x] 2.8 本地构建证据：MinGW/Vulkan+Qwen 全目标构建成功；`echolrc-model-registry-tests` 162 checks passed；`ctest` 3/3 passed（echolrc_unit / echolrc_model_registry / echolrc_cli_smoke）；NDK r27 arm64-v8a `libasrcore.so`/`libecholrc_jni.so` 构建成功；CI 三平台待提交后核验。
+- [x] 2.8 本地构建证据：MinGW/Vulkan+Qwen 全目标构建成功；`echolrc-model-registry-tests` 195 checks passed；`ctest` 3/3 passed（echolrc_unit / echolrc_model_registry / echolrc_cli_smoke）；NDK r27 arm64-v8a `libasrcore.so`/`libecholrc_jni.so` 构建成功；CI 三平台待提交后核验。
 
 本阶段明确**未做**：ModelFileStore 文件搬迁/导入、ModelLease、ModelResolver、EngineRegistry、ModelRegistry UI、现有 ASR 改造、旧模型扫描删除、旧存储位置改变。审查指出的设计修订已同步到 ARCHITECTURE/DATABASE/MIGRATION 文档。
 
@@ -131,7 +131,7 @@
 | ModelRegistry | register/get/list/unregister、重复 id/model 冲突、status 更新 | `ALREADY_EXISTS`/`NOT_FOUND`/`INVALID_STATE` |
 | ModelLifecycle | 全部合法/非法转换（见 ARCHITECTURE §4.2/§4.5）；启用/禁用/损坏/缺失/删除 | 非法转移有 typed error，DB 不变 |
 | ModelValidator | SHA-256 正确/错误/大小不符/不存在/格式头错误/缓存命中跳过 hash/缓存坏重算/强制验证 | 不拿缓存掩盖坏文件；进度按真实字节 |
-| ModelResolver | engine/model type/language/timestamp capability/availability/preferred/default；无 Alignment 不能返回 token 支持 | 不选 DISABLED/CORRUPTED/MISSING/INCOMPATIBLE；错误具体 |
+| ModelResolver | engine/model type/language/timestamp capability/availability/preferred/default；无 Alignment 不能返回 token 支持 | 不选 integrity!=READY 或 enabled=false；错误具体 |
 | ModelLease | move-only、引用计数、嵌套/多任务、RAII 释放、删除被拒、归零后可删 | 无泄漏/无 use-after-free |
 | VerificationCache | `ELRC-VERIFY-1` 格式/摘要/原子写/损坏重算/旧缓存迁移 | 同 v0.6.5.2 兼容 |
 
@@ -206,7 +206,7 @@ Android: JVM Transaction tests（保留）+ JNI build
 
 ### 新增（Phase 2 已新增的文件以 [x] 标注；其余为 Phase 3+ 计划）
 
-**Phase 2 实际新增：** `include/echolrc/model/{model_error.h,model_capabilities.h,model_descriptor.h,model_instance.h,sqlite_migrations.h,sqlite_model_repository.h}`；`src/core/model/{model_domain.cpp,sqlite_migrations.cpp,sqlite_model_repository.cpp}`；`third_party/sqlite/{sqlite3.c,sqlite3.h,sqlite3ext.h}`（3.45.0）；`tests/model_registry/model_registry_tests.cpp`。
+**Phase 2 实际新增：** `include/echolrc/model/{model_error.h,model_capabilities.h,model_descriptor.h,model_instance.h,sqlite_migrations.h,sqlite_model_repository.h}`；`src/core/model/{model_domain.cpp,sqlite_migrations.cpp,sqlite_model_repository.cpp}`；`third_party/sqlite/{sqlite3.c,sqlite3.h,sqlite3ext.h}`（3.55.0）；`tests/model_registry/model_registry_tests.cpp`。
 
 **Phase 3+ 计划（尚未建文件）：**
 
@@ -261,8 +261,17 @@ Android: JVM Transaction tests（保留）+ JNI build
 
 ## 9. Phase 2 验证记录（本次提交）
 
-- 新增测试：`ModelRegistry Phase 2 tests passed (162 checks)`（真实临时文件 SQLite）。
+- 新增测试：`ModelRegistry Phase 2 tests passed (195 checks)`（真实临时文件 SQLite）。
 - `ctest`（MinGW/Vulkan+Qwen `_vkbuild_out`）：3/3 通过（既有 `echolrc_unit`、`echolrc_cli_smoke` 保持通过）。
 - NDK r27 arm64-v8a 本地构建 `libasrcore.so`（41,444,704 bytes）/ `libecholrc_jni.so` 成功，`llvm-nm` 可见 `SqliteModelRepository` 符号与 SQLite 对象编译。
 - 运行时版本保持 `0.6.5.3`；未改 ASR 引擎/旧扫描/旧模型存储位置；未做安装包。
 - CI：新测试目标已在 CMake `add_test` 注册，Linux/Windows job 的 `ctest` 会实际运行；Android job 的 JNI 构建会编译新 SQLite/领域源。
+
+## 10. Phase 2 审查修复（SQLite 3.55.0 / 恢复安全 / 偏好类型 / 终态 / bind）
+
+- SQLite vendored 升级为 **3.55.0**（官方 `sqlite-amalgamation-3550000.zip`，归档 SHA-256 `c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782`）；测试断言 `sqlite3_libversion()=="3.55.0"`。
+- `restoreFromBackup`：先备份到临时库并校验 integrity/foreign_key/schema/user_version/migration；通过后用 SQLite backup API 生成 live safety snapshot → 替换 → 最终校验；任何失败回滚原库；非 SQLite / user_version=99 / user_version=1 但错 Schema / v0 可迁移 / 注入替换后错误原库恢复，均覆盖测试。
+- `setPreference`：写入前 JOIN `model_instances→model_descriptors` 校验 `Preference.model_type == descriptor.model_type`；ASR 指向 VAD 实例返回 `InvalidMetadata`；不存在实例返回 NotFound。
+- `model_operations_terminal_immutable` 改为任何 UPDATE 都拒绝（不再只限 stage）；新增 `...terminal_delete_immutable` 禁止普通 DELETE 终态；`eraseOperation` 对终态返回 InvalidState；非终态可删；重试插入新 op 保留历史。
+- 统一 bind：新增 `Binder`（text/int/i64）对新增/修复方法的所有绑定检查，且原有显式检查逐项覆盖；所有绑定失败返回 DatabaseError；静态核查无未检查的 sqlite3_bind_*。
+- 测试总数 **195 checks**；CI 待提交后验证；运行版本仍 0.6.5.3，无 Phase3 代码。

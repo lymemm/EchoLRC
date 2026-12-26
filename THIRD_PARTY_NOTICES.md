@@ -18,12 +18,12 @@ EchoLRC 本体以 **GPL-3.0-or-later** 发布。下列第三方组件随源码�
 | PyAV / FFmpeg 库 | 15.1.0 | faster-whisper 解码音频 | BSD-3-Clause / LGPL-2.1+ | https://github.com/PyAV-Org/PyAV |
 | Python 嵌入式运行时 | 3.12.12（python-build-standalone） | Windows/Linux 内置 faster-whisper 运行时 | PSF-2.0 | https://github.com/astral-sh/python-build-standalone |
 | miniz | 2.2.0 | 模型包 ZIP 解压（源码内嵌 third_party/miniz） | MIT | https://github.com/richgel999/miniz |
-| SQLite | 3.45.0 amalgamation（2024-01-30） | ModelRegistry 元数据 SQLite Repository（v0.6.6 Phase 2；源码内嵌 third_party/sqlite） | Public Domain | https://www.sqlite.org/2024/sqlite-amalgamation-3450000.zip |
+| SQLite | 3.55.0 amalgamation（2026-12-07） | ModelRegistry 元数据 SQLite Repository（v0.6.6 Phase 2；源码内嵌 third_party/sqlite） | Public Domain | https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip |
 | AndroidX / Material Components | 见 android/app/build.gradle.kts | Android UI | Apache-2.0 | https://developer.android.com/jetpack |
 
 ## 合规说明
 
-- whisper.cpp、TagLib、utfcpp、nlohmann/json、SQLite 3.45.0 amalgamation 的完整源码已随本仓库 `third_party/` 内嵌，离线可构建。SQLite 为 public domain；详见 `third_party/sqlite/README.md`。
+- whisper.cpp、TagLib、utfcpp、nlohmann/json、SQLite 3.55.0 amalgamation 的完整源码已随本仓库 `third_party/` 内嵌，离线可构建。SQLite 为 public domain；详见 `third_party/sqlite/README.md`。
 - Windows 安装包中的 FFmpeg 为 GPL 构建。由于 GPL 与 GPL-3.0 兼容，EchoLRC 本体采用 GPL-3.0-or-later 发布；FFmpeg 的源码可从上述上游项目获取，EchoLRC 对 FFmpeg 未作修改。
 - Android 的 FFmpeg 为 LGPL 共享库 `libffmpeg.so`，以动态链接方式与应用一起打包；其许可证文本在 `third_party/ffmpeg-android/LICENSE.LGPL.md`。
 - Android 的 tiny 模型来自 whisper.cpp 官方模型仓库的 `ggml-tiny-q5_1.bin`（模型许可遵循 OpenAI Whisper 的 MIT 许可）。
