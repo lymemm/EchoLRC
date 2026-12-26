@@ -2372,6 +2372,11 @@ std::vector<Segment> MainWindow::segmentsFromTable() const {
         s.start = parseTime(segmentTable_->item(i, 0)->text());
         s.end = parseTime(segmentTable_->item(i, 1)->text());
         s.text = segmentTable_->item(i, 3)->text().toStdString();
+        // v0.6.4：经校对表回写的文本/时间来自人工编辑，来源标记为 Manual；旧字段 text 仍为导出规范文本。
+        s.timestampSource = TimestampSource::Manual;
+        s.texts.rawText = s.text;
+        s.texts.normalizedText = s.text;
+        s.texts.editedText = s.text;
         segs.push_back(s);
     }
     return segs;

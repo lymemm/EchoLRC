@@ -20,6 +20,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y build-essential cmake ninja-build python3 curl zlib1g-dev ca-certificates ffmpeg \
             qt6-base-dev qt6-multimedia-dev qt6-wayland libgl1-mesa-dev libxkbcommon-dev fonts-noto-cjk xvfb
+      - name: 校验内置模型 Manifest 与仓库/本地资源一致（v0.6.4）
+        run: python3 scripts/check_builtin_manifest.py
       - name: 配置 Linux CLI + GUI
         run: cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release -DECHOLRC_BUILD_GUI=ON -DECHOLRC_BUILD_TESTS=ON
       - name: 编译 Linux CLI、GUI 与测试（含 Qt6 Widgets/Multimedia 与 Wayland 平台插件依赖）

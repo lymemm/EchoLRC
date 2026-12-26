@@ -1,3 +1,63 @@
+# EchoLRC v0.6.4 发布说明
+
+发布日期：2026-12-26 · 许可：GPL-3.0-or-later
+
+## 本轮更新（v0.6.4）
+
+本轮是用户提供的《改造方案，涉及框架》与《补充.md》落地的**第一期**：按路线图阶段 1（P0）/阶段 2 起步重构 Core 的数据结构、时间戳来源、Whisper token、Audio Pipeline 纯逻辑与内置模型 Manifest，同时保留 0.6.3 所有旧接口/导出行为。完整路线见 [DEVELOPMENT_ROADMAP.md](DEVELOPMENT_ROADMAP.md)、[MODEL_MANIFEST.md](MODEL_MANIFEST.md)、[AUDIT_0.6.3.md](AUDIT_0.6.3.md)。
+
+### 1. 统一 Timeline 数据结构（阶段 2 起步）
+
+- 新增 `include/echolrc/timeline_types.h` + `src/core/timeline_types.cpp`：
+  - `TimestampSource { Unknown, Native, ForcedAlignment, Estimated, Manual }` + `timestampSourceName()`。
+  - `Token { text; startSample; endSample; confidence; timestampSource; }`。
+  - `TranscriptText { rawText; normalizedText; editedText; empty(); }`。
+  - `VocalEvent`（eventType/采样位置/confidence/source）、`TimelineItem` 草案。
+- `Segment` 末尾追加 `timestampSource`、`tokens`、`texts`、`confidence`：旧的 `{start,end,text}` 聚合初始化、LRC/SRT/VTT/TXT/SYLT 导出与 JNI/CLI 二进制接口不删字段；旧测试全部通过。`echolrc.h` 仍为聚合头，并包含新分层接口。
+- 转换时的时间来源：
+  - whisper.cpp 每段/每个 token → `Native`。
+  - Qwen3-ASR 全部句级时间 → `Estimated`（在 `qwen3_asr.cpp` 返回前与 `transcriber.cpp` 分支都标记，直接调用 runQwen3Asr 也不会丢标记）。
+  - 长句按字符切分 `splitLongSegments` → 新段落 `Estimated`；用户合并/按时间/按文本拆分 → `Manual`；GUI 校对表回写 → `Manual`。
+  - 兼容期 `text` 仍是规范/导出字段；`texts` 三态文本在 transcriber 结果输出时以引擎输出填充初值（后续 UI/规范化将分别写三态，rawText 原始输出保全仍待阶段 2 完整迁移）。
+- 尚未实现：阶段 2 全部 UI/导出迁移到 `TimelineItem`、置信度填充、三态文本独立编辑 UI。
+
+### 2. Whisper 原生 Token 时间戳 + 时间偏移
+
+- `runWhisperPcm()` 在段循环里读取已启用的 `token_timestamps`：`whisper_full_n_tokens` / `whisper_full_get_token_data` / `whisper_full_get_token_text`；过滤 `id >= whisper_token_eot(ctx)` 的特殊 token；`t0/t1`（10ms）→ `*160` 得 16kHz 采样位置；置信度取 `td.p`；source=Native。
+- 长音频 300 秒分块循环中，每个 token 的起止加上 chunk 的全局起始采样偏移 `first`；`offsetSeconds` 同时加到 token 采样位置（`llround(offset*16000)`）；`--maxSegmentChars` 长句切分目前不重算 token（legacy 回退）。旧段级输出不变。
+- **实测**：新增 `testWhisperNativeTokens()` 用 `resources/models/ggml-tiny-q5_1.bin` 对 `tests/fixtures/speech-zh-16k.wav` 实际运行 `runWhisperEngine`，断言每段 `timestampSource==Native`、`!seg.tokens.empty()`、每个 token 采样位置在范围内、native source；MSVC 全部单元测试通过（日志显示 whisper model size 31.57 MB 实际加载推理）。
+
+### 3. Audio Pipeline / ChunkScheduler 模块与 FFmpeg 修复
+
+- 新增 `include/echolrc/audio/audio_pipeline.h` + `src/core/audio/audio_pipeline.cpp`：`buildAudioFilterChain(denoise, normalizeLoudness)`；transcriber 的 `runFfmpegToWav` 改用它，多个滤镜合并成单条 `-af`（denoise→loudnorm），修复原来连续两个 `-af` 导致覆盖的问题。
+- 新增 `include/echolrc/audio/chunk_scheduler.h` + `src/core/audio/chunk_scheduler.cpp`：`ChunkPolicy`、`ChunkSpan`、`whisperSpeechPolicy()`、`planChunks()` 纯函数。transcriber 删除了 `kChunkFrames` 常量与手写分块/尾块合并计算，改为调用 `planChunks(total, whisperSpeechPolicy())`；当前策略仍保持旧行为（300 秒/无重叠/尾块<0.1s 并入前块），重叠去重与断点续识留待阶段 4。
+- `CMakeLists.txt` ASRCORE_SOURCES 增加 `timeline_types.cpp`、`audio/audio_pipeline.cpp`、`audio/chunk_scheduler.cpp`（Android JNI 也复用 ASRCORE_SOURCES 自动获得新模块）。
+
+### 4. 新分层框架接口（骨架，未替换现有调用路径）
+
+- `include/echolrc/asr/i_asr_engine.h`：`IAsrEngine`（id/isAvailable/recognize/unloadModel）。
+- `include/echolrc/alignment/i_aligner.h`：`ISpeechAligner`、`ISingingAligner`、`AlignmentOptions/AlignmentResult`（阶段 5 接入 Qwen3-ForcedAligner 等实际模型）。
+- `include/echolrc/text/i_text_processor.h`：`ITextProcessor`、`TextProcessingOptions`、`ChineseVariant`（OpenCC 后续阶段）。
+- 这些接口暂未由现有 whisper/Qwen 自由函数实现；属于框架起步，避免宣称已完成阶段 5–7。
+
+### 5. 内置模型 Manifest 单一事实源（P0-3 起步）
+
+- 新增 `model-manifest/builtin-model.json`，6 条记录：
+  - Android: Qwen3-ASR-0.6B-Q4_K_M（589,560,480 bytes）、silero-vad-v6.2-F32（1,241,056）、ggml-tiny-q5_1（32,152,673）；
+  - Windows: Qwen3-ASR-0.6B-Q8_0（850,423,456）、silero-vad-v6.2-F32、ggml-tiny-q5_1；
+  - 每条含 fileName/sourcePath/sizeBytes/minSizeBytes/sha256/tracked（Qwen 大模型不入 git，tracked=false；tiny/silero 等 tracked 按资源实情）。
+- 新增 `scripts/check_builtin_manifest.py`：校验 schema/唯一 id/相对路径/文件字节数/SHA-256；缺失 tracked=false 本地大模型时 SKIP，`--require-all` 用于发布前强制全部存在；已在本机全部 6 条 `OK`，并在 CI Linux job 增加 `python3 scripts/check_builtin_manifest.py`。
+- Android `ModelStore.java`：运行时从 `builtin-model.json` asset 读取 android/asr 与 android/vad 的 fileName/assetPath/sizeBytes/sha256；`ensureBuiltinModel` 按 Manifest 复制并校验文件大小与 SHA-256（复制后校验；旧 asset 无 manifest 时回退 legacy 常量）。`builtinModelFileName()` 供 UI 使用；`MainActivity` 默认模型选择改用 Manifest 文件名，不再写死 Qwen 名。
+- Android `app/build.gradle.kts` sourceSets.main.assets 增加 `../../model-manifest`（APK 内 asset 根为 `builtin-model.json`）。版本升至 0.6.4 / versionCode 13。
+- 未完成：C++ `ModelRegistry` 全量 Manifest 解析（ASR/Alignment/Runtime 全类目）、多文件模型包导入/校验/卸载升级、发布前 `--require-all` 与 APK 内容检查；当前内置仍是 0.6.3 的 Qwen+tiny，不改选 Whisper Turbo（待决策）。
+
+### 6. 测试/构建
+
+- 新增测试：`testUnifiedTimelineTypes`、`testAudioFilterChain`、`testChunkScheduler`、`testWhisperNativeTokens`；MSVC `echolrc-tests.exe` 全部通过；`echolrc-cli --version` 应从 0.6.3 → 0.6.4（由版本 bump 保证）。
+- 本次是重构第一期，不是全八阶段完成；后续：ModelRegistry/C++ Manifest、引擎生命周期/EngineSession、重叠分块与断点续识、Alignment 实际模型、六款 ASR 新 Adapter、OpenCC/VocalEvent、跨平台 Release 验证。详见路线图。
+
+---
+
 # EchoLRC v0.6.3 发布说明
 
 发布日期：2026-12-26 · 许可：GPL-3.0-or-later

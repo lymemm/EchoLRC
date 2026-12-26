@@ -1,5 +1,7 @@
 ﻿// EchoLRC 核心单元测试（无第三方测试框架，返回非零表示失败）
 #include "echolrc/echolrc.h"
+#include "echolrc/audio/audio_pipeline.h"
+#include "echolrc/audio/chunk_scheduler.h"
 #include "core/file_transaction.h"
 #include "core/standard_wav.h"
 #include "task_queue.h"
@@ -453,6 +455,93 @@ void testDiagnostics() {
     CHECK(!d.platform.empty());
 }
 
+// ---------------- v0.6.4 P0/P1 回归 ----------------
+void testUnifiedTimelineTypes() {
+    Segment legacy{1.0, 2.0, "legacy text"};
+    CHECK(legacy.timestampSource == TimestampSource::Unknown);
+    CHECK(legacy.tokens.empty());
+    legacy.timestampSource = TimestampSource::Estimated;
+    legacy.tokens.push_back(Token{"a", 16000, 32000, 0.9f, TimestampSource::Native});
+    CHECK(std::string(timestampSourceName(legacy.timestampSource)) == "estimated");
+    CHECK(legacy.tokens.size() == 1 && legacy.tokens[0].startSample == 16000);
+    CHECK(std::string(timestampSourceName(TimestampSource::Native)) == "native");
+    CHECK(std::string(timestampSourceName(TimestampSource::ForcedAlignment)) == "forced_alignment");
+    CHECK(std::string(timestampSourceName(TimestampSource::Manual)) == "manual");
+    TranscriptText tt;
+    CHECK(tt.empty());
+    tt.rawText = "raw";
+    CHECK(!tt.empty());
+    auto segs = sample();
+    auto shifted = shiftSegments(segs, 1.5);
+    CHECK_NEAR(shifted[0].start, 1.5, 1e-9);
+    // shift 保留扩展字段
+    segs[0].timestampSource = TimestampSource::Native;
+    CHECK(timestampSourceName(shiftSegments(segs, 0.5)[0].timestampSource) == std::string("native"));
+}
+
+void testAudioFilterChain() {
+    CHECK(audio::buildAudioFilterChain(false, false).empty());
+    CHECK(audio::buildAudioFilterChain(true, false) == "afftdn=nf=-25");
+    CHECK(audio::buildAudioFilterChain(false, true) == "loudnorm=I=-16:TP=-1.5:LRA=11");
+    CHECK(audio::buildAudioFilterChain(true, true) == "afftdn=nf=-25,loudnorm=I=-16:TP=-1.5:LRA=11");
+}
+
+void testChunkScheduler() {
+    audio::ChunkPolicy p;
+    p.targetFrames = 100;
+    p.minimumFrames = 10;
+    auto c = audio::planChunks(250, p);
+    CHECK(c.size() == 3);
+    if (c.size() == 3) {
+        CHECK(c[0].beginSample == 0 && c[0].frameCount == 100);
+        CHECK(c[1].beginSample == 100 && c[1].frameCount == 100);
+        CHECK(c[2].beginSample == 200 && c[2].frameCount == 50);
+    }
+    auto merged = audio::planChunks(205, p);  // 尾块 5 < 10 → 并入前一块
+    CHECK(merged.size() == 2);
+    if (merged.size() == 2) CHECK(merged[1].beginSample == 100 && merged[1].frameCount == 105);
+    CHECK(audio::planChunks(0, p).empty());
+    const auto ws = audio::whisperSpeechPolicy();
+    CHECK(ws.targetFrames == 4800000 && ws.minimumFrames == 1600);
+    const auto oneChunkPlan = audio::planChunks(1000, ws);  // 小于一个块：整段一块\n    CHECK(oneChunkPlan.size() == 1 && oneChunkPlan[0].beginSample == 0 && oneChunkPlan[0].frameCount == 1000);
+}
+
+void testWhisperNativeTokens() {
+#ifdef ECHOLRC_TEST_FIXTURES
+    const fs::path root = fs::path(ECHOLRC_TEST_FIXTURES).parent_path().parent_path();
+    const fs::path model = root / "resources" / "models" / "ggml-tiny-q5_1.bin";
+    const fs::path wav = root / "tests" / "fixtures" / "speech-zh-16k.wav";
+    if (!fs::exists(model) || !fs::exists(wav)) return;
+    TranscribeOptions opt;
+    opt.engine = "whisper.cpp";
+    opt.modelPath = model.u8string();
+    opt.language = "zh";
+    opt.threads = 2;
+    TranscribeResult r = runWhisperEngine(wav.u8string(), model.u8string(), opt, {}, {});
+    if (!r.ok) {
+        // 无 whisper 构建允许 skip；真正的 whisper 失败应被发现
+        CHECK(r.error.find("未启用") != std::string::npos);
+        return;
+    }
+    CHECK(!r.segments.empty());
+    bool anyTokens = false;
+    const double maxSamples = wavDurationSeconds(wav.u8string()) * 16000.0 + 16000.0;
+    for (const auto &seg : r.segments) {
+        CHECK(seg.timestampSource == TimestampSource::Native);
+        CHECK(!seg.tokens.empty());
+        for (const auto &tok : seg.tokens) {
+            anyTokens = true;
+            CHECK(tok.timestampSource == TimestampSource::Native);
+            CHECK(tok.startSample >= 0);
+            CHECK(tok.endSample >= tok.startSample);
+            CHECK(static_cast<double>(tok.endSample) <= maxSamples);
+            CHECK(!tok.text.empty());
+        }
+    }
+    CHECK(anyTokens);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -466,6 +555,10 @@ int main() {
     testReexportOverwritesOwnOutputs();
     testStandardWavRanges();
     testDiagnostics();
+    testUnifiedTimelineTypes();
+    testAudioFilterChain();
+    testChunkScheduler();
+    testWhisperNativeTokens();
     if (g_failures == 0) {
         std::cout << "全部单元测试通过\n";
         return 0;

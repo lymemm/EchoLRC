@@ -363,6 +363,7 @@ bool mergeSegments(std::vector<Segment> &segments, std::size_t index) {
     }
     a.text = left + (needSpace ? " " : "") + right;
     a.end = std::max(a.end, b.end);
+    a.timestampSource = TimestampSource::Manual;
     segments.erase(segments.begin() + static_cast<std::ptrdiff_t>(index + 1));
     return true;
 }
@@ -388,8 +389,10 @@ bool splitSegment(std::vector<Segment> &segments, std::size_t index, double atSe
     second.start = atSeconds;
     second.end = seg.end;
     second.text = trim(right);
+    second.timestampSource = TimestampSource::Manual;
     seg.end = atSeconds;
     seg.text = trim(left);
+    seg.timestampSource = TimestampSource::Manual;
     segments.insert(segments.begin() + static_cast<std::ptrdiff_t>(index + 1), second);
     return true;
 }
@@ -409,8 +412,10 @@ bool splitSegmentByText(std::vector<Segment> &segments, std::size_t index, std::
     second.start = at;
     second.end = seg.start + duration;
     second.text = trim(right);
+    second.timestampSource = TimestampSource::Manual;
     seg.end = at;
     seg.text = trim(left);
+    seg.timestampSource = TimestampSource::Manual;
     segments.insert(segments.begin() + static_cast<std::ptrdiff_t>(index + 1), second);
     return true;
 }
@@ -489,6 +494,7 @@ std::vector<Segment> splitLongSegments(const std::vector<Segment> &segments, std
             part.end = seg.start + duration * static_cast<double>(end) / static_cast<double>(cps.size());
             for (std::size_t i = begin; i < end; ++i) part.text += cps[i];
             part.text = trim(part.text);
+            part.timestampSource = TimestampSource::Estimated;  // 按字符宽度估算的再切分
             if (!part.text.empty()) out.push_back(part);
             begin = end;
         }

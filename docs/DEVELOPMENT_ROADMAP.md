@@ -1,7 +1,7 @@
 # EchoLRC 目标架构与分阶段改造路线
 
-> 状态：**规划稿（2026-12-26）**。当前实现仍是 v0.6.3（基线提交 `d25884d`）；本文的模块/目录/接口是目标，不代表已经实现。
-> 来源：用户提供的《EchoLRC 离线 ASR 项目完整改造计划、技术框架与实施方案》与《补充.md》，结合 0.6.3 源码核对后固化到仓库。原始方案中的外部链接为二手 OCR 文本，**不能作为模型/许可证的最终依据**；正式发布前必须锁定官方仓库、文件字节数、SHA-256 与许可证。
+> 状态：**0.6.4 已实施第一期**（2026-12-26）：统一时间轴类型/Whisper Native Token/时间来源标记、Audio Pipeline 滤镜链/ChunkScheduler 纯逻辑、ASR/Alignment/Text 接口骨架、内置模型 Manifest + Android ModelStore + CI 校验。其余阶段仍为规划，详见 RELEASE_NOTES v0.6.4。审计历史基线为 v0.6.3（`d25884d`）。
+> 来源：用户提供的《EchoLRC 离线 ASR 项目完整改造计划、技术框架与实施方案》与《补充.md》，结合 0.6.4 源码核对后固化到仓库。原始方案中的外部链接为二手 OCR 文本，**不能作为模型/许可证的最终依据**；正式发布前必须锁定官方仓库、文件字节数、SHA-256 与许可证。
 
 ## 1. 产品定位
 
@@ -88,7 +88,7 @@
 | Fun-ASR-MLT-Nano Q8_0 | ~1.27 GB | Fun-ASR Adapter（待验证） | 高精度多语言备选 |
 | Qwen3-ASR-1.7B Q4_K | ~1.49 GB | Qwen3 Adapter（待验证） | 高参数量备选；**实测文件 < 1,500,000,000 bytes 才进入 Release** |
 
-> 以上是待落地的选定范围，不是当前 0.6.3 的发布事实。当前 0.6.3 安装包内置 Qwen3-ASR-0.6B Q8_0（Windows）/ Q4_K_M（Android，local 打包时加入 assets）以及 tiny 回退；若改为只内置 Whisper Turbo Q5_0，需要单独下载/验证/锁定 SHA 与许可，且会改变安装包内模型与默认引擎，必须在后续阶段明确决策与迁移方案。
+> 以上是待落地的选定范围，不是当前 0.6.4 的发布事实。当前 0.6.4 安装包内置 Qwen3-ASR-0.6B Q8_0（Windows）/ Q4_K_M（Android，local 打包时加入 assets）以及 tiny 回退；若改为只内置 Whisper Turbo Q5_0，需要单独下载/验证/锁定 SHA 与许可，且会改变安装包内模型与默认引擎，必须在后续阶段明确决策与迁移方案。
 > Fun-ASR、Qwen3-1.7B 的第三方 GGUF 转换及所有体积必须先验证，不承诺未测试模型可运行。
 
 ### 5.2 Alignment
@@ -154,7 +154,7 @@
 
 ## 9. 关联文档
 
-- [AUDIT_0.6.3.md](AUDIT_0.6.3.md)：0.6.3 事实审计、已核实问题与 P0 补丁顺序。
+- [AUDIT_0.6.3.md](AUDIT_0.6.3.md)：0.6.4 事实审计、已核实问题与 P0 补丁顺序。
 - [MODEL_MANIFEST.md](MODEL_MANIFEST.md)：模型 Manifest 规范草案与兼容等级。
 - [ARCHITECTURE.md](ARCHITECTURE.md)：当前实现架构（基线）与目标架构入口。
-- [MODEL_DOWNLOADS.md](MODEL_DOWNLOADS.md)、[BUILD.md](BUILD.md)、[RELEASE_NOTES.md](RELEASE_NOTES.md)：当前 0.6.3 的下载、构建与发布事实。
+- [MODEL_DOWNLOADS.md](MODEL_DOWNLOADS.md)、[BUILD.md](BUILD.md)、[RELEASE_NOTES.md](RELEASE_NOTES.md)：当前 0.6.4 的下载、构建与发布事实。

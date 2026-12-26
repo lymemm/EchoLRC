@@ -8,16 +8,23 @@
 #include <string>
 #include <vector>
 
+#include "echolrc/timeline_types.h"
+
 namespace echolrc {
 
-inline constexpr const char *kVersion = "0.6.3";
+inline constexpr const char *kVersion = "0.6.4";
 inline constexpr const char *kAppName = "EchoLRC";
 
 // ---------------------------------------------------------------- 基础结构
 struct Segment {
     double start = 0.0;  // 秒
     double end = 0.0;    // 秒
-    std::string text;    // UTF-8 文本
+    std::string text;    // UTF-8 文本（旧接口；兼容期仍为显示/导出的规范文本）
+    // v0.6.4 P0：以下为兼容扩展（追加在末尾，旧 {start,end,text} 聚合初始化仍然有效）
+    TimestampSource timestampSource = TimestampSource::Unknown;  // 时间来源，见 timeline_types.h
+    std::vector<Token> tokens;        // 原生/对齐 token；目前 whisper.cpp 能提供 Native tokens
+    TranscriptText texts;             // 三态文本；兼容期为空时以 text 为准
+    float confidence = -1.0f;
 };
 
 struct LrcMetadata {
@@ -248,3 +255,8 @@ struct Diagnostics {
 Diagnostics diagnostics();
 
 }  // namespace echolrc
+
+// v0.6.4：新分层接口从聚合头也会可见；旧 API 保持兼容。
+#include "echolrc/asr/i_asr_engine.h"
+#include "echolrc/alignment/i_aligner.h"
+#include "echolrc/text/i_text_processor.h"

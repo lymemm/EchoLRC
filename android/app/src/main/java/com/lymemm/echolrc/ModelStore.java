@@ -2,12 +2,19 @@ package com.lymemm.echolrc;
 
 import android.content.Context;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.List;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 
 /** 本地模型管理：应用私有目录保存用户导入的模型，首次运行从 APK assets 复制内置 tiny 模型。 */
 public final class ModelStore {
@@ -31,8 +38,87 @@ public final class ModelStore {
         return dir;
     }
 
+    // v0.6.4：内置模型文件名/大小/SHA-256 唯一来源是 model-manifest/builtin-model.json
+    // （Gradle 将该目录作为 assets 源合并进 APK，运行时读 asset builtin-model.json）。
+    // 这两个常量仅在旧 asset 未含 manifest 时作为 legacy fallback。
     public static final String BUILTIN_QWEN_MODEL = "Qwen3-ASR-0.6B-Q4_K_M.gguf";
     public static final String VAD_MODEL = "silero-vad-v6.2-F32.gguf";
+    private static final String BUILTIN_MANIFEST_ASSET = "builtin-model.json";
+
+    public static final class BuiltinModel {
+        public final String id;
+        public final String fileName;
+        public final String assetPath;
+        public final long sizeBytes;
+        public final long minSizeBytes;
+        public final String sha256;
+
+        BuiltinModel(String id, String fileName, String assetPath, long sizeBytes, long minSizeBytes, String sha256) {
+            this.id = id;
+            this.fileName = fileName;
+            this.assetPath = assetPath;
+            this.sizeBytes = sizeBytes;
+            this.minSizeBytes = minSizeBytes;
+            this.sha256 = sha256 == null ? "" : sha256.toLowerCase();
+        }
+    }
+
+    private static byte[] readAssetBytes(Context context, String asset) {
+        try (InputStream in = context.getAssets().open(asset)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            return out.toByteArray();
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    /** 从共享 Manifest 读取 Android 内置模型条目；旧 APK/单测缺少 assets 时返回 null，由调用方回退 legacy 常量。 */
+    private static BuiltinModel manifestModel(Context context, String role) {
+        try {
+            byte[] raw = readAssetBytes(context, BUILTIN_MANIFEST_ASSET);
+            if (raw == null) return null;
+            JSONObject root = new JSONObject(new String(raw, StandardCharsets.UTF_8));
+            JSONArray arr = root.getJSONArray("models");
+            for (int i = 0; i < arr.length(); ++i) {
+                JSONObject o = arr.getJSONObject(i);
+                if (!"android".equals(o.optString("platform")) || !role.equals(o.optString("role"))) continue;
+                return new BuiltinModel(o.optString("id"), o.optString("fileName"), o.optString("assetPath"),
+                        o.optLong("sizeBytes", 0), o.optLong("minSizeBytes", 0), o.optString("sha256", ""));
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /** Android UI 默认选中的内置 ASR 文件名（来自 Manifest，与 ensureBuiltinModel 保持一致）。 */
+    public static String builtinModelFileName(Context context, String role) {
+        BuiltinModel m = manifestModel(context, role);
+        if (m != null && !m.fileName.isEmpty()) return m.fileName;
+        return "asr".equals(role) ? BUILTIN_QWEN_MODEL : VAD_MODEL;
+    }
+
+    private static String sha256Hex(File file) {
+        try (InputStream in = new java.io.FileInputStream(file)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[4 * 1024 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            StringBuilder sb = new StringBuilder();
+            for (byte b : md.digest()) sb.append(String.format("%02x", b & 0xff));
+            return sb.toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static boolean verifyFile(File file, BuiltinModel expected) {
+        if (!file.isFile() || file.length() != expected.sizeBytes) return false;
+        if (expected.sha256.isEmpty()) return false;
+        return expected.sha256.equals(sha256Hex(file));
+    }
 
     private static boolean copyAsset(Context context, String asset, File dest) {
         File tmp = new File(dest.getAbsolutePath() + ".part");
@@ -51,20 +137,31 @@ public final class ModelStore {
     }
 
     /**
-     * 首次启动时从 assets/models 复制 v0.6.0 内置 Qwen3-ASR Q4_K_M 模型（590 MB）与 Silero VAD 分段模型。
-     * 若用户已删除内置模型（有 marker）则不重复复制；升级用户也会补装一次新内置模型。
+     * 首次启动时从 assets 复制内置 Qwen3-ASR Q4_K_M（约 590 MB）与 Silero VAD。
+     * v0.6.4：文件名、大小、SHA-256 由 model-manifest/builtin-model.json 提供；复制后校验字节数与 SHA-256；
+     * 已完成复制且大小匹配的模型不重复计算哈希。若用户已删除内置模型（有 marker）则不重复复制。
      */
     public static File ensureBuiltinModel(Context context) {
         File dir = modelsDir(context);
-        File dest = new File(dir, BUILTIN_QWEN_MODEL);
+        BuiltinModel asrSpec = manifestModel(context, "asr");
+        BuiltinModel vadSpec = manifestModel(context, "vad");
+        String asrName = asrSpec != null && !asrSpec.fileName.isEmpty() ? asrSpec.fileName : BUILTIN_QWEN_MODEL;
+        String vadName = vadSpec != null && !vadSpec.fileName.isEmpty() ? vadSpec.fileName : VAD_MODEL;
+        File dest = new File(dir, asrName);
         File marker = new File(context.getFilesDir(), ".builtin_qwen3_model_installed");
-        if (!(dest.exists() && dest.length() > 500L * 1024 * 1024)) {
+        boolean asrPresent = dest.exists() && (asrSpec != null ? dest.length() == asrSpec.sizeBytes : dest.length() > 500L * 1024 * 1024);
+        if (!asrPresent) {
             if (marker.exists()) return null;
-            if (!copyAsset(context, "models/" + BUILTIN_QWEN_MODEL, dest)) return null;
+            String asrAsset = asrSpec != null && !asrSpec.assetPath.isEmpty() ? asrSpec.assetPath : "models/" + asrName;
+            if (!copyAsset(context, asrAsset, dest)) return null;
+            if (asrSpec != null && !verifyFile(dest, asrSpec)) { dest.delete(); return null; }
         }
-        File vad = new File(dir, VAD_MODEL);
-        if (!(vad.exists() && vad.length() > 1024 * 1024)) {
-            copyAsset(context, "models/" + VAD_MODEL, vad);
+        File vad = new File(dir, vadName);
+        boolean vadPresent = vad.exists() && (vadSpec != null ? vad.length() == vadSpec.sizeBytes : vad.length() > 1024 * 1024);
+        if (!vadPresent) {
+            String vadAsset = vadSpec != null && !vadSpec.assetPath.isEmpty() ? vadSpec.assetPath : "models/" + vadName;
+            copyAsset(context, vadAsset, vad);
+            if (vadSpec != null && !verifyFile(vad, vadSpec)) vad.delete();
         }
         try {
             if (!marker.exists()) marker.createNewFile();

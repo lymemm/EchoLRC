@@ -304,6 +304,8 @@ TranscribeResult runQwen3Asr(const std::string &wavPath, const std::string &mode
         return result;
     }
     if (!detectedLanguage.empty()) result.language = detectedLanguage;
+    // v0.6.4：这里所有句子时间来自 VAD 边界/标点字符比例，只能是 Estimated，不是逐词对齐。
+    for (auto &seg : allSegments) seg.timestampSource = TimestampSource::Estimated;
     result.segments = std::move(allSegments);
     result.ok = true;
     if (progress) progress(100, "识别完成");

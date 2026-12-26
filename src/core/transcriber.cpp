@@ -1,5 +1,7 @@
 // 语音识别管线：FFmpeg 标准化 → 可选人声分离/降噪 → 分块 → whisper.cpp → 时间轴校正
 #include "echolrc/echolrc.h"
+#include "echolrc/audio/audio_pipeline.h"
+#include "echolrc/audio/chunk_scheduler.h"
 #include "echolrc/log.hpp"
 
 #include "transcribe_internal.h"
@@ -52,7 +54,6 @@ namespace {
 
 #ifdef ECHOLRC_HAVE_WHISPER
 std::mutex g_whisperMutex;
-constexpr std::size_t kChunkFrames = 300 * detail::StandardWav::sampleRate;
 constexpr std::size_t kMinimumFrames = detail::StandardWav::sampleRate / 10;
 TranscribeResult runWhisperPcm(const std::vector<float> &pcm, const std::string &modelPath,
                                const TranscribeOptions &options, ProgressFn progress, CancelFn cancel);
@@ -82,8 +83,9 @@ struct PreparedAudio {
 bool runFfmpegToWav(const std::string &ffmpeg, const std::string &input, const std::string &output,
                     const TranscribeOptions &options) {
     std::vector<std::string> args = {ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", input};
-    if (options.denoise) args.insert(args.end(), {"-af", "afftdn=nf=-25"});
-    if (options.normalizeLoudness) args.insert(args.end(), {"-af", "loudnorm=I=-16:TP=-1.5:LRA=11"});
+    // v0.6.4：滤镜链抽到 Audio Pipeline；多个效果合并为单条 -af，避免同名参数互相覆盖。
+    const std::string audioFilter = audio::buildAudioFilterChain(options.denoise, options.normalizeLoudness);
+    if (!audioFilter.empty()) args.insert(args.end(), {"-af", audioFilter});
     args.insert(args.end(), {"-vn", "-map_metadata", "-1", "-ac", "1", "-ar", "16000", "-sample_fmt", "s16", "-c:a",
                              "pcm_s16le", "-f", "wav", output});
     ProcessResult r = runProcessArgs(args);
@@ -197,20 +199,23 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
             result.error = "需要至少 0.1 秒的 16 kHz 单声道 16-bit PCM WAV";
             return result;
         }
-        const auto tail = total % kChunkFrames;
-        const bool mergeTail = total > kChunkFrames && tail > 0 && tail < kMinimumFrames;
-        const auto chunks = (total + kChunkFrames - 1) / kChunkFrames - (mergeTail ? 1 : 0);
-        result.chunkCount = static_cast<int>(chunks);
+        // v0.6.4：分块长度/尾块合并由 ChunkScheduler 纯函数规划（当前沿用 300s 无重叠兼容策略）。
+        const auto chunkPlan = audio::planChunks(static_cast<int64_t>(total), audio::whisperSpeechPolicy());
+        if (chunkPlan.empty()) {
+            result.error = "分块调度失败（音频太短或无有效帧）";
+            return result;
+        }
+        result.chunkCount = static_cast<int>(chunkPlan.size());
         result.durationSeconds = static_cast<double>(total) / detail::StandardWav::sampleRate;
         std::vector<float> pcm;
-        for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
+        for (std::size_t chunk = 0; chunk < chunkPlan.size(); ++chunk) {
             if (cancel && cancel()) {
                 result.error = "已取消";
                 result.cancelled = true;
                 return result;
             }
-            const auto first = chunk * kChunkFrames;
-            const auto count = chunk + 1 == chunks ? total - first : kChunkFrames;
+            const auto first = static_cast<std::size_t>(chunkPlan[chunk].beginSample);
+            const auto count = static_cast<std::size_t>(chunkPlan[chunk].frameCount);
             if (!wav.readFrames(first, count, pcm)) {
                 result.error = "读取 WAV 采样失败";
                 return result;
@@ -219,7 +224,7 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
             auto chunkProgress = [&](int percent, const std::string &message) {
                 if (!progress) return;
                 const double overall = (static_cast<double>(chunk) + std::max(0, std::min(100, percent)) / 100.0) /
-                                       static_cast<double>(chunks) * 100.0;
+                                       static_cast<double>(chunkPlan.size()) * 100.0;
                 progress(std::max(10, std::min(99, static_cast<int>(overall))), message);
             };
             TranscribeResult partial = runWhisperPcm(pcm, options.modelPath, options, chunkProgress, cancel);
@@ -236,7 +241,12 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
             for (auto seg : partial.segments) {
                 seg.start += chunkStart;
                 seg.end += chunkStart;
-                allSegments.push_back(seg);
+                // 原生 token 时间同样加全局 chunk 偏移（16kHz 采样位置）。
+                for (auto &tok : seg.tokens) {
+                    if (tok.startSample >= 0) tok.startSample += static_cast<int64_t>(first);
+                    if (tok.endSample >= 0) tok.endSample += static_cast<int64_t>(first);
+                }
+                allSegments.push_back(std::move(seg));
             }
         }
 #else
@@ -251,6 +261,8 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
             return result;
         }
         allSegments = std::move(partial.segments);
+        // v0.6.4：Qwen3-ASR 无原生时间戳；当前输出是 VAD 边界/字符比例的句级估算，必须显式标注。
+        for (auto &seg : allSegments) seg.timestampSource = TimestampSource::Estimated;
         result.chunkCount = partial.chunkCount;
         if (!partial.language.empty()) result.language = partial.language;
     } else if (engineType == Engine::SherpaOnnx) {
@@ -275,12 +287,25 @@ TranscribeResult transcribePrepared(const PreparedAudio &prep, const TranscribeO
     }
 
     // 时间轴校正
+    const int64_t offsetSamples = static_cast<int64_t>(std::llround(options.offsetSeconds * 16000.0));
     for (auto &seg : allSegments) {
         seg.start += options.offsetSeconds;
         seg.end += options.offsetSeconds;
+        for (auto &tok : seg.tokens) {
+            if (tok.startSample >= 0) tok.startSample += offsetSamples;
+            if (tok.endSample >= 0) tok.endSample += offsetSamples;
+        }
     }
     if (options.maxSegmentChars > 0) allSegments = splitLongSegments(allSegments, static_cast<std::size_t>(options.maxSegmentChars));
     normalizeSegments(allSegments, result.durationSeconds > 0 ? result.durationSeconds + std::max(0.0, options.offsetSeconds) : 0.0);
+    // v0.6.4 P0 兼容填充：text 仍为规范字段；三态文本初值取引擎输出，后续编辑/规范化再分别更新。
+    for (auto &seg : allSegments) {
+        if (seg.texts.empty()) {
+            seg.texts.rawText = seg.text;
+            seg.texts.normalizedText = seg.text;
+            seg.texts.editedText = seg.text;
+        }
+    }
     result.segments = std::move(allSegments);
     result.ok = true;
     result.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -453,6 +478,25 @@ TranscribeResult runWhisperPcm(const std::vector<float> &pcm, const std::string 
         seg.start = static_cast<double>(whisper_full_get_segment_t0(ctx, i)) * 0.01;  // whisper.cpp 时间单位 10ms
         seg.end = static_cast<double>(whisper_full_get_segment_t1(ctx, i)) * 0.01;
         seg.text = trim(std::string(text));
+        seg.timestampSource = TimestampSource::Native;
+        // v0.6.4 P0：把已启用的 token_timestamps 从底层读入统一结果。
+        // whisper token 时间 t0/t1 单位为 10ms；16000Hz 下 10ms = 160 samples。
+        const int nTokens = whisper_full_n_tokens(ctx, i);
+        const int firstSpecial = static_cast<int>(whisper_token_eot(ctx));
+        for (int j = 0; j < nTokens; ++j) {
+            const whisper_token_data td = whisper_full_get_token_data(ctx, i, j);
+            if (static_cast<int>(td.id) >= firstSpecial) continue;  // 跳过控制/时间戳等特殊 token
+            const char *tokText = whisper_full_get_token_text(ctx, i, j);
+            if (!tokText || !*tokText) continue;
+            Token tok;
+            tok.text = tokText;
+            tok.startSample = static_cast<int64_t>(td.t0) * 160;  // 10ms @ 16kHz
+            tok.endSample = static_cast<int64_t>(td.t1) * 160;
+            if (tok.endSample < tok.startSample) tok.endSample = tok.startSample;
+            tok.confidence = td.p;
+            tok.timestampSource = TimestampSource::Native;
+            seg.tokens.push_back(std::move(tok));
+        }
         if (!seg.text.empty()) result.segments.push_back(std::move(seg));
     }
     if (zhFallback) {

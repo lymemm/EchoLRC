@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(EchoLRC VERSION 0.6.3 LANGUAGES C CXX)
+project(EchoLRC VERSION 0.6.4 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,6 +74,9 @@ endif()
 # ---------------------------------------------------------------- 核心库 libasrcore
 set(ASRCORE_SOURCES
   src/core/timeline.cpp
+  src/core/timeline_types.cpp
+  src/core/audio/audio_pipeline.cpp
+  src/core/audio/chunk_scheduler.cpp
   src/core/models.cpp
   src/core/audio.cpp
   src/core/transcriber.cpp

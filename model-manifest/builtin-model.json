@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "description": "EchoLRC 0.6.4 内置模型单一事实源（Android assets 与桌面安装包输入共用）。大模型文件不入 git；tracked=false 的文件在发布构建前需按 sourcePath 放置并校验。",
+  "models": [
+    {
+      "id": "android-asr-qwen3-0.6b-q4_k_m",
+      "platform": "android",
+      "role": "asr",
+      "fileName": "Qwen3-ASR-0.6B-Q4_K_M.gguf",
+      "assetPath": "models/Qwen3-ASR-0.6B-Q4_K_M.gguf",
+      "sourcePath": "android/app/src/main/assets/models/Qwen3-ASR-0.6B-Q4_K_M.gguf",
+      "sizeBytes": 589560480,
+      "minSizeBytes": 524288000,
+      "sha256": "5b58f32a58ffa2c8783e0b0963485623e286e6272d953dfc9e28bc3447dee0c0",
+      "tracked": false
+    },
+    {
+      "id": "android-vad-silero-v6.2-f32",
+      "platform": "android",
+      "role": "vad",
+      "fileName": "silero-vad-v6.2-F32.gguf",
+      "assetPath": "models/silero-vad-v6.2-F32.gguf",
+      "sourcePath": "android/app/src/main/assets/models/silero-vad-v6.2-F32.gguf",
+      "sizeBytes": 1241056,
+      "minSizeBytes": 1048576,
+      "sha256": "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6",
+      "tracked": false
+    },
+    {
+      "id": "android-fallback-whisper-tiny-q5_1",
+      "platform": "android",
+      "role": "fallback",
+      "fileName": "ggml-tiny-q5_1.bin",
+      "assetPath": "models/ggml-tiny-q5_1.bin",
+      "sourcePath": "android/app/src/main/assets/models/ggml-tiny-q5_1.bin",
+      "sizeBytes": 32152673,
+      "minSizeBytes": 30000000,
+      "sha256": "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7",
+      "tracked": true
+    },
+    {
+      "id": "windows-asr-qwen3-0.6b-q8_0",
+      "platform": "windows",
+      "role": "asr",
+      "fileName": "Qwen3-ASR-0.6B-Q8_0.gguf",
+      "sourcePath": "resources/models/Qwen3-ASR-0.6B-Q8_0.gguf",
+      "sizeBytes": 850423456,
+      "minSizeBytes": 524288000,
+      "sha256": "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8",
+      "tracked": false
+    },
+    {
+      "id": "windows-vad-silero-v6.2-f32",
+      "platform": "windows",
+      "role": "vad",
+      "fileName": "silero-vad-v6.2-F32.gguf",
+      "sourcePath": "resources/models/silero-vad-v6.2-F32.gguf",
+      "sizeBytes": 1241056,
+      "minSizeBytes": 1048576,
+      "sha256": "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6",
+      "tracked": true
+    },
+    {
+      "id": "windows-fallback-whisper-tiny-q5_1",
+      "platform": "windows",
+      "role": "fallback",
+      "fileName": "ggml-tiny-q5_1.bin",
+      "sourcePath": "resources/models/ggml-tiny-q5_1.bin",
+      "sizeBytes": 32152673,
+      "minSizeBytes": 30000000,
+      "sha256": "818710568da3ca15689e31a743197b520007872ff9576237bda97bd1b469c3d7",
+      "tracked": true
+    }
+  ]
+}

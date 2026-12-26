@@ -11,8 +11,8 @@ android {
         applicationId = "com.lymemm.echolrc"
         minSdk = 26
         targetSdk = 36
-        versionCode = 12
-        versionName = "0.6.3"
+        versionCode = 13
+        versionName = "0.6.4"
         ndk {
             abiFilters += listOf("arm64-v8a")
         }
@@ -67,6 +67,8 @@ android {
     sourceSets {
         getByName("main") {
             jniLibs.srcDirs("src/main/jniLibs")
+            // v0.6.4：根目录 model-manifest 是内置模型的单一事实源，作为 assets 根合并（ModelStore 读 builtin-model.json）。
+            assets.srcDirs("src/main/assets", "../../model-manifest")
         }
     }
 
