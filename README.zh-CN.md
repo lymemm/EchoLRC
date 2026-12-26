@@ -448,27 +448,32 @@ python scripts/linux/build_packages.py `
 ## 目录结构
 
 ```
-├─ CMakeLists.txt                 顶层 CMake（核心库、服务层、CLI、测试、Qt GUI、安装规则）
-├─ include/echolrc/echolrc.h      唯一公共 C++ 接口
+├─ CMakeLists.txt                  顶层 CMake 构建入口
+├─ include/echolrc/                公共 C++ 接口
 ├─ src/
-│  ├─ core/                       时间轴、模型分级/配置、FFmpeg 进程、whisper.cpp、外部引擎、MP3 标签
-│  ├─ service/task_queue.*        应用服务层任务队列
-│  ├─ cli/main.cpp                echolrc-cli
-│  └─ gui/                        Qt6 Widgets 桌面端（MainWindow、TimelineView、main）
-├─ android/                       Android Gradle 工程（Java UI + JNI C++）
-│  └─ app/src/main/jni/           echolrc_jni.cpp、media_ffmpeg.cpp、CMakeLists.txt
-├─ third_party/                   whisper.cpp、ggml、taglib、utfcpp、nlohmann、ffmpeg-android（源码/库内嵌）
-├─ resources/models/              ggml-tiny-q5_1.bin（内置默认轻量模型）
-├─ resources/windows/             ICO/PNG 图标、app.rc、app.res
-├─ tests/unit_tests.cpp           无依赖 C++ 单元测试 + tests/fixtures/（SAPI 合成中英文语音）
-├─ cmake/toolchains/              Zig Linux x86_64 / aarch64 工具链
-├─ scripts/                       各平台构建/打包辅助脚本
-├─ packaging/windows/installer.nsi
-├─ docs/                          构建、架构、引擎协议、Android、打包、测试、发布文档与截图
-├─ dist/                          最终安装包与校验和（不在 git 中）
-├─ dist-win/                      Windows 便携暂存目录（不在 git 中）
-└─ tools/                         早期本机构建批处理（含本机路径，不建议直接复用；见 scripts/）
+│  ├─ core/                        识别核心、模型/配置、时间轴、FFmpeg、导出与标签
+│  ├─ service/                     任务队列服务层
+│  ├─ cli/                         命令行 echolrc-cli
+│  └─ gui/                         Qt6 桌面端（主窗口、播放器、首选项、日志）
+├─ android/                        Android Gradle 工程（Java UI + JNI）
+├─ resources/
+│  ├─ models/                      tiny 模型（入库）；本地 Qwen Q8_0 + Silero VAD（大文件不入库）
+│  └─ windows/                     app.rc/app.res、图标
+├─ packaging/                      Windows NSIS、内置引擎适配器与许可证
+├─ scripts/                        各平台构建/打包脚本（windows/linux/android/macos）
+├─ cmake/toolchains/               Zig Linux 交叉编译工具链
+├─ tools/                          本机 Windows 构建批处理
+├─ tests/                          单元测试、CLI smoke、fixtures 测试音频
+├─ docs/                           架构/构建/打包/Android/模型/发布说明/截图
+├─ third_party/                    第三方源码与预编译库（whisper.cpp/ggml/taglib/ffmpeg-android 等）
+├─ dist/                           发布产物（不入库）：v0.4.0–v0.6.3 全部旧版本发布包 + 当前校验文件
+│  ├─ android/                     各版本 APK
+│  └─ linux/                       各版本 deb/rpm/GUI ELF + SHA256SUMS-linux.txt
+├─ .github/workflows/build.yml    CI
+└─ README.md / README.zh-CN.md / LICENSE / THIRD_PARTY_NOTICES.md / AGENTS.md
 ```
+
+> `build*/`、`dist-win/`、`test-out/` 以及 `dist/linux/.work/` 是可由构建/打包脚本重建的临时产物，已清理且不入库。
 
 ## 已知限制与路线图
 

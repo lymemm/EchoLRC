@@ -392,27 +392,32 @@ Not done / not exercised:
 ## Repository layout
 
 ```
-├─ CMakeLists.txt                 top-level CMake (core, service, CLI, tests, Qt GUI, install)
-├─ include/echolrc/echolrc.h      single public C++ API
+├─ CMakeLists.txt                  top-level CMake build entry
+├─ include/echolrc/                public C++ API
 ├─ src/
-│  ├─ core/                       timeline, models/config, FFmpeg process, whisper.cpp, external engines, ID3v2
-│  ├─ service/task_queue.*        application service layer task queue
-│  ├─ cli/main.cpp                echolrc-cli
-│  └─ gui/                        Qt6 Widgets desktop app (MainWindow, TimelineView, main)
-├─ android/                       Gradle project (Java UI + JNI C++)
-│  └─ app/src/main/jni/           echolrc_jni.cpp, media_ffmpeg.cpp, CMakeLists.txt
-├─ third_party/                   whisper.cpp/ggml, taglib, utfcpp, nlohmann, ffmpeg-android
-├─ resources/models/              ggml-tiny-q5_1.bin
-├─ resources/windows/             ICO/PNG icon, app.rc, prebuilt app.res
-├─ tests/unit_tests.cpp           dependency-free C++ unit tests; tests/fixtures/ SAPI-generated speech
-├─ cmake/toolchains/              Zig Linux x86_64 / aarch64 toolchains
-├─ scripts/                       build/package helpers
-├─ packaging/windows/installer.nsi
-├─ docs/                          build, architecture, engines, Android, packaging, release docs + screenshot
-├─ dist/                          final installers (not tracked in git)
-├─ dist-win/                      Windows staging (not tracked in git)
-└─ tools/                         early local build batch files (machine-specific; prefer scripts/)
+│  ├─ core/                        recognition core, models/config, timeline, FFmpeg, export & tags
+│  ├─ service/                     task queue service layer
+│  ├─ cli/                         echolrc-cli
+│  └─ gui/                         Qt6 desktop app (main window, player, preferences, logging)
+├─ android/                        Android Gradle project (Java UI + JNI)
+├─ resources/
+│  ├─ models/                      tiny model (tracked); local Qwen Q8_0 + Silero VAD (large files not tracked)
+│  └─ windows/                     app.rc/app.res, icons
+├─ packaging/                      Windows NSIS, embedded engine adapters & licences
+├─ scripts/                        per-platform build/package helpers (windows/linux/android/macos)
+├─ cmake/toolchains/               Zig Linux cross-compilation toolchains
+├─ tools/                          local Windows build batch files
+├─ tests/                          unit tests, CLI smoke test, fixture audio
+├─ docs/                           architecture/build/packaging/Android/models/release notes/screenshots
+├─ third_party/                    third-party sources & prebuilt libs (whisper.cpp/ggml/taglib/ffmpeg-android, …)
+├─ dist/                           release artifacts (not tracked): all v0.4.0–v0.6.3 packages + current checksums
+│  ├─ android/                     APKs for every version
+│  └─ linux/                       per-version deb/rpm/GUI ELF + SHA256SUMS-linux.txt
+├─ .github/workflows/build.yml     CI
+└─ README.md / README.zh-CN.md / LICENSE / THIRD_PARTY_NOTICES.md / AGENTS.md
 ```
+
+> `build*/`, `dist-win/`, `test-out/` and `dist/linux/.work/` are generated build/package staging directories that can be recreated from scripts; they are cleaned up and not tracked.
 
 ## Limitations and roadmap
 
