@@ -1,0 +1,440 @@
+// EchoLRC v0.6.6 Phase 2 — Domain Model & SQLite Repository tests (real temporary file DBs).
+#include "echolrc/model/model_descriptor.h"
+#include "echolrc/model/model_instance.h"
+#include "echolrc/model/sqlite_migrations.h"
+#include "echolrc/model/sqlite_model_repository.h"
+
+#include <sqlite3.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <set>
+#include <sstream>
+#include <string>
+#include <vector>
+
+using namespace echolrc;
+namespace fs = std::filesystem;
+
+namespace {
+int gChecks = 0;
+int gFailures = 0;
+
+void checkImpl(bool condition, const char *file, int line, const std::string &expression) {
+    ++gChecks;
+    if (!condition) {
+        ++gFailures;
+        std::cerr << "[FAIL] " << file << ":" << line << "  " << expression << "\n";
+    }
+}
+#define CHECK(expr) checkImpl(static_cast<bool>(expr), __FILE__, __LINE__, #expr)
+
+std::string shaOfChar(char c) { return std::string(64, c); }
+
+ModelDescriptor descriptorFor(const std::string &id = "official-qwen3-asr-q8") {
+    ModelDescriptor d;
+    d.id = id;
+    d.name = "Qwen3-ASR 0.6B Q8_0";
+    d.version = "0.6.0";
+    d.format = ModelFormat::Gguf;
+    d.modelType = ModelType::Asr;
+    d.architecture = "qwen3_asr";
+    d.languages = {"zh", "en", "ja", "ko"};
+    d.capabilities.supportsTranscription = true;
+    d.capabilities.supportsTranslation = false;
+    d.capabilities.timestampCapability = TimestampCapability::None;
+    d.capabilities.supportsLongAudioNative = false;
+    d.sizeBytes = 850423456ULL;
+    d.sha256 = shaOfChar('a');
+    d.source = "official:v0.6.3";
+    d.description = "Qwen ASR 声明：无原生 Token 时间戳（由 VAD/Alignment 后续提供）";
+    return d;
+}
+
+ModelInstance instanceFor(const std::string &instanceId = "inst-1", const std::string &modelId = "official-qwen3-asr-q8") {
+    ModelInstance i;
+    i.instanceId = instanceId;
+    i.modelId = modelId;
+    i.localPath = "objects/sha256/aa/" + shaOfChar('a');
+    i.actualSizeBytes = 850423456ULL;
+    i.actualSha256 = shaOfChar('a');
+    i.integrity = ModelIntegrityStatus::Ready;
+    i.enabled = true;
+    i.importedAt = 1000;
+    i.lastVerifiedAt = 2000;
+    i.origin = ModelOrigin::Imported;
+    return i;
+}
+
+std::string pathU8(const fs::path &p) { return p.u8string(); }
+
+sqlite3 *openRaw(const fs::path &path) {
+    sqlite3 *db = nullptr;
+    if (sqlite3_open_v2(pathU8(path).c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+        if (db) sqlite3_close_v2(db);
+        return nullptr;
+    }
+    return db;
+}
+void closeRaw(sqlite3 *db) { if (db) sqlite3_close_v2(db); }
+
+bool rawExec(sqlite3 *db, const char *sql) {
+    char *msg = nullptr;
+    const int rc = sqlite3_exec(db, sql, nullptr, nullptr, &msg);
+    if (rc != SQLITE_OK) std::cerr << "rawExec failed: " << (msg ? msg : sqlite3_errmsg(db)) << "\n";
+    if (msg) sqlite3_free(msg);
+    return rc == SQLITE_OK;
+}
+
+int rawScalarInt(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return -1;
+    int value = -1;
+    if (sqlite3_step(stmt) == SQLITE_ROW) value = sqlite3_column_int(stmt, 0);
+    sqlite3_finalize(stmt);
+    return value;
+}
+
+std::vector<std::string> rawStrings(sqlite3 *db, const char *sql) {
+    std::vector<std::string> out;
+    sqlite3_stmt *stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) return out;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char *t = sqlite3_column_text(stmt, 0);
+        out.emplace_back(t ? reinterpret_cast<const char *>(t) : "");
+    }
+    sqlite3_finalize(stmt);
+    return out;
+}
+
+void testDomainValidation() {
+    ModelDescriptor d = descriptorFor();
+    CHECK(validateModelDescriptor(d).ok);
+    CHECK(modelTypeName(ModelType::Asr) == std::string("ASR"));
+    ModelType parsedType = ModelType::Unknown;
+    CHECK(parseModelType("ALIGNMENT", &parsedType) && parsedType == ModelType::Alignment);
+    CHECK(!parseModelType("NOT_A_TYPE", &parsedType));
+    CHECK(modelFormatName(ModelFormat::WhisperGgml) == std::string("WHISPER_GGML"));
+    ModelFormat parsedFormat = ModelFormat::Unknown;
+    CHECK(parseModelFormat("GGUF", &parsedFormat) && parsedFormat == ModelFormat::Gguf);
+    CHECK(!parseModelFormat("BAD", &parsedFormat));
+    CHECK(timestampCapabilityName(TimestampCapability::Token) == std::string("TOKEN"));
+    TimestampCapability ts = TimestampCapability::None;
+    CHECK(parseTimestampCapability("SEGMENT", &ts) && ts == TimestampCapability::Segment);
+    CHECK(!parseTimestampCapability("BAD", &ts));
+
+    ModelDescriptor bad = d; bad.id.clear(); CHECK(!validateModelDescriptor(bad).ok && validateModelDescriptor(bad).error.code == ModelErrorCode::InvalidMetadata);
+    bad = d; bad.id = "bad id"; CHECK(!validateModelDescriptor(bad).ok);
+    bad = d; bad.name.clear(); CHECK(!validateModelDescriptor(bad).ok);
+    bad = d; bad.sha256 = "xyz"; CHECK(!validateModelDescriptor(bad).ok);
+    bad = d; bad.sha256.clear(); CHECK(validateModelDescriptor(bad).ok);  // unknown user sha allowed before validation
+    bad = d; bad.languages.push_back("bad lang"); CHECK(!validateModelDescriptor(bad).ok);
+
+    ModelInstance i = instanceFor();
+    CHECK(validateModelInstance(i).ok);
+    CHECK(modelIntegrityStatusName(ModelIntegrityStatus::Corrupted) == std::string("CORRUPTED"));
+    ModelIntegrityStatus integrity = ModelIntegrityStatus::Error;
+    CHECK(parseModelIntegrityStatus("READY", &integrity) && integrity == ModelIntegrityStatus::Ready);
+    CHECK(!parseModelIntegrityStatus("DISABLED", &integrity));  // old overlapped state removed
+    CHECK(!parseModelIntegrityStatus("IMPORTING", &integrity)); // operation state, not integrity
+    CHECK(isModelUsableForInference(ModelIntegrityStatus::Ready, true));
+    CHECK(!isModelUsableForInference(ModelIntegrityStatus::Ready, false));  // disabled is enabled=false, integrity remains READY
+    CHECK(!isModelUsableForInference(ModelIntegrityStatus::Corrupted, true));
+    CHECK(!isModelUsableForInference(ModelIntegrityStatus::Missing, true));
+    CHECK(!isModelUsableForInference(ModelIntegrityStatus::Incompatible, true));
+
+    ModelInstance badI = i; badI.instanceId.clear(); CHECK(!validateModelInstance(badI).ok);
+    badI = i; badI.modelId.clear(); CHECK(!validateModelInstance(badI).ok);
+    badI = i; badI.actualSha256.clear(); CHECK(!validateModelInstance(badI).ok);  // READY requires real sha/size
+    badI = i; badI.actualSizeBytes = 0; CHECK(!validateModelInstance(badI).ok);
+    badI = i; badI.localPath = "../escape"; CHECK(!validateModelInstance(badI).ok);  // imported must be objects/sha256/...
+    badI = i; badI.integrity = ModelIntegrityStatus::Corrupted; badI.actualSha256.clear(); CHECK(validateModelInstance(badI).ok); // corruption record keeps readability
+    badI = i; badI.origin = ModelOrigin::Bundled; badI.localPath = "C:/bundled/models/ggml-tiny.bin"; CHECK(validateModelInstance(badI).ok);
+    std::cout << "[ok] domain validation (" << gChecks << " checks so far)\n";
+}
+
+void testMigrationCreateAndRollback() {
+    const fs::path dir = fs::current_path() / "test-tmp-registry-migration";
+    std::error_code ec; fs::remove_all(dir, ec); fs::create_directories(dir, ec);
+    const fs::path dbPath = dir / fs::u8path("registry-模型.db");
+    sqlite3 *db = openRaw(dbPath);
+    CHECK(db != nullptr);
+    if (db) {
+        CHECK(rawExec(db, "PRAGMA foreign_keys=ON"));
+        CHECK(rawExec(db, "CREATE TABLE preexisting_data(id INTEGER PRIMARY KEY, value TEXT)"));
+        CHECK(rawExec(db, "INSERT INTO preexisting_data(value) VALUES('keep-on-failure')"));
+        CHECK(sqliteUserVersion(db).ok && sqliteUserVersion(db).value == 0);
+        auto all = builtinModelRegistryMigrations();
+        CHECK(all.size() == 1 && all[0].version == 1);
+        auto migrated = runSqliteMigrations(db, all);
+        CHECK(migrated.ok);
+        CHECK(sqliteUserVersion(db).ok && sqliteUserVersion(db).value == 1);
+        CHECK(currentModelRegistrySchemaVersion() == 1);
+        CHECK(rawScalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN "
+                              "('model_descriptors','model_instances','model_engine_compatibility','model_registry_meta',"
+                              "'model_operations','model_preferences')") == 6);
+        CHECK(rawScalarInt(db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='idx_model_instances_model'") == 1);
+
+        // a failing v2 migration: first statement creates a table, second fails → whole v2 must rollback.
+        auto withBad = all;
+        withBad.push_back(SqliteMigration{2, "CREATE TABLE should_not_exist(id INTEGER); INSERT INTO no_such_table VALUES(1);"});
+        auto failed = runSqliteMigrations(db, withBad);
+        CHECK(!failed.ok && failed.error.code == ModelErrorCode::DatabaseError);
+        CHECK(sqliteUserVersion(db).ok && sqliteUserVersion(db).value == 1);
+        CHECK(rawScalarInt(db, "SELECT count(*) FROM sqlite_master WHERE name='should_not_exist'") == 0);
+        CHECK(rawScalarInt(db, "SELECT count(*) FROM preexisting_data WHERE value='keep-on-failure'") == 1);  // old data intact
+        CHECK(rawScalarInt(db, "SELECT count(*) FROM sqlite_master WHERE name='model_descriptors'") == 1);
+
+        // valid v2 applies after rollback; reopening (re-running migrations) must be idempotent.
+        auto goodV2 = all; goodV2.push_back(SqliteMigration{2, "CREATE TABLE test_v2(id INTEGER PRIMARY KEY);"});
+        CHECK(runSqliteMigrations(db, goodV2).ok);
+        CHECK(sqliteUserVersion(db).ok && sqliteUserVersion(db).value == 2);
+        CHECK(rawScalarInt(db, "SELECT count(*) FROM sqlite_master WHERE name='test_v2'") == 1);
+        CHECK(runSqliteMigrations(db, goodV2).ok);
+        CHECK(sqliteUserVersion(db).value == 2);
+        CHECK(rawScalarInt(db, "SELECT count(*) FROM preexisting_data WHERE value='keep-on-failure'") == 1);
+
+        // a DB newer than supported must be rejected by supported-only runner.
+        auto tooOld = runSqliteMigrations(db, all);
+        CHECK(!tooOld.ok && tooOld.error.code == ModelErrorCode::IncompatibleRuntime);
+        closeRaw(db);
+    }
+    fs::remove_all(dir, ec);
+    std::cout << "[ok] real-file migration create / rollback / idempotence\n";
+}
+
+void testRepositoryCrudAndPersistence() {
+    const fs::path dir = fs::current_path() / "test-tmp-registry-repo";
+    std::error_code ec; fs::remove_all(dir, ec); fs::create_directories(dir, ec);
+    const fs::path dbPath = dir / fs::u8path("registry-模型.db");
+    {
+        auto opened = SqliteModelRepository::open(pathU8(dbPath));
+        CHECK(opened.ok);
+        if (opened.ok) {
+            auto repo = std::move(opened.value);
+            CHECK(fs::is_regular_file(dbPath) && fs::file_size(dbPath) > 0);  // actual DB file on disk
+            auto ver = repo->schemaVersion();
+            CHECK(ver.ok && ver.value == 1);
+            CHECK(repo->integrityCheck().ok);
+
+            ModelDescriptor d = descriptorFor();
+            CHECK(repo->saveDescriptor(d).ok);
+            auto gd = repo->getDescriptor(d.id);
+            CHECK(gd.ok && gd.value.has_value());
+            if (gd.ok && gd.value) {
+                CHECK(gd.value->name == d.name && gd.value->format == d.format && gd.value->modelType == d.modelType);
+                CHECK(gd.value->languages == d.languages);
+                CHECK(gd.value->capabilities.supportsTranscription && !gd.value->capabilities.supportsLongAudioNative);
+                CHECK(gd.value->capabilities.timestampCapability == TimestampCapability::None);
+                CHECK(gd.value->sizeBytes == d.sizeBytes && gd.value->sha256 == d.sha256);
+            }
+            auto missingDescriptor = repo->getDescriptor("missing-model");
+            CHECK(missingDescriptor.ok && !missingDescriptor.value.has_value());  // absent is a successful empty lookup
+
+            // Upsert descriptor (update fields without losing row)
+            d.version = "updated"; d.description += " (updated)";
+            CHECK(repo->saveDescriptor(d).ok);
+            auto listD = repo->listDescriptors();
+            CHECK(listD.ok && listD.value.size() == 1 && listD.value[0].version == "updated");
+
+            ModelInstance i = instanceFor();
+            CHECK(repo->insertInstance(i).ok);
+            auto gi = repo->getInstance(i.instanceId);
+            CHECK(gi.ok && gi.value.has_value());
+            if (gi.ok && gi.value) {
+                CHECK(gi.value->modelId == i.modelId && gi.value->localPath == i.localPath);
+                CHECK(gi.value->integrity == ModelIntegrityStatus::Ready && gi.value->enabled);
+                CHECK(gi.value->actualSizeBytes == i.actualSizeBytes && gi.value->actualSha256 == i.actualSha256);
+                CHECK(gi.value->importedAt == 1000 && gi.value->lastVerifiedAt == 2000);
+            }
+            auto dup = repo->insertInstance(i);
+            CHECK(!dup.ok && dup.error.code == ModelErrorCode::AlreadyExists);
+            ModelInstance orphan = instanceFor("inst-orphan", "no-such-model");
+            CHECK(!repo->insertInstance(orphan).ok);  // FK
+
+            ModelQuery q; q.modelId = i.modelId; q.integrity = ModelIntegrityStatus::Ready; q.enabled = true; q.origin = ModelOrigin::Imported;
+            auto filtered = repo->listInstances(q);
+            CHECK(filtered.ok && filtered.value.size() == 1 && filtered.value[0].instanceId == i.instanceId);
+            q.integrity = ModelIntegrityStatus::Corrupted;
+            auto filteredNone = repo->listInstances(q);
+            CHECK(filteredNone.ok && filteredNone.value.empty());
+
+            // enabled and integrity are orthogonal: corrupting does not erase user's enabled preference.
+            CHECK(repo->updateInstanceIntegrity(i.instanceId, ModelIntegrityStatus::Corrupted, "sha256 mismatch", 3000).ok);
+            auto corrupt = repo->getInstance(i.instanceId);
+            CHECK(corrupt.ok && corrupt.value && corrupt.value->integrity == ModelIntegrityStatus::Corrupted);
+            CHECK(corrupt.value && corrupt.value->enabled && !isModelUsableForInference(corrupt.value->integrity, corrupt.value->enabled));
+            CHECK(corrupt.value && corrupt.value->errorMessage == "sha256 mismatch" && corrupt.value->lastVerifiedAt == 3000);
+            CHECK(repo->setInstanceEnabled(i.instanceId, false).ok);
+            auto disabled = repo->getInstance(i.instanceId);
+            CHECK(disabled.ok && disabled.value && disabled.value->integrity == ModelIntegrityStatus::Corrupted);
+            CHECK(disabled.value && !disabled.value->enabled);
+            // ready with enabled=false is valid and distinguishable from corrupt/disabled.
+            ModelInstance restored = *disabled.value;
+            restored.integrity = ModelIntegrityStatus::Ready; restored.errorMessage.clear(); restored.lastVerifiedAt = 4000;
+            CHECK(repo->updateInstance(restored).ok);
+            auto readyDisabled = repo->getInstance(i.instanceId);
+            CHECK(readyDisabled.ok && readyDisabled.value && readyDisabled.value->integrity == ModelIntegrityStatus::Ready && !readyDisabled.value->enabled);
+            CHECK(repo->setInstanceEnabled(i.instanceId, true).ok);
+            CHECK(repo->getInstance(i.instanceId).value->enabled);
+
+            // FK RESTRICT: cannot erase descriptor while an instance references it.
+            CHECK(!repo->eraseDescriptor(d.id).ok);
+            CHECK(repo->eraseInstance(i.instanceId).ok);
+            CHECK(!repo->eraseInstance(i.instanceId).ok);  // NotFound
+            CHECK(repo->eraseDescriptor(d.id).ok);
+            CHECK(!repo->eraseDescriptor(d.id).ok);
+            CHECK(repo->listDescriptors().ok && repo->listDescriptors().value.empty());
+            CHECK(repo->listInstances().ok && repo->listInstances().value.empty());
+
+            // persistence fixtures: save before close, reopen and verify.
+            CHECK(repo->saveDescriptor(descriptorFor("persist-model")).ok);
+            CHECK(repo->insertInstance(instanceFor("persist-inst", "persist-model")).ok);
+            CHECK(repo->setMeta("created_by", "phase2-test").ok);
+        }
+    }
+    {   // Close above then reopen same file: schema is not recreated, records remain.
+        auto reopened = SqliteModelRepository::open(pathU8(dbPath));
+        CHECK(reopened.ok);
+        if (reopened.ok) {
+            auto repo = std::move(reopened.value);
+            CHECK(repo->schemaVersion().ok && repo->schemaVersion().value == 1);
+            auto d = repo->getDescriptor("persist-model");
+            CHECK(d.ok && d.value && d.value->name == "Qwen3-ASR 0.6B Q8_0");
+            auto i = repo->getInstance("persist-inst");
+            CHECK(i.ok && i.value && i.value->integrity == ModelIntegrityStatus::Ready && i.value->enabled);
+            auto m = repo->getMeta("created_by");
+            CHECK(m.ok && m.value && *m.value == "phase2-test");
+            CHECK(repo->integrityCheck().ok);
+        }
+    }
+    fs::remove_all(dir, ec);
+    std::cout << "[ok] repository CRUD / orthogonal enabled+integrity / reopen persistence\n";
+}
+
+void testAllTablesAndBackupRestore() {
+    const fs::path dir = fs::current_path() / "test-tmp-registry-tables";
+    std::error_code ec; fs::remove_all(dir, ec); fs::create_directories(dir, ec);
+    const fs::path dbPath = dir / fs::u8path("registry.db");
+    auto opened = SqliteModelRepository::open(pathU8(dbPath));
+    CHECK(opened.ok);
+    if (!opened.ok) return;
+    auto repo = std::move(opened.value);
+
+    // engine compatibility
+    ModelDescriptor d = descriptorFor("comp-model");
+    CHECK(repo->saveDescriptor(d).ok);
+    EngineCompatibility c; c.modelId = d.id; c.engineId = "qwen3-asr"; c.engineVersionMin = "0.6.0"; c.runtimeRequirementsJson = R"({"platforms":["win32","linux","android"]})";
+    CHECK(repo->upsertEngineCompatibility(c).ok);
+    c.runtimeRequirementsJson = R"({"platforms":["win32","linux"],"gpu":"optional"})";
+    CHECK(repo->upsertEngineCompatibility(c).ok);
+    auto comp = repo->listEngineCompatibility(d.id);
+    CHECK(comp.ok && comp.value.size() == 1 && comp.value[0].engineVersionMin == "0.6.0" && comp.value[0].runtimeRequirementsJson.find("gpu") != std::string::npos);
+    CHECK(!repo->upsertEngineCompatibility(EngineCompatibility{}).ok);
+    CHECK(repo->eraseEngineCompatibility(d.id, "qwen3-asr").ok);
+    CHECK(!repo->eraseEngineCompatibility(d.id, "qwen3-asr").ok);
+
+    // meta (also proves persistence of inserted data after backup)
+    CHECK(repo->setMeta("schema_id", "echolrc-model-registry").ok);
+    CHECK(repo->setMeta("schema_id", "echolrc-model-registry-v1").ok);
+    auto mv = repo->getMeta("schema_id");
+    CHECK(mv.ok && mv.value && *mv.value == "echolrc-model-registry-v1");
+    CHECK(repo->getMeta("missing-key").ok && !repo->getMeta("missing-key").value.has_value());
+    CHECK(repo->eraseMeta("schema_id").ok);
+    CHECK(!repo->eraseMeta("schema_id").ok);
+
+    // operations: stage transitions + terminal immutable history + retry as a new op.
+    ModelOperation op; op.opType = "IMPORT"; op.instanceId = "pending-inst-1"; op.modelId = d.id; op.stage = "IMPORT_STARTED";
+    op.payloadJson = R"({"descriptor":"comp-model","intent":"import"})"; op.objectSha256 = shaOfChar('b'); op.stagingPath = "staging/op1.part";
+    auto opid = repo->insertOperation(op);
+    CHECK(opid.ok && opid.value > 0);
+    op.opId = opid.ok ? opid.value : 0;
+    auto gotOp = repo->getOperation(op.opId);
+    CHECK(gotOp.ok && gotOp.value && gotOp.value->stage == "IMPORT_STARTED" && gotOp.value->createdAt > 0);
+    op.stage = "FILE_STAGED";
+    CHECK(repo->updateOperation(op).ok);
+    op.stage = "DB_COMMITTED";
+    CHECK(repo->updateOperation(op).ok);
+    op.stage = "IMPORT_STARTED";
+    auto terminal = repo->updateOperation(op);
+    CHECK(!terminal.ok && terminal.error.code == ModelErrorCode::InvalidState);
+    CHECK(repo->getOperation(op.opId).value->stage == "DB_COMMITTED");  // history not rewritten
+    ModelOperation retry = op; retry.opId = 0; retry.stage = "IMPORT_STARTED"; retry.errorMessage.clear();
+    auto retryId = repo->insertOperation(retry);
+    CHECK(retryId.ok && retryId.value > op.opId);
+    auto failed = retry; failed.opId = retryId.value; failed.stage = "FAILED"; failed.errorMessage = "injected failure";
+    CHECK(repo->updateOperation(failed).ok);
+    failed.stage = "IMPORT_STARTED";
+    CHECK(!repo->updateOperation(failed).ok && repo->getOperation(failed.opId).value->errorMessage == "injected failure");
+    auto ops = repo->listOperations();
+    CHECK(ops.ok && ops.value.size() == 2 && ops.value[0].opId == op.opId && ops.value[1].opId == retryId.value);
+    CHECK(repo->eraseOperation(retryId.value).ok);
+    CHECK(!repo->eraseOperation(retryId.value).ok);
+    CHECK(repo->listOperations().value.size() == 1);
+
+    // preferences + ON DELETE SET NULL + erase
+    ModelInstance i = instanceFor("pref-inst", d.id);
+    CHECK(repo->insertInstance(i).ok);
+    CHECK(repo->setPreference(ModelType::Asr, i.instanceId).ok);
+    auto pref = repo->getPreference(ModelType::Asr);
+    CHECK(pref.ok && pref.value && pref.value->instanceId == i.instanceId && pref.value->updatedAt > 0);
+    CHECK(repo->eraseInstance(i.instanceId).ok);
+    auto prefAfterDelete = repo->getPreference(ModelType::Asr);
+    CHECK(prefAfterDelete.ok && prefAfterDelete.value && prefAfterDelete.value->instanceId.empty());  // FK SET NULL
+    CHECK(repo->erasePreference(ModelType::Asr).ok);
+    CHECK(repo->getPreference(ModelType::Asr).ok && !repo->getPreference(ModelType::Asr).value.has_value());
+    CHECK(!repo->erasePreference(ModelType::Asr).ok);
+    CHECK(!repo->setPreference(ModelType::Asr, "does-not-exist").ok);  // FK: preference cannot point to absent instance
+    CHECK(!repo->setPreference(ModelType::Vad, i.instanceId).ok);       // instance i was deleted above
+
+    // backup/restore: snapshot before more mutations, mutate, restore, verify state returns.
+    const fs::path backupPath = dir / fs::u8path("registry-backup.db");
+    CHECK(!repo->setPreference(ModelType::Asr, "pref-inst").ok);  // deleted instance cannot become default
+    ModelInstance i2 = instanceFor("backup-inst", d.id);
+    i2.enabled = false;
+    CHECK(repo->insertInstance(i2).ok);
+    CHECK(repo->setPreference(ModelType::Asr, i2.instanceId).ok);
+    CHECK(repo->setMeta("backup-marker", "before").ok);
+    auto backup = repo->backupTo(pathU8(backupPath));
+    CHECK(backup.ok && fs::is_regular_file(backupPath) && fs::file_size(backupPath) > 0);
+    CHECK(repo->setMeta("backup-marker", "after").ok);
+    CHECK(repo->setInstanceEnabled(i2.instanceId, true).ok);
+    CHECK(repo->saveDescriptor(descriptorFor("extra-after-backup")).ok);
+    auto restore = repo->restoreFromBackup(pathU8(backupPath));
+    CHECK(restore.ok);
+    auto marker = repo->getMeta("backup-marker");
+    CHECK(marker.ok && marker.value && *marker.value == "before");
+    auto restoredI2 = repo->getInstance(i2.instanceId);
+    CHECK(restoredI2.ok && restoredI2.value && !restoredI2.value->enabled);
+    CHECK(!repo->getDescriptor("extra-after-backup").value.has_value());
+    CHECK(repo->getPreference(ModelType::Asr).ok && repo->getPreference(ModelType::Asr).value->instanceId == i2.instanceId);
+    CHECK(repo->integrityCheck().ok);
+    CHECK(repo->schemaVersion().ok && repo->schemaVersion().value == 1);
+    // invalid backup must not corrupt live DB
+    const fs::path junk = dir / "not-a-db.bin";
+    { std::ofstream out(junk, std::ios::binary); out << "not sqlite"; }
+    auto badRestore = repo->restoreFromBackup(pathU8(junk));
+    CHECK(!badRestore.ok);
+    CHECK(repo->integrityCheck().ok && repo->getMeta("backup-marker").ok && *repo->getMeta("backup-marker").value == "before");
+    CHECK(!repo->backupTo("").ok);
+    fs::remove_all(dir, ec);
+    std::cout << "[ok] engine compatibility / meta / operations / preferences / backup-restore\n";
+}
+
+}  // namespace
+
+int main() {
+    testDomainValidation();
+    testMigrationCreateAndRollback();
+    testRepositoryCrudAndPersistence();
+    testAllTablesAndBackupRestore();
+    if (gFailures == 0) {
+        std::cout << "ModelRegistry Phase 2 tests passed (" << gChecks << " checks)\n";
+        return 0;
+    }
+    std::cerr << "ModelRegistry Phase 2 tests failed: " << gFailures << "/" << gChecks << " checks failed\n";
+    return 1;
+}

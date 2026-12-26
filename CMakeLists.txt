@@ -86,6 +86,10 @@ set(ASRCORE_SOURCES
   src/core/sherpa_engine.cpp
   src/core/qwen3_asr.cpp
   src/core/model_pack.cpp
+  src/core/model/model_domain.cpp
+  src/core/model/sqlite_migrations.cpp
+  src/core/model/sqlite_model_repository.cpp
+  third_party/sqlite/sqlite3.c
   src/core/log.cpp
   third_party/miniz/miniz.c
   third_party/miniz/miniz_tdef.c
@@ -112,6 +116,7 @@ target_include_directories(asrcore PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/src
   ${ECHOLRC_THIRD_PARTY}/nlohmann
   ${ECHOLRC_THIRD_PARTY}/miniz
+  ${ECHOLRC_THIRD_PARTY}/sqlite
 )
 target_compile_definitions(asrcore PRIVATE
   $<$<BOOL:${ECHOLRC_WITH_WHISPER}>:ECHOLRC_HAVE_WHISPER>
@@ -119,6 +124,12 @@ target_compile_definitions(asrcore PRIVATE
   $<$<BOOL:${ECHOLRC_WITH_TAGLIB}>:ECHOLRC_HAVE_TAGLIB>
   ECHOLRC_HAVE_JSON
   NOMINMAX
+  SQLITE_THREADSAFE=1
+  SQLITE_DEFAULT_FOREIGN_KEYS=1
+  SQLITE_OMIT_LOAD_EXTENSION=1
+  SQLITE_OMIT_DEPRECATED=1
+  SQLITE_DQS=0
+  SQLITE_USE_URI=0
 )
 if(ECHOLRC_WITH_WHISPER)
   target_link_libraries(asrcore PUBLIC whisper)
@@ -162,6 +173,11 @@ if(ECHOLRC_BUILD_TESTS AND NOT ANDROID)
   target_compile_definitions(echolrc-tests PRIVATE ECHOLRC_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
   add_test(NAME echolrc_unit COMMAND echolrc-tests)
   set_tests_properties(echolrc_unit PROPERTIES TIMEOUT 30)
+  add_executable(echolrc-model-registry-tests tests/model_registry/model_registry_tests.cpp)
+  target_link_libraries(echolrc-model-registry-tests PRIVATE asrservice asrcore)
+  target_include_directories(echolrc-model-registry-tests PRIVATE ${ECHOLRC_THIRD_PARTY}/sqlite)
+  add_test(NAME echolrc_model_registry COMMAND echolrc-model-registry-tests)
+  set_tests_properties(echolrc_model_registry PROPERTIES TIMEOUT 60)
   if(ECHOLRC_BUILD_CLI AND ECHOLRC_WITH_WHISPER)
     find_program(ECHOLRC_TEST_FFMPEG ffmpeg)
     if(ECHOLRC_TEST_FFMPEG)

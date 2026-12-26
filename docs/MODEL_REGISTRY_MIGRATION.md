@@ -1,6 +1,6 @@
 # EchoLRC v0.6.6 Phase 1 — 模型迁移、文件事务与恢复方案
 
-> 状态：**设计稿，未实现**；基线 `9bec5bd` / v0.6.5.3。只审计和设计，不改变现运行行为。
+> 状态：**Phase 1 设计 + 审查后修订；Phase 2 只实现 domain/SQLite，文件迁移/FileStore/Recovery 仍为设计，未实现**；基线 `9bec5bd` / v0.6.5.3。
 > 配套：`MODEL_REGISTRY_ARCHITECTURE.md`、`MODEL_REGISTRY_DATABASE.md`、`MODEL_REGISTRY_IMPLEMENTATION_PLAN.md`。
 
 ## 1. 迁移原则与范围
@@ -43,6 +43,8 @@
 
 SQLite 与文件 rename 无法合并成原子事务（方案 §5.3 的要求），所以必须写 journal：
 
+> Phase 2 已实现 `model_operations` 表/持久化与 terminal 保护：`DB_COMMITTED`/`DB_DELETED`/`FAILED` 的 stage 不可再改；失败重试**必须插入新 op 行**（保留旧 FAILED 历史），不得复用/重写失败行。`object_sha256` 列用于 GC 在途保护。
+
 ### 3.1 导入（IMPORT）状态
 
 ```text
@@ -69,7 +71,7 @@ DB_COMMITTED   （单 SQLite 事务：INSERT OR IGNORE descriptor；INSERT insta
 | `FILE_STAGED` | staging .part 完整且校验通过（有完整 size/sha）；object 未必存在 | 若 staging 仍完整 → resume：验证 size/sha → 进入 FILE_COMMITTED（rename 到 object）；若 staging 不完整/校验错 → op→FAILED，清理；原模型不动 |
 | `FILE_COMMITTED` | object 存在且有效；instance 可能未插入/DB 可能未提交 | 校验 object size/sha：通过→在单个 DB 事务插入 descriptor/instance READY + op→DB_COMMITTED（idempotent：若 instance 已存在则仅更新/确认）；object 无效→移 quarantine，op→FAILED；若已有同 sha 有效 object 可复用 |
 | `DB_COMMITTED` | 已提交，可能残留 staging/backup | 结束 op/清理 staging；instance 可见且 READY。绝不回滚/删除已提交实例 |
-| `DELETE_STARTED` | instance 仍是旧状态（READY/DISABLED 等），object 仍在 | 尚未动文件 → 确认 activeLeases==0 后重试删除；若 lease>0 回滚为原 status/保留记录，或保持 DELETING（依赖恢复重试）；不能直接删 DB 行 |
+| `DELETE_STARTED` | instance 仍是旧 integrity（通常 READY）且 enabled 仍为用户偏好，object 仍在 | 尚未动文件 → 确认 activeLeases==0 后重试删除；若 lease>0 回滚为原 status/保留记录，或保持 DELETING（依赖恢复重试）；不能直接删 DB 行 |
 | `FILE_QUARANTINED` | object 已 rename 到 quarantine；DB instance 仍存在（status DELETING） | 若 quarantine 文件有效且 DB instance 仍存在→继续完成 DB 删除（`finishDelete`）并清理 quarantine；若 DB 删除失败→记录 ERROR，保留记录（指向 quarantine recover 可重试/回滚）；**不得假装删除成功** |
 | `DB_DELETED` / 删除完成后 | DB instance 已无，可能残留 quarantine 文件 | 清理 quarantine/backup（GC）；无 instance 引用才能 purge |
 | 任意 stage + 不一致 | 如 object 缺失/损坏/DB 记录与文件不一致 | 优先保留用户文件：缺失→instance MISSING；sha/size 不匹配→CORRUPTED；不得直接 DELETE 记录；记录 error 并让 UI 显示可重新验证/重新导入 |
@@ -121,6 +123,25 @@ DB_COMMITTED   （单 SQLite 事务：INSERT OR IGNORE descriptor；INSERT insta
 - 启动仍先执行 `ModelStore.ensureBuiltinModel(context)` 的 `recoverBackup`/`.part` 修复（`ModelStore.java:194-267`；`ModelFileTransaction.java:73-107,114-182`），成功后再触发 Registry seed/validate；在它完成前 UI 可显示 legacy list（不回退到损坏模型 READY）。
 - 原有 `.verified` 文件（`ModelStore.java:110-176`）格式 `ELRC-VERIFY-1|sha|size|mtime|payload-sha` 保持不变；Registry Validator 读取它命中可避免首次升级再 hash 590MB；缓存无效/缺时后台补算。
 - Java `ModelStore.ensureBuiltinModel` 仍负责 assets 复制/平台文件路径；但不再作为持久模型状态：复制/校验结果由 Service 写入 official instance/ops journal。未来的 `ModelStoreAdapter.java` 只实现 `IModelFileStore`/内置 bootstrap 辅助，不维护第二套 `ModelEntry` engine/tier 分类（`ModelStore.java:271-338` 的 Java 分类将逐步仅用于 legacy 显示/迁移）。
+
+## 4.4 Android 平台适配边界（审查后明确）
+
+```text
+Android UI (Activity)
+  → Java Model Import Adapter（负责 SAF 选择、ContentResolver.openInputStream、权限生命周期）
+  → 把可读 InputStream（或平台回调/临时流句柄）交给 C++ ModelImporter（JNI）
+  → C++ ModelImporter → IModelObjectStore/IModelFileStore → ModelRegistry → SqliteModelRepository
+```
+- **C++ 不解析 Android URI**，不直接调用 `ContentResolver`；Java 不维护第二份模型列表/默认状态（`ModelStore` 只保留平台文件事务/内置 bootstrap 适配，不再作为持久权威）。
+- Android `ModelFileTransaction` 保留为单文件底层事务；`ModelStore` 的旧 SAF 导入 `importSafFiles`/`importFrom` 在 Phase 3 必须由 Adapter 替换或禁用危险路径（不能先删旧 dest）。
+- Android 与桌面共享同一 C++ Registry/Repository 语义；DB 是 app-private `files/models/registry/registry.db`，不在 SAF/外部存储。
+
+## 4.5 ObjectStore 引用安全 / GC（审查后补充）
+
+- 物理对象以 sha256 为身份（`objects/sha256/<ab>/<full>`），`ModelInstance.localPath` 指向 object；同 sha 多个 descriptor/instance 共享一个对象，不重复占用。
+- **唯一管理者**：Phase 3 的 `IModelObjectStore`（`add/reference/collection`）拥有 object 文件生命周期；普通 `IModelFileStore` 只委托它，不各自直接删除 object。
+- 删除实例只删 DB 引用，不直接删物理对象；`refcount = COUNT(model_instances WHERE origin='imported' AND local_path=<objectKey>)`。只有 **refcount==0 且没有未完成的 `model_operations.object_sha256`/staging/backup/quarantine 引用，且没有进行中的验证/GC** 时才允许回收。ObjectStore 在 per-object 锁内复查后 atomic rename 到 `quarantine/`，随后 purge（失败只保留 quarantine，不破坏有效实例）。
+- `FAILED` op 是历史，不再保护 object；重试是新的 op。GC 失败回滚/保留 quarantine；不能删仍被有效 DB instance 引用的文件。该机制 Phase 3 才实现，不在 Phase 2；Phase 2 schema 已有 `object_sha256` 供后续使用。
 
 ## 5. 跨平台差异
 

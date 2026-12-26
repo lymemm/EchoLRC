@@ -1,7 +1,6 @@
 # EchoLRC v0.6.6 Phase 1 — 模型管理审计与目标架构
 
-> 状态：**Phase 1 审计与设计交付**（2026-12-26，基线 `main` `9bec5bd`，运行时 `kVersion = 0.6.5.3`）。
-> 本阶段只审计、分析和设计，**没有修改任何 C++ / Java / 构建脚本，也没有开始 Phase 2**；版本号保持 0.6.5.3。
+> 状态：**Phase 1 已审查；Phase 2 已实现 Domain Model & SQLite Repository（按审查修订了状态模型/对象 GC/Android 边界）**。基线 `main` `9bec5bd`，运行时 `kVersion = 0.6.5.3`（按审查要求尚未升版本）。Phase 1 审计时的“未实现”结论描述的是 `9bec5bd` 基线；本轮 Phase 2 已新增 `include/echolrc/model/`、`src/core/model/`、`third_party/sqlite/` 与 162-check 测试。Phase 3+（FileStore/迁移/Lease/Resolver/UI）仍未实现，本文件相应部分为设计。
 > 依据：《0.6.6详细开发方案》十六节 Phase 1、`docs/MODEL_MANIFEST.md`、`docs/DEVELOPMENT_ROADMAP.md` 与当前源码。
 > 状态图例：**已实现 / 部分实现 / 未实现 / 仅文档声明 / 未经测试**。代码引用格式为 `路径:行号`，行号对应基线 `9bec5bd`。
 
@@ -214,7 +213,7 @@ parseEngine(options.engine)                // models.cpp:41-55：字符串→固
 │ Model Domain   │  │ Model Infra     │  │ Engine Domain             │
 │ ModelDescriptor│  │ IModelRepository│  │ EngineDescriptor          │
 │ ModelInstance  │  │ └ SQLiteRepo    │  │ IEngineRegistry           │
-│ ModelStatus    │  │ IModelFileStore │  │ (legacy adapters:        │
+│ ModelIntegrity │  │ IModelFileStore │  │ (legacy adapters:        │
 │ ModelCapability│  │ ├ Desktop FS    │  │  whisper.cpp/qwen3-asr/   │
 │ ModelLifecycle │  │ └ Android/JNI   │  │  sherpa/faster)           │
 │ ModelLease     │  │ ModelValidator  │  │                           │
@@ -237,49 +236,52 @@ Filesystem: models/{registry/registry.db, objects/sha256/ab/<sha>, staging, quar
 | `IModelRepository`（SQLite） | 事务持久化 descriptor/instance/engine compatibility/meta/operations/preferences；schema migration | 不存模型二进制；不复制/读取大模型内容 |
 | `IModelFormatInspector`（Phase 5 才完整） | 读 GGUF/ONNX/Whisper/Safetensors 元数据，产出 ModelInspection；**识别格式 ≠ 可推理** | 不决定是否 READY；必须再经 EngineAdapter 兼容查询 |
 
-### 4.2 领域对象（目标，不是现有代码）
+### 4.2 领域对象（Phase 2 已实现的命名/字段以此为准）
+
+> **Phase 2 设计修订（审查后）**：`ModelIntegrityStatus` 与用户偏好 `enabled` 彻底分离；`DISABLED` 不再是完整性状态。`IMPORTING`/`DELETING` 等操作过程只在 `model_operations`/Lifecycle 协调层出现，不进入 `model_instances.integrity`。实际头文件：`include/echolrc/model/model_descriptor.h`、`model_capabilities.h`、`model_instance.h`、`model_error.h`。
 
 ```cpp
-enum class ModelType { ASR, VAD, ALIGNMENT, DIARIZATION, PUNCTUATION, UNKNOWN };
-enum class ModelFormat { UNKNOWN, GGUF, ONNX, WHISPER_GGML, SAFETENSORS, CT2_DIRECTORY };
-enum class TimestampCapability { NONE, SEGMENT, WORD, TOKEN };
-enum class ModelStatus { NOT_INSTALLED, IMPORTING, VERIFYING, READY, DISABLED,
-                         CORRUPTED, INCOMPATIBLE, MISSING, DELETING, ERROR };
+enum class ModelType { Asr, Vad, Alignment, Diarization, Punctuation, Unknown };
+enum class ModelFormat { Unknown, Gguf, Onnx, WhisperGgml, Safetensors, Ct2Directory };
+enum class TimestampCapability { None, Segment, Word, Token };
+
+enum class ModelIntegrityStatus { Verifying, Ready, Corrupted, Incompatible, Missing, Error };
+// 可用性判定： isModelUsableForInference(integrity, enabled) == (integrity==Ready && enabled)
+// READY + enabled=false = 已校验但用户禁用；CORRUPTED/MISSING/INCOMPATIBLE + enabled=true = 保留用户启用偏好但不可推理。
+// 不再有 DISABLED 枚举，不允许 READY+enabled=0 与 DISABLED+enabled=0 两个重叠状态。
 
 struct ModelDescriptor {
-    std::string id; std::string name; std::string version;
-    ModelFormat format = ModelFormat::UNKNOWN; ModelType modelType = ModelType::UNKNOWN;
+    std::string id, name, version;
+    ModelFormat format = ModelFormat::Unknown; ModelType modelType = ModelType::Unknown;
     std::string architecture; std::vector<std::string> languages;
     ModelCapabilities capabilities; std::uint64_t sizeBytes = 0; std::string sha256;
-    std::string source;       // official / user / legacy，可追溯来源
-    std::string description;
+    std::string source = "user"; std::string description;
 };
 struct ModelCapabilities {
-    std::vector<std::string> languages;
     bool supportsTranscription = false, supportsTranslation = false;
-    TimestampCapability timestampCapability = TimestampCapability::NONE;
+    TimestampCapability timestampCapability = TimestampCapability::None;
     bool supportsStreaming = false, supportsSpeakerDiarization = false;
-    bool supportsLongAudioNative = false; // “应用层分块可长音频”不是 native 能力
+    bool supportsLongAudioNative = false; // 应用层 chunk 后的长音频不是 native 能力
 };
 struct ModelInstance {
-    std::string instanceId;   // 本地实例身份，不随路径改变
-    std::string modelId;
-    std::string localPath;    // 相对 models root 的 object key；bundled/legacy 例外见 MIGRATION
+    std::string instanceId, modelId, localPath;
     std::uint64_t actualSizeBytes = 0; std::string actualSha256;
-    ModelStatus status = ModelStatus::NOT_INSTALLED;
+    ModelIntegrityStatus integrity = ModelIntegrityStatus::Verifying;
     bool enabled = false;
     std::int64_t importedAt = 0, lastVerifiedAt = 0;
-    std::string origin;       // bundled / imported / legacy
+    ModelOrigin origin = ModelOrigin::Imported; // Bundled / Imported / Legacy
     std::string errorMessage;
 };
 ```
 
-**关键语义（必须写进实现验收）：**
+**关键语义（已进入 Phase 2 代码/测试）：**
 
-- `ModelDescriptor` 是静态身份/声明（来自 official manifest 或 inspector 生成的 user descriptor）；`ModelInstance` 是本地文件的实例（可多个量化版本/重复导入/路径迁移不改身份）。`ModelInfo` 仅保留为 legacy 输出，不再是内部模型。
-- 模型能力不允许由文件名推断：`ModelDescriptor.capabilities` 是**声明**，`ResolvedCapability` 是运行时组合结果；未经过适配测试的能力一律 false/NONE（Qwen3-ASR 的 `Token/WORD`=NONE、`supportsTranscription=true`、句级时间由 VAD 估算应用层提供，标 `nativeCapability=false`）。
-- 数据来源优先级：官方内置（bundled）→ 官方 Release Manifest → 用户导入；优先级由 `ModelPreference/ModelRequest` 选择，不写死在 Registry。
-- 文件/状态：`enabled` 与 `ModelStatus` 正交存储；只有 `status==READY && enabled==true` 可被 Resolver 选择；`DISABLED` 是用户主动禁用，`CORRUPTED`/`MISSING`/`INCOMPATIBLE` 不可参与推理。`NOT_INSTALLED` 可仅表示 descriptor 存在但无 instance，不落 instance 行。
+- `ModelDescriptor` 是静态身份/声明；`ModelInstance` 是本地文件实例。`ModelInfo` 仅保留为 legacy 输出，不再是内部模型。
+- `ModelCapabilities` 只描述静态声明；`ModelCapabilities` 的语言列表不重复保存——语言以 `ModelDescriptor.languages` 为唯一值。运行时组合结果用 `ResolvedCapability`（provider/modelInstanceId/nativeCapability），不能写回本结构。
+- 模型能力不允许由文件名推断；未经过适配测试的能力一律 false/NONE（Qwen3-ASR `timestampCapability=None`、`supportsTranscription=true`、`supportsLongAudioNative=false`）。
+- **expected SHA 与 actual SHA**：`ModelDescriptor.sha256` 是预期/内容摘要（官方模型来自 Manifest，用户模型可先空，导入后由真实计算写入）；`ModelInstance.actualSha256` 是本地文件真实摘要。只有 `integrity=READY` 且 `actualSizeBytes>0` 且 actualSha256 合法 64-hex 才允许；未知 expected 不能当成已验证。完整规则见 `MODEL_REGISTRY_DATABASE.md` §5。
+- `enabled` 仅用户偏好，与完整性正交。只有 `integrity==Ready && enabled==true` 能进入推理；`Corrupted/Missing/Incompatible/Error/Verifying` 即使 enabled=true 也不可用。`origin` 为 `bundled/imported/legacy`（`ModelOrigin` 枚举）。
+- 不存在 `NOT_INSTALLED` instance 行；未安装只是 descriptor 查询结果。
 
 ### 4.3 `IModelRegistry` 目标接口与统一 `Result<T>`
 
@@ -296,7 +298,7 @@ class IModelRegistry {
   virtual Result<void> unregisterModel(const std::string& instanceId) = 0;
   virtual Result<ModelInstance> getModel(const std::string& instanceId) const = 0;
   virtual Result<std::vector<ModelInstance>> listModels(const ModelQuery&) const = 0;
-  virtual Result<void> updateStatus(const std::string& instanceId, ModelStatus) = 0;
+  virtual Result<void> updateIntegrity(const std::string& instanceId, ModelIntegrityStatus) = 0;
   virtual Result<ModelLease> acquire(const std::string& instanceId) = 0;  // Phase 4
 };
 ```
@@ -317,6 +319,18 @@ struct ResolvedModel { std::string instanceId; std::string engineId; ModelLease 
 
 匹配顺序（全部通过才会返回）：`status==READY` → `enabled==true` → type 符合 → language 支持 → engine 已注册且平台/运行时 available → architecture/format 兼容 → 当前运行环境 → timestamp capability 要求。返回失败要具体：例如“Qwen 支持日语识别但不具备 Token 时间戳，请配置兼容的 Alignment 模型”。v0.6.6 只做最小 Resolver：现有四种引擎的兼容表 + 既有 `EngineInfo.available` 接入；Alignment 组合能力接口先定义，未实现 Alignment 实际模型时返回 `INCOMPATIBLE_RUNTIME`/明确原因，不得伪造 Token 能力。
 
+### 4.4.1 未来 `TranscriptionPlan`（只设计，不在 Phase 2 实现）
+
+`ModelResolver` 后续应返回任务执行计划而非单个 ASR：
+```cpp
+struct TranscriptionPlan {
+    ResolvedModel asr; std::optional<ResolvedModel> vad;
+    std::optional<ResolvedModel> alignment;
+    TimestampCapability outputTimestampLevel = TimestampCapability::None;
+};
+```
+例如歌词任务可组合 VAD → ASR → 文本 → Forced Alignment → Token 时间轴；长音频任务为 VAD/ChunkScheduler → ASR → Chunk 合并 → 时间轴。`outputTimestampLevel` 与 `ResolvedCapability.provider/nativeCapability` 必须保留来源，不能把 Alignment 输出冒充 ASR 原生或把 VAD 估算塞为 Token。v0.6.6 Phase 2 不实现 Alignment/Resolver，此计划仅供后续阶段评审。
+
 ### 4.5 并发、lease 与删除/替换规则
 
 - `ModelRegistry` 内部：全局 `shared_mutex` 保护元数据索引；每个 `instanceId` 独立 mutex/future 让**不同模型导入可并发、同一实例操作互斥**；绝不能用一把全局锁包住文件 I/O/哈希/数据库事务。
@@ -324,6 +338,15 @@ struct ResolvedModel { std::string instanceId; std::string engineId; ModelLease 
 - 删除：`MODEL_IN_USE` 时拒绝（UI 文案“该模型正在被任务使用，请等待任务结束后再删除”）；删除期间先将 DB 状态置 `DELETING`，对象文件原子移到 `quarantine/`，DB 删除成功后最终清理；失败保留记录/backup，不提前删 DB；启动 Recovery 收敛。详见 `MODEL_REGISTRY_MIGRATION.md`。
 - 新版本安装（同 model id 新 sha）：**绝不覆盖旧实例**；新建 instance 走 import → 验证 READY → 修改 preference/default → 旧实例仅在没有 lease 时删除；旧文件放 backups 直到确认。
 - 验证时文件不可变：一旦 READY 的 object 是内容寻址且 rename 后只读语义；验证与推理可并行（同一不可变文件）；导入写 staging 与现有 object 不同路径，不互相替换。
+
+### 4.5.1 ObjectStore / 引用安全回收（审查后补充）
+
+- 物理对象与模型实例分离：object 以 `sha256` 为身份，`localPath=objects/sha256/<ab>/<full>`；多个 descriptor/instance 可共享同一 object（同 sha 只存一份）。
+- **唯一管理者**：`IModelObjectStore`（Phase 3 实现；接口 `add/reference/retain/release/collect` 或 `lockAndGc`）是对 object 生命周期有写权限的唯一组件；`IModelFileStore` 单实例操作委托给它。不能由 UI/Registry 各处直接 remove 对象。
+- 删除实例 ≠ 删除物理文件：只移除 DB instance；物理对象引用数 = `COUNT(model_instances WHERE origin='imported' AND local_path=<objectKey>)`（content-addressed path 是 object 身份）。
+- 零引用回收条件：refcount==0 **且** 不存在引用该 object_sha256/local_path 的未完成 `model_operations`（import/delete/recovery）且没有正在进行的 validation/GC 操作；在 ObjectStore 内部 single-flight/lock 下复检 refcount 后才移入 quarantine，随后才可 purge。数据库记录/事务提交失败不得破坏仍被引用的对象。
+- GC 流程：`mark(lost candidates)` → 锁 object → 复查 DB 引用与 op journal（含 staging/backup/quarantine 路径）→ atomic rename 到 quarantine 并记录 tombstone/op → 延迟 purge；purge 失败只保留 quarantine 文件，不删任何仍有效实例。
+- object GC 不需要新表（复用六表：instances 提供引用、model_operations 提供在途保护、payload_paths 提供 staging）。Phase 2 仅 schema 保留 `model_operations.object_sha256` 字段供这个规则使用；实现/GC 在 Phase 3，不在本阶段。
 
 ### 4.6 EngineRegistry（目标最小接口）
 

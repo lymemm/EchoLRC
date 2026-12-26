@@ -2,6 +2,7 @@
 
 > 状态：**v0.6.4–v0.6.5.3 已实施基础/一致性/发布工程改造**。v0.6.4：统一时间轴类型/Whisper Native Token/时间来源、Audio Pipeline/ChunkScheduler、接口骨架、内置模型 Manifest/Android/CI；v0.6.5–v0.6.5.2：TimelineClock/TimelineEditor、Token 编辑一致性、审查边界修复（不均匀 Token 边界/缺失时间戳保留/归一化来源降级/时钟防御）、Android 事务+crash recovery+cache、CI tag require-all + APK 校验；v0.6.5.2：固定 v0.6.3 Release 归档恢复大模型（prepare_release_models.py）、tag CI 真正执行完整门禁、Android 缓存调用链修正与原子完整性缓存、JVM 故障注入测试进入 CI。v0.6.5.3 补：Windows tag job 实际恢复 Qwen Q8 并在暂存后校验最终便携包模型+CLI 模型发现；Android versionCode 唯一映射强制校验。其余阶段仍为规划，详见 RELEASE_NOTES v0.6.5.2。审计历史基线为 v0.6.3（`d25884d`）。
 > **v0.6.6 Phase 1 已完成（仅审计与设计，未开始 Phase 2）**：模型管理现状调用链、问题、目标架构、SQLite/迁移方案、测试与分阶段任务见 [MODEL_REGISTRY_ARCHITECTURE.md](MODEL_REGISTRY_ARCHITECTURE.md)、[MODEL_REGISTRY_DATABASE.md](MODEL_REGISTRY_DATABASE.md)、[MODEL_REGISTRY_MIGRATION.md](MODEL_REGISTRY_MIGRATION.md)、[MODEL_REGISTRY_IMPLEMENTATION_PLAN.md](MODEL_REGISTRY_IMPLEMENTATION_PLAN.md)。本阶段未修改 C++/Java，运行版本仍 0.6.5.3。
+> **v0.6.6 Phase 2 已实现（Domain Model & SQLite Repository）**：新增 `include/echolrc/model/`（ModelDescriptor/Instance/ModelCapabilities/ModelIntegrityStatus/Result/错误码、sqlite_migrations/sqlite_repository）、`src/core/model/`、vendored SQLite 3.45.0、`tests/model_registry/model_registry_tests.cpp`（162 checks）；CMake/CTest/Android NDK JNI 构建已接入。Phase 3+（FileStore/迁移/Lease/Resolver/UI）未开始，运行版本仍 0.6.5.3。状态模型按审查修订：integrity 与 enabled 分离，DISABLED 不再是完整性问题；设计文档同步更新。
 > 来源：用户提供的《EchoLRC 离线 ASR 项目完整改造计划、技术框架与实施方案》与《补充.md》，结合 0.6.5.2 源码核对后固化到仓库。原始方案中的外部链接为二手 OCR 文本，**不能作为模型/许可证的最终依据**；正式发布前必须锁定官方仓库、文件字节数、SHA-256 与许可证。
 
 ## 1. 产品定位

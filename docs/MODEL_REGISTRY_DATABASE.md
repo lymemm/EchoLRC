@@ -1,7 +1,7 @@
 # EchoLRC v0.6.6 Phase 1 — ModelRegistry 数据库与存储设计
 
-> 状态：**设计稿，未实现**（基线 `9bec5bd` / v0.6.5.3，Phase 1 只交付审计与设计）。
-> 当前仓库没有任何 SQLite 代码或 schema；CMake/Gradle 也没有 SQLite 依赖（`CMakeLists.txt:106-142`，`android/app/build.gradle.kts:89-93`）。本文件是 Phase 2 的实现依据，不是现状声明。
+> 状态：**Phase 2 已实现 schema v1 / migration runner / SqliteModelRepository / 备份恢复，并已按审查意见修订**（基线 `9bec5bd` / v0.6.5.3）。实际代码：`include/echolrc/model/` 与 `src/core/model/`、`third_party/sqlite/`；本文件同步为实际实现。
+> 历史审计事实（`e2387e2` Phase 1 之前）：仓库没有 SQLite 代码或依赖。Phase 2 已把 SQLite 3.45.0 amalgamation 放入 `third_party/sqlite/` 并加入 `ASRCORE_SOURCES`（现在 `CMakeLists.txt` 与 `.github` CI 都编译它）。本文 §3 的 DDL 与实现一致。
 > 配套：`MODEL_REGISTRY_ARCHITECTURE.md`（领域对象/职责）、`MODEL_REGISTRY_MIGRATION.md`（文件与旧数据迁移）、`MODEL_REGISTRY_IMPLEMENTATION_PLAN.md`（阶段/测试/文件清单）。
 
 ## 1. 设计目标与不变量
@@ -49,6 +49,17 @@ PRAGMA busy_timeout = 5000;
 - 所有时间戳为 Unix epoch **毫秒**（INTEGER，UTC）。
 - 所有 JSON 列为 UTF-8 文本；schema 校验/反序列化在 C++ model 层，SQLite 只存。若使用 SQLite JSON1 可加 `CHECK(json_valid(col))`（vendored SQLite 3.38+ 默认包含）；若为兼容旧系统库可省略 check，但 repository 写出前必须序列化合法 JSON。
 
+## 2.2 已确定的 SQLite 供应/编译/备份策略（审查后）
+
+- **版本**：vendored **SQLite 3.45.0** amalgamation（`third_party/sqlite/sqlite3.c/.h/sqlite3ext.h`，源自 sqlite.org 2024-01-30 `sqlite-amalgamation-3450000.zip`，压缩包 SHA-256 `bde30d13ebdf84926ddd5e8b6df145be03a577a48fd075a087a5dd815bcdf740`；public domain）。
+- **三平台一致**：Windows / Linux / Android NDK 都编译同一个 `third_party/sqlite/sqlite3.c`（已加入 `ASRCORE_SOURCES`）；不依赖系统 libsqlite3，不引入 Qt SQL/Room 第二实现。Android JNI/核心库和桌面核心共用同一版本。
+- **编译选项**（CMake `target_compile_definitions(asrcore PRIVATE ...)`）：`SQLITE_THREADSAFE=1`、`SQLITE_DEFAULT_FOREIGN_KEYS=1`、`SQLITE_OMIT_LOAD_EXTENSION=1`、`SQLITE_OMIT_DEPRECATED=1`、`SQLITE_DQS=0`、`SQLITE_USE_URI=0`。不使用加载扩展/URI；不用 DQS 宽松字面量。
+- **连接与线程**：每个 repository 实例一个 `sqlite3*`（`SQLITE_OPEN_FULLMUTEX`），`SqliteModelRepository` 内 `recursive_mutex` 串行化该连接；WAL 下未来多线程查询必须各自打开独立连接（每连接重新 apply `foreign_keys=ON`/`busy_timeout`）；不要跨线程共享未加锁的 sqlite3*。不把长 hash/文件 I/O 放进 DB 事务。
+- **WAL/SHM 崩溃**：WAL 模式由 SQLite 自身恢复；`synchronous=FULL` 保证已 COMMIT 的事务在断电后可恢复；应用异常退出不手工删 `-wal/-shm`（下一次 open 让 SQLite recovery 正常回放/截断）；DB 路径只在 app-private/用户本地可写目录，禁止 SAF、网络盘、不可靠外部存储。
+- **Android**：同一个 C++ `SqliteModelRepository` 由 JNI 暴露（Phase 4/6 接入）；SQLite DB 文件是 app-private `files/models/registry/registry.db`，与桌面语义相同；Java 只做 SAF/ContentResolver 流输入与平台 adapter，不另建元数据 DB。Phase 2 先保证 `libasrcore.so`/JNI 能编译包含 SQLite + Repository 符号。
+- **在线备份/恢复**：用 `sqlite3_backup_init/step(-1)/finish`（不是直接复制正在写的文件）；备份完成后对目标做 `PRAGMA integrity_check`（含 foreign_key_check）；`restoreFromBackup` 先验证源备份 integrity，再写入 live connection，重设 PRAGMA，核对 `user_version<=CURRENT`（更旧则 migrate，更新则拒绝），最后 integrity_check。Phase 2 的 `backupTo/restoreFromBackup` 已由真实文件 DB 测试覆盖；应用级“迁移前自动备份”策略只在 Phase 2/3 上层调用（尚未自动接线）。
+- **编译证据**（本机，Phase 2）：MinGW asrcore + tests 构建通过；NDK r27 arm64-v8a `libasrcore.so`/`libecholrc_jni.so` 构建通过（41,444,704-byte libasrcore，含 `SqliteModelRepository` 与 sqlite3 符号）；CI Linux/Windows ctest 与 Android JNI 构建在提交后核验。
+
 ## 3. Schema v1（初始迁移 `user_version = 1`）
 
 > 设计在方案 4.1 四张核心表基础上，增加两类必要运行表：`model_operations`（跨文件/DB 事务恢复日志，方案 §5.3 明确要求）与 `model_preferences`（默认模型设置，方案 §8.2；存于权威 DB 而不是 UI/Config）。另为 `model_instances` 增加 `origin/error_message/updated_at` 等最小辅助列，均为 v1 初始 schema，不是额外 migration。
@@ -85,20 +96,21 @@ CREATE TABLE model_instances (
                                                -- bundled/legacy: absolute path, origin 区分
     actual_size_bytes     INTEGER NOT NULL DEFAULT 0 CHECK (actual_size_bytes >= 0),
     actual_sha256         TEXT NOT NULL DEFAULT '',
-    status                TEXT NOT NULL
-                          CHECK (status IN ('IMPORTING','VERIFYING','READY','DISABLED','CORRUPTED','INCOMPATIBLE','MISSING','DELETING','ERROR')),
+    integrity             TEXT NOT NULL
+                          CHECK (integrity IN ('VERIFYING','READY','CORRUPTED','INCOMPATIBLE','MISSING','ERROR')),
     enabled               INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0,1)),
     origin                TEXT NOT NULL DEFAULT 'imported'
                           CHECK (origin IN ('bundled','imported','legacy')),
     error_message         TEXT NOT NULL DEFAULT '',
     imported_at           INTEGER NOT NULL,
     last_verified_at      INTEGER NOT NULL DEFAULT 0,
-    updated_at            INTEGER NOT NULL,
+    updated_at            INTEGER NOT NULL DEFAULT 0,
+    CHECK (integrity != 'READY' OR (actual_size_bytes > 0 AND length(actual_sha256) = 64)),
     CHECK (origin != 'imported' OR (local_path LIKE 'objects/sha256/%' AND instr(local_path,'..') = 0)), -- managed only object keys
     UNIQUE (model_id, actual_sha256, local_path)
 );
 CREATE INDEX idx_model_instances_model ON model_instances(model_id);
-CREATE INDEX idx_model_instances_status ON model_instances(status);
+CREATE INDEX idx_model_instances_integrity ON model_instances(integrity);
 
 -- ===== 3. 模型—引擎兼容表（Engine compatibility） =====
 CREATE TABLE model_engine_compatibility (
@@ -136,6 +148,7 @@ CREATE TABLE model_operations (
     staging_path          TEXT NOT NULL DEFAULT '',     -- relative to modelsRoot (staging/...)
     backup_path           TEXT NOT NULL DEFAULT '',     -- relative to modelsRoot (backups/...)
     quarantine_path       TEXT NOT NULL DEFAULT '',     -- relative to modelsRoot (quarantine/...)
+    object_sha256         TEXT NOT NULL DEFAULT '',     -- GC 在途保护：引用中的 object sha（nullable semantically, empty=无）
     created_at            INTEGER NOT NULL,
     updated_at            INTEGER NOT NULL,
     error_message         TEXT NOT NULL DEFAULT ''
@@ -160,7 +173,7 @@ CREATE TABLE model_preferences (
 ### 3.1 约束/索引说明
 
 - `model_instances.instance_id` 由应用生成，建议 UUIDv4/ULID（128-bit 随机/时间有序均可；实现前统一选择，不能由路径 hash 当身份）。
-- `model_instances.status` 只允许状态机枚举；`enabled` 只是用户偏好。`READY + enabled=0` 合法（已校验但不需要），`DISABLED` 应与 `enabled=0` 配对写入；`enabled=1 + CORRUPTED/MISSING/...` 在 DB 允许保留（用户偏好不丢），但 Resolver/Lease 查询必须带 `WHERE status='READY' AND enabled=1`；任何更新状态的 Service 都必须在同一事务写 `error_message`/`updated_at`。这是“禁止推理”的执行层约束，不能只靠 UI 隐藏。
+- **状态模型（审查后修订，Phase 2 已实现）**：`model_instances.integrity` 只允许 `VERIFYING/READY/CORRUPTED/INCOMPATIBLE/MISSING/ERROR` 六种完整性状态；`enabled` 是独立的用户启用偏好。`READY + enabled=0` 表示已校验但用户停用；`CORRUPTED/MISSING/INCOMPATIBLE/ERROR + enabled=1` 表示保留用户启用意图但不可推理。`DISABLED` 不再是完整性枚举，`IMPORTING/DELETING` 只在 `model_operations` 与 Lifecycle 协调层出现，不写入 `model_instances.integrity`。推理资格唯一公式：`isModelUsableForInference(integrity, enabled) == (integrity == 'READY' && enabled == 1)`；Resolver/Repository 的查询必须强制该条件。数据库 CHECK 还要求 READY 时 actual_size_bytes>0 且 actual_sha256 长度 64。
 - `UNIQUE(model_id, actual_sha256, local_path)` 防止同描述、同内容、同路径重复实例；同 SHA 不同 modelId 仍允许（不同 descriptor 可指向同一 object，不重复复制文件）。
 - `ON DELETE RESTRICT` descriptors↔instances：删除 descriptor 前必须先移除或迁移所有 instances。`model_engine_compatibility` 随 descriptor 删除；preferences 随 instance 删除置 NULL。
 - `model_operations` 不设 `instance_id` FK：导入开始时 instance 行尚未存在；删除完成后行已不存在，仍需保留日志用于审计/恢复。`FAILED` 可由重试或恢复转为新 op，不能静默忽略。
@@ -168,31 +181,20 @@ CREATE TABLE model_preferences (
 
 ## 4. Repository 接口与事务约定（C++）
 
-```cpp
-struct IModelRepository {
-  virtual ~IModelRepository() = default;
-  virtual Result<void> migrate() = 0;                         // PRAGMA user_version 驱动
-  virtual Result<std::optional<ModelDescriptor>> getDescriptor(const std::string& modelId) = 0;
-  virtual Result<std::optional<ModelInstance>> getInstance(const std::string& instanceId) = 0;
-  virtual Result<std::vector<ModelInstance>> listInstances(const ModelQuery&) = 0;
-  virtual Result<void> upsertDescriptor(const ModelDescriptor&) = 0;
-  virtual Result<void> insertInstance(const ModelInstance&) = 0;
-  virtual Result<void> updateInstanceStatus(const std::string& instanceId, ModelStatus status,
-                                            const std::string& error, int64_t verifiedAt) = 0;
-  virtual Result<void> setEnabled(const std::string& instanceId, bool enabled) = 0;
-  virtual Result<void> setPreference(ModelType type, const std::optional<std::string>& instanceId) = 0;
-  virtual Result<void> beginOperation(const ModelOperation&) = 0;
-  virtual Result<void> advanceOperation(int64_t opId, const std::string& stage,
-                                        const std::string& error = {}) = 0;
-  virtual Result<std::vector<ModelOperation>> pendingOperations() = 0;
-  virtual Result<void> commitImport(const ModelOperation&, const ModelDescriptor&, const ModelInstance&) = 0;
-  virtual Result<void> finishDelete(const ModelOperation&) = 0;
-  // Engine compatibility CRUD 也放在此接口或独立 IEngineCompatibilityRepository，由实现决定；不要在 UI 直接 SQL。
-};
-```
+**Phase 2 实际实现**为具体类 `echolrc::SqliteModelRepository`（`include/echolrc/model/sqlite_model_repository.h` / `src/core/model/sqlite_model_repository.cpp`），不建空接口：
+- `open(databasePath)`（创建真实 SQLite 文件/自动 PRAGMA/migrate v1；`user_version>CURRENT` 拒绝）
+- descriptors：`saveDescriptor / getDescriptor / listDescriptors / eraseDescriptor`
+- instances：`insertInstance / getInstance / listInstances(ModelQuery) / updateInstance / setInstanceEnabled / updateInstanceIntegrity / eraseInstance`
+- engine compatibility：`upsertEngineCompatibility / listEngineCompatibility / eraseEngineCompatibility`
+- meta：`setMeta / getMeta / eraseMeta`
+- operations：`insertOperation / getOperation / listOperations / updateOperation / eraseOperation`
+- preferences：`setPreference / getPreference / erasePreference`
+- 校验/备份：`schemaVersion / integrityCheck / backupTo / restoreFromBackup`
+- `ModelOperation`、`EngineCompatibility`、`ModelPreference`、`ModelQuery` 定义在同一个头文件；所有返回 `Result<T>`，错误码 `ModelErrorCode`。
+- `--` 注：`saveDescriptor` 是 upsert（更新 `updated_at` 保留 `created_at`）；`updateOperation` 的终端 `DB_COMMITTED/DB_DELETED/FAILED` 由 SQLite trigger 禁止改 stage（返回 `INVALID_STATE`）；重试是插入新 op 行，不重写失败历史。
 
 - 所有多语句更新使用 `BEGIN IMMEDIATE; ... COMMIT;`；失败 `ROLLBACK` 并映射 `DATABASE_ERROR`/具体 error。禁止在 DB 事务内做耗时哈希/复制/等待。
-- `commitImport` 是**唯一**把 IMPORT 从 FILE_COMMITTED 推进到 `model_instances` 可见并置 `DB_COMMITTED` 的 SQL 事务：`INSERT OR IGNORE descriptor` → `INSERT instance(status='READY', enabled=1, last_verified_at=now, actual_size/sha)` → `UPDATE model_operations SET stage='DB_COMMITTED'`；如果写 instance 失败则整个 DB 回滚，保持 FILE_COMMITTED 供 recovery 重试/清理。`enabled` 的首次值由调用方 intent 决定（内置默认 true，普通用户导入可 true）。
+- Phase 3 的 `commitImport` 将是唯一把 IMPORT 从 FILE_COMMITTED 推进到 `model_instances` 可见并置 `DB_COMMITTED` 的 SQL 事务：`INSERT OR IGNORE descriptor` → `INSERT instance(integrity='READY', enabled=<intent>, last_verified_at=now, actual_size/sha)` → `UPDATE model_operations SET stage='DB_COMMITTED'`；写 instance 失败整个 DB 回滚，保持 FILE_COMMITTED 供 recovery 重试/清理。Phase 2 只提供上述持久化原语，不实现文件提交/恢复事务。
 - 若 `payload_json` 太大（descriptor 小，正常 < 4KB）无需拆表；不要写源绝对路径之外的个人数据；`source` 可为 `official:<manifest-name>` / `user:<原文件名>`（仅追溯用）。
 
 ## 5. 验证缓存（与 v0.6.5.2 兼容）
@@ -203,7 +205,7 @@ struct IModelRepository {
   1. stat：不存在 → `FILE_NOT_FOUND`；size 与 descriptor 的 expected size 不一致 → `SIZE_MISMATCH`（不 hash）；
   2. 若 `last_verified_at`/sidecar 与当前文件 size/mtime/sha 完全匹配且 sidecar 摘要正确 → **缓存命中**（不重算大模型 sha）；
   3. 缓存缺失/损坏/版本不符/mtime/size 变化/用户强制验证/导入 recovery 未完成 → 完整流式 SHA-256（64MB 分块、可取消、上报已读字节数/总字节作为真实进度）；
-  4. sha 匹配 expected → 写 sidecar 原子缓存并更新 DB `last_verified_at`；不匹配 → `HASH_MISMATCH`/`CORRUPTED`，不得把 status 留 READY；
+  4. sha 匹配 expected → 写 sidecar 原子缓存并更新 DB `last_verified_at`；不匹配 → `HASH_MISMATCH`/`CORRUPTED`，不得把 integrity 留 READY；
   5. 没有 expected sha 的用户模型：首次导入必须**自己计算一次** actual_sha 并写入 instance/descriptor（对用户模型以计算值为 instance sha；descriptor expected_sha 可为空），之后按同样缓存规则；未知格式不得仅凭扩展名设为 READY。
 - 缓存不是绝对安全：同大小+mtime 的刻意替换可命中；v0.6.6 文档允许这种“性能和完整性折中”，但应在外来可写目录/用户主动“重新验证”时强制全量 SHA；Android `.verified` 旧文件由迁移导入，不重算已有内置模型（复用 v0.6.5.2 成果）。
 - 不建议把 cache 内容放进 SQLite（大量模型细粒度 stat 值易陈旧；侧车与文件同目录更自然）。DB 只存 `last_verified_at`；若以后要缓存内容摘要可新增表而非改现有列语义。
@@ -250,6 +252,13 @@ open database (create if missing)
 - 桌面旧 `resources/models/*` bundled → official descriptors 从 Manifest 生成 + instance `origin='bundled'`；**不复制** 1.5GB Qwen 到 objects；`objects/sha256` 只用于用户导入/非 bundled 的新实例。
 - 旧用户单文件（`ggml-*.bin`、`Qwen3...gguf`、单 ONNX 等）→ 扫描/哈希/Inspector 生成 descriptor，再按 MIGRATION 搬迁到 object store；目录型 sherpa/faster-whisper 留在 legacy read-through，不在本版强行对象化。
 - 旧 `Config.engine`/`modelDir`：保留文件与字段，新增 `model_preferences` 为默认模型权威；旧 config 仅用于 legacy fallback/migration hint；具体映射见 MIGRATION §2。
+
+## 7.1 对象引用安全与 GC（审查后补充）
+
+- `model_instances.actual_sha256` + `local_path` 是 object 的引用；物理 object 唯一路径 `objects/sha256/<ab>/<sha>`；多个 descriptor/instance 可共享同一 sha 对象（DB 不复制模型二进制）。
+- ObjectStore（Phase 3 `IModelObjectStore`）是 objects 的**唯一管理者**：`import` 写 staging→objects；`removeInstanceReference` 只删 DB instance；零引用回收需同时满足：`refcount==0`、无未完成的 `model_operations`（`object_sha256` 匹配且 stage 非终态）、无进行中的验证/GC；在单实例锁内复查后移 `quarantine`，延迟物理 purge。
+- `model_operations.object_sha256` 显式为 GC 的在途保护；失败记录 `FAILED` 保留历史，但终态操作不再保护对象；恢复/重试创建新 op 行（原 FAILED 不可改 stage）。不需要新增表，`model_instances` + `model_operations` 足以计算引用；GC 不得删仍被任何有效 instance 引用的文件；GC 清理失败保留 quarantine，绝不能破坏 DB 中有效实例。
+- 对象引用与外键不同：`ON DELETE RESTRICT` 保护 descriptor/instance 元数据；物理 object 引用保护由 ObjectStore/GC 的 DB 引用计数查询实现（Phase 3 才实现，不要在 Repository 中直接 `std::filesystem::remove` object）。
 
 ## 8. 预留与边界
 
