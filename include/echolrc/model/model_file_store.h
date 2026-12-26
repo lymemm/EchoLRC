@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,11 +28,20 @@ struct StagedModelFile {
     std::uint64_t sizeBytes = 0;
 };
 
+// 事务协调锁 RAII guard：同一 models root 的 import/delete/recover/GC/reconcile 不得互相穿插。
+// LocalModelFileStore 实现为“进程内同 root 共享 recursive_mutex + 跨进程 .locks/store.lock”。
+class IModelFileStoreTransaction {
+public:
+    virtual ~IModelFileStoreTransaction() = default;
+};
+
 // 低层文件存储：staging + 内容寻址 objects/sha256 + quarantine + backups 的原子原语。
 class IModelFileStore {
 public:
     virtual ~IModelFileStore() = default;
     virtual const std::string &modelsRoot() const = 0;
+    // 获取同一存储根目录的独占生命周期事务锁（跨线程/跨进程；RAII 释放）。
+    virtual Result<std::unique_ptr<IModelFileStoreTransaction>> beginExclusiveTransaction() = 0;
 
     // 只读流式复制 source → staging/<operationId>.part；边写边算 SHA-256，结束 flush+fsync。
     // source 必须是普通文件（拒绝 symlink/目录）；源文件绝不修改。失败清理 staging。
@@ -61,6 +71,7 @@ class LocalModelFileStore final : public IModelFileStore {
 public:
     explicit LocalModelFileStore(std::string modelsRoot);
     const std::string &modelsRoot() const override { return modelsRoot_; }
+    Result<std::unique_ptr<IModelFileStoreTransaction>> beginExclusiveTransaction() override;
 
     Result<StagedModelFile> stageFile(const std::string &operationId, const std::string &sourcePath,
                                       const ModelFileStoreFaults &faults = {}) override;
@@ -107,6 +118,8 @@ public:
     Result<void> deleteInstance(const std::string &instanceId, const ModelFileStoreFaults &faults = {});
 
     // 启动/恢复：处理 model_operations 中未完成 IMPORT/DELETE；可重复调用（幂等）。
+    // 所有会读写 models root 的公开方法（import/delete/recover/GC/reconcile/verify）都会先获取同一
+    // ObjectStore 事务锁，因此同 root 生命周期操作整体串行，不会出现 GC 扫描后又 import 复用对象的竞态。
     // 返回处理的动作数（修复/终态化/清理的 operation 数）。
     Result<int> recoverPendingOperations(const ModelFileStoreFaults &faults = {});
 

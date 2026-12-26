@@ -55,6 +55,15 @@ unified core libasrcore (audio preprocessing, engine dispatch, timeline, ID3v2 t
 local resources (user models, audio files, output files)
 ```
 
+## v0.6.6 update (development version, no tag yet)
+
+**Phase 2 frozen; Phase 3 core file storage landed; Phase 3 fix1 hardens lifecycle concurrency, symlinks, directory fsync and Repository operation invariants. Runtime version is now 0.6.6 (Android versionCode 18).**
+
+- Added `ModelFileStore` / `ObjectStore` / streaming SHA-256 / import-delete journal recovery / reference-safe GC (147 checks; see `docs/MODEL_REGISTRY_IMPLEMENTATION_PLAN.md` §13).
+- Phase 3 fix1: a unified lifecycle transaction lock per models root (in-process + cross-process `.locks/store.lock`) serializes import/delete/recover/GC/reconcile; POSIX uses `openat`/`O_NOFOLLOW`/`O_EXCL`/`linkat`, Windows checks reparse points and uses exclusive creation; directory fsync distinguishes unsupported degradation from real I/O errors; Repository validates operation type/stage/association fields; test count is now 225 checks (see §14).
+- Not wired yet: real `ModelLease` (only a gate callback exists), Android JNI/SAF file-store adapter and on-device C++ tests, legacy model migration, Inspector/format detection, Resolver, model-management UI. Phase 3 core completion is not a complete user-facing model management flow.
+- Version unified to **0.6.6** (Android versionCode 18); no tag or formal packaging yet.
+
 ## v0.6.5.3 update (2026-12-26)
 
 **Fixes for the v0.6.5.2 review: Windows tag job model restoration and final portable package verification; strict Android versionCode mapping.**

@@ -1,11 +1,12 @@
 {
-  "description": "EchoLRC Android versionCode 与语义版本的唯一映射（v0.6.5.3）。check_version_consistency.py 强制当前 kVersion 对应预期 versionCode，并验证映射随版本号单调递增，防止意外回退或复用。升级版本时必须同时增加新条目与递增 Android versionCode。",
+  "description": "EchoLRC Android versionCode 与语义版本的唯一映射（v0.6.6）。check_version_consistency.py 强制当前 kVersion 对应预期 versionCode，并验证映射随版本号单调递增，防止意外回退或复用。升级版本时必须同时增加新条目与递增 Android versionCode。",
   "codes": {
     "0.6.3": 12,
     "0.6.4": 13,
     "0.6.5": 14,
     "0.6.5.1": 15,
     "0.6.5.2": 16,
-    "0.6.5.3": 17
+    "0.6.5.3": 17,
+    "0.6.6": 18
   }
 }

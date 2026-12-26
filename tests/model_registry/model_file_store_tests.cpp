@@ -409,6 +409,293 @@ void testCrashAtImportStagesAndRecovery() {
     std::cout << "[ok] crash import/delete journal recovery (start/staged/committed/quarantined)\n";
 }
 
+void testLifecycleConcurrencyAndTransactionLock() {
+    // 确定性 GC-vs-import：GC 在扫描引用后持锁暂停；import 必须等待，不能插进扫描与隔离之间。
+    {
+        Fixture f("race-gc-import");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto data = sampleData(333 * 1024 + 11, 23);
+        const std::string sha = shaOf(data);
+        const fs::path src = f.root / "race-gc.bin"; writeBytes(src, data);
+        const auto desc = makeDescriptor("race-gc-model", sha, data.size());
+        // 第二个 Store/Service 指向同一 root：锁按 canonical root 在实例间共享。
+        LocalModelFileStore store2(f.store->modelsRoot());
+        ModelFileService service2(*f.repo, store2);
+        std::atomic<bool> gcEntered{false}, allowGc{false}, importDone{false};
+        bool gcOk = false, importOk = false; std::string importError;
+        ModelFileStoreFaults gcFaults;
+        gcFaults.checkpoint = [&](const std::string &s) {
+            if (s == "gc:after-reference-scan") {
+                gcEntered.store(true);
+                while (!allowGc.load()) std::this_thread::yield();
+            }
+        };
+        std::thread gcThread([&]() { gcOk = service2.collectGarbage(gcFaults).ok; });
+        for (int i = 0; i < 20000 && !gcEntered.load(); ++i) std::this_thread::yield();
+        CHECK(gcEntered.load());
+        std::thread importThread([&]() {
+            auto r = f.service->importFile(u8(src), desc, "inst-race-gc");
+            importOk = r.ok; if (!r.ok) importError = r.error.message; importDone.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK(!importDone.load());  // 没有共享锁时 import 会在 GC 暂停期间完成
+        allowGc.store(true);
+        gcThread.join(); importThread.join();
+        CHECK(gcOk); CHECK(importOk);
+        if (!importOk) std::cerr << "[race-gc] import error: " << importError << "\n";
+        auto inst = f.repo->getInstance("inst-race-gc");
+        CHECK(inst.ok && inst.value && inst.value->integrity == ModelIntegrityStatus::Ready);
+        CHECK(f.store->objectExists(sha, data.size()).ok && f.store->objectExists(sha, data.size()).value);
+        CHECK(f.store->listObjectShas().ok && f.store->listObjectShas().value.size() == 1);
+    }
+    // 确定性 delete-vs-import：delete 在 journal start 后持锁暂停；同 SHA 的 import 不得复用即将被隔离的对象。
+    {
+        Fixture f("race-delete-import");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto data = sampleData(344 * 1024 + 13, 29);
+        const std::string sha = shaOf(data);
+        const fs::path src = f.root / "race-delete.bin"; writeBytes(src, data);
+        const auto oldDesc = makeDescriptor("race-old", sha, data.size());
+        CHECK(f.service->importFile(u8(src), oldDesc, "inst-race-old").ok);
+        std::atomic<bool> deletePaused{false}, allowDelete{false}, importDone{false};
+        bool deleteOk = false, importOk = false;
+        ModelFileStoreFaults deleteFaults;
+        deleteFaults.checkpoint = [&](const std::string &s) {
+            if (s == "delete:after-start") {
+                deletePaused.store(true);
+                while (!allowDelete.load()) std::this_thread::yield();
+            }
+        };
+        std::thread deleteThread([&]() { deleteOk = f.service->deleteInstance("inst-race-old", deleteFaults).ok; });
+        for (int i = 0; i < 20000 && !deletePaused.load(); ++i) std::this_thread::yield();
+        CHECK(deletePaused.load());
+        const auto newDesc = makeDescriptor("race-new", sha, data.size());
+        std::thread importThread([&]() {
+            importOk = f.service->importFile(u8(src), newDesc, "inst-race-new").ok;
+            importDone.store(true);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK(!importDone.load());
+        allowDelete.store(true);
+        deleteThread.join(); importThread.join();
+        CHECK(deleteOk); CHECK(importOk);
+        CHECK(!f.repo->getInstance("inst-race-old").value.has_value());
+        auto inst = f.repo->getInstance("inst-race-new");
+        CHECK(inst.ok && inst.value && inst.value->integrity == ModelIntegrityStatus::Ready);
+        CHECK(f.store->objectExists(sha, data.size()).ok && f.store->objectExists(sha, data.size()).value);
+        CHECK(f.store->listObjectShas().ok && f.store->listObjectShas().value.size() == 1);
+        CHECK(f.store->listQuarantineRelative().ok && f.store->listQuarantineRelative().value.size() == 1);
+        CHECK(f.service->collectGarbage().ok);
+        CHECK(f.store->listQuarantineRelative().value.empty());
+    }
+    // 两个 GC 与两个 import 并发（同 root 共享锁）必须全部成功且不损坏对象。
+    {
+        Fixture f("race-gc-gc");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        LocalModelFileStore store2(f.store->modelsRoot());
+        ModelFileService service2(*f.repo, store2);
+        auto data1 = sampleData(200 * 1024 + 3, 31); auto data2 = sampleData(240 * 1024 + 5, 37);
+        auto src1 = f.root / "a.bin"; auto src2 = f.root / "b.bin"; writeBytes(src1, data1); writeBytes(src2, data2);
+        bool g1 = false, g2 = false, i1 = false, i2 = false;
+        std::thread tg1([&]() { g1 = f.service->collectGarbage().ok; });
+        std::thread tg2([&]() { g2 = service2.collectGarbage().ok; });
+        std::thread ti1([&]() { i1 = f.service->importFile(u8(src1), makeDescriptor("race-gc-gc-a", shaOf(data1), data1.size()), "inst-gg-a").ok; });
+        std::thread ti2([&]() { i2 = f.service->importFile(u8(src2), makeDescriptor("race-gc-gc-b", shaOf(data2), data2.size()), "inst-gg-b").ok; });
+        tg1.join(); tg2.join(); ti1.join(); ti2.join();
+        CHECK(g1 && g2 && i1 && i2);
+        CHECK(f.repo->getInstance("inst-gg-a").ok && f.repo->getInstance("inst-gg-a").value.has_value());
+        CHECK(f.repo->getInstance("inst-gg-b").ok && f.repo->getInstance("inst-gg-b").value.has_value());
+        CHECK(f.store->objectExists(shaOf(data1), data1.size()).ok && f.store->objectExists(shaOf(data1), data1.size()).value);
+        CHECK(f.store->objectExists(shaOf(data2), data2.size()).ok && f.store->objectExists(shaOf(data2), data2.size()).value);
+    }
+    std::cout << "[ok] deterministic GC/import + delete/import lifecycle races, shared lock across Store instances, GC/GC + import/import\n";
+}
+
+ModelInstance makeReadyInstance(const ModelDescriptor &d, const std::string &instanceId) {
+    ModelInstance inst;
+    inst.instanceId = instanceId;
+    inst.modelId = d.id;
+    inst.localPath = "objects/sha256/" + d.sha256.substr(0, 2) + "/" + d.sha256;
+    inst.actualSizeBytes = d.sizeBytes;
+    inst.actualSha256 = d.sha256;
+    inst.integrity = ModelIntegrityStatus::Ready;
+    inst.enabled = true;
+    inst.origin = ModelOrigin::Imported;
+    inst.importedAt = 1000;
+    inst.lastVerifiedAt = 1000;
+    return inst;
+}
+
+void testRepositoryOperationInvariants() {
+    Fixture f("repo-invariants");
+    CHECK(f.openFresh()); if (!f.repo) return;
+    const std::string sha = std::string(64, 'a');
+    const ModelDescriptor desc = makeDescriptor("atomic-model", sha, 4096);
+    const ModelInstance inst = makeReadyInstance(desc, "atomic-new");
+    auto putOp = [&](const std::string &type, const std::string &stage, const std::string &instanceId, const std::string &modelId, const std::string &objectSha) {
+        ModelOperation op;
+        op.opType = type; op.stage = stage; op.instanceId = instanceId; op.modelId = modelId;
+        op.objectSha256 = objectSha; op.payloadJson = "{}";
+        return f.repo->insertOperation(op);
+    };
+    auto o1 = putOp("IMPORT", "FILE_COMMITTED", "atomic-new", "atomic-model", sha);
+    CHECK(o1.ok);
+    auto rWrongId = f.repo->commitImportOperation(desc, inst, o1.value + 9999);
+    CHECK(!rWrongId.ok && rWrongId.error.code == ModelErrorCode::NotFound);
+    auto oType = putOp("DELETE", "FILE_COMMITTED", "atomic-new", "atomic-model", sha); CHECK(oType.ok);
+    auto rType = f.repo->commitImportOperation(desc, inst, oType.value);
+    CHECK(!rType.ok && rType.error.code == ModelErrorCode::InvalidState);
+    auto oStage = putOp("IMPORT", "IMPORT_STARTED", "atomic-new", "atomic-model", sha); CHECK(oStage.ok);
+    auto rStage = f.repo->commitImportOperation(desc, inst, oStage.value);
+    CHECK(!rStage.ok && rStage.error.code == ModelErrorCode::InvalidState);
+    auto oInst = putOp("IMPORT", "FILE_COMMITTED", "wrong-instance", "atomic-model", sha); CHECK(oInst.ok);
+    auto rInst = f.repo->commitImportOperation(desc, inst, oInst.value);
+    CHECK(!rInst.ok && rInst.error.code == ModelErrorCode::InvalidMetadata);
+    auto oModel = putOp("IMPORT", "FILE_COMMITTED", "atomic-new", "wrong-model", sha); CHECK(oModel.ok);
+    auto rModel = f.repo->commitImportOperation(desc, inst, oModel.value);
+    CHECK(!rModel.ok && rModel.error.code == ModelErrorCode::InvalidMetadata);
+    auto oSha = putOp("IMPORT", "FILE_COMMITTED", "atomic-new", "atomic-model", std::string(64, 'b')); CHECK(oSha.ok);
+    auto rSha = f.repo->commitImportOperation(desc, inst, oSha.value);
+    CHECK(!rSha.ok && rSha.error.code == ModelErrorCode::InvalidMetadata);
+    auto oGood = putOp("IMPORT", "FILE_COMMITTED", "atomic-new", "atomic-model", sha); CHECK(oGood.ok);
+    auto instWrongModel = inst; instWrongModel.modelId = "other-model";
+    auto rInstModel = f.repo->commitImportOperation(desc, instWrongModel, oGood.value);
+    CHECK(!rInstModel.ok && rInstModel.error.code == ModelErrorCode::InvalidMetadata);
+    // 被拒绝的调用不写 descriptor/instance，不改变 op stage。
+    CHECK(!f.repo->getDescriptor("atomic-model").ok || !f.repo->getDescriptor("atomic-model").value.has_value());
+    CHECK(!f.repo->getInstance("atomic-new").ok || !f.repo->getInstance("atomic-new").value.has_value());
+    auto still = f.repo->getOperation(oGood.value); CHECK(still.ok && still.value && still.value->stage == "FILE_COMMITTED");
+    CHECK(f.repo->commitImportOperation(desc, inst, oGood.value).ok);
+    auto afterImport = f.repo->getOperation(oGood.value); CHECK(afterImport.ok && afterImport.value && afterImport.value->stage == "DB_COMMITTED");
+    CHECK(f.repo->getInstance("atomic-new").ok && f.repo->getInstance("atomic-new").value.has_value());
+
+    auto rMissing = f.repo->finishDeleteOperation(oGood.value + 9999, "atomic-new");
+    CHECK(!rMissing.ok && rMissing.error.code == ModelErrorCode::NotFound);
+    auto dType = putOp("IMPORT", "DELETE_STARTED", "atomic-new", "atomic-model", sha); CHECK(dType.ok);
+    auto rDType = f.repo->finishDeleteOperation(dType.value, "atomic-new");
+    CHECK(!rDType.ok && rDType.error.code == ModelErrorCode::InvalidState);
+    CHECK(f.repo->getInstance("atomic-new").value.has_value());
+    auto dStage = putOp("DELETE", "IMPORT_STARTED", "atomic-new", "atomic-model", sha); CHECK(dStage.ok);
+    auto rDStage = f.repo->finishDeleteOperation(dStage.value, "atomic-new");
+    CHECK(!rDStage.ok && rDStage.error.code == ModelErrorCode::InvalidState);
+    CHECK(f.repo->getInstance("atomic-new").value.has_value());
+    auto dInst = putOp("DELETE", "DELETE_STARTED", "other-instance", "atomic-model", sha); CHECK(dInst.ok);
+    auto rDInst = f.repo->finishDeleteOperation(dInst.value, "atomic-new");
+    CHECK(!rDInst.ok && rDInst.error.code == ModelErrorCode::InvalidMetadata);
+    CHECK(f.repo->getInstance("atomic-new").value.has_value());
+    auto dSha = putOp("DELETE", "DELETE_STARTED", "atomic-new", "atomic-model", std::string(64, 'c')); CHECK(dSha.ok);
+    auto rDSha = f.repo->finishDeleteOperation(dSha.value, "atomic-new");
+    CHECK(!rDSha.ok && rDSha.error.code == ModelErrorCode::InvalidMetadata);
+    CHECK(f.repo->getInstance("atomic-new").value.has_value());
+    auto dModel = putOp("DELETE", "DELETE_STARTED", "atomic-new", "wrong-model", sha); CHECK(dModel.ok);
+    auto rDModel = f.repo->finishDeleteOperation(dModel.value, "atomic-new");
+    CHECK(!rDModel.ok && rDModel.error.code == ModelErrorCode::InvalidMetadata);
+    CHECK(f.repo->getInstance("atomic-new").value.has_value());
+    auto dQPath = putOp("DELETE", "FILE_QUARANTINED", "atomic-new", "atomic-model", sha);
+    CHECK(dQPath.ok);
+    {
+        auto opResult = f.repo->getOperation(dQPath.value);
+        CHECK(opResult.ok && opResult.value.has_value());
+        if (opResult.ok && opResult.value) {
+            auto op = *opResult.value; op.quarantinePath = "quarantine/../escape.bin"; op.updatedAt = 2000;
+            CHECK(f.repo->updateOperation(op).ok);
+        }
+    }
+    auto rDQPath = f.repo->finishDeleteOperation(dQPath.value, "atomic-new");
+    CHECK(!rDQPath.ok && rDQPath.error.code == ModelErrorCode::InvalidMetadata);
+    CHECK(f.repo->getInstance("atomic-new").value.has_value());
+    auto dGood = putOp("DELETE", "DELETE_STARTED", "atomic-new", "atomic-model", sha); CHECK(dGood.ok);
+    CHECK(f.repo->finishDeleteOperation(dGood.value, "atomic-new").ok);
+    auto afterDelete = f.repo->getOperation(dGood.value); CHECK(afterDelete.ok && afterDelete.value && afterDelete.value->stage == "DB_DELETED");
+    CHECK(!f.repo->getInstance("atomic-new").value.has_value());
+    std::cout << "[ok] repository atomic operation identity invariants (wrong opId/type/stage/instance/model/objectSha/quarantinePath)\n";
+}
+
+bool createDirSymlinkOrSkip(const fs::path &target, const fs::path &link, const char *what) {
+    std::error_code ec;
+    fs::create_directory_symlink(target, link, ec);
+    if (ec) { std::cout << "[skip] " << what << ": symlink creation not permitted (" << ec.message() << ")\n"; return false; }
+    return true;
+}
+
+bool createFileSymlinkOrSkip(const fs::path &target, const fs::path &link, const char *what) {
+    std::error_code ec;
+    fs::create_symlink(target, link, ec);
+    if (ec) { std::cout << "[skip] " << what << ": symlink creation not permitted (" << ec.message() << ")\n"; return false; }
+    return true;
+}
+
+void testSymlinkAndDirectorySafety() {
+    // 1) 恶意 staging 目录 symlink：import 必须失败，不能向外部目标写任何文件。
+    {
+        Fixture f("symlink-staging-dir");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto data = sampleData(64 * 1024 + 1, 41); const auto src = f.root / "s.bin"; writeBytes(src, data);
+        const auto outside = f.root / "outside-staging"; std::error_code ec; fs::create_directories(outside, ec);
+        if (createDirSymlinkOrSkip(outside, f.root / "models" / "staging", "staging dir symlink")) {
+            auto r = f.service->importFile(u8(src), makeDescriptor("sym-staging", shaOf(data), data.size()), "inst-sym-staging");
+            CHECK(!r.ok);
+            CHECK(fs::is_empty(outside));
+            CHECK(!f.repo->getInstance("inst-sym-staging").value.has_value());
+            CHECK(f.store->listObjectShas().value.empty());
+        }
+    }
+    // 2) 恶意 staging 目标 symlink：不得跟随/截断外部 victim；import 自己创建文件并成功。
+    {
+        Fixture f("symlink-staging-target");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto data = sampleData(64 * 1024 + 2, 43); const auto src = f.root / "s.bin"; writeBytes(src, data);
+        const auto victim = f.root / "victim.txt"; const std::string sentinel = "EXTERNAL-VICTIM-MUST-NOT-BE-TOUCHED";
+        writeBytes(victim, std::vector<unsigned char>(sentinel.begin(), sentinel.end()));
+        std::error_code ec; fs::create_directories(f.root / "models" / "staging", ec);
+        const auto targetLink = f.root / "models" / "staging" / "import-1.part";
+        if (createFileSymlinkOrSkip(victim, targetLink, "staging target symlink")) {
+            auto r = f.service->importFile(u8(src), makeDescriptor("sym-target", shaOf(data), data.size()), "inst-sym-target");
+            CHECK(r.ok);
+            CHECK(readBytes(victim) == std::vector<unsigned char>(sentinel.begin(), sentinel.end()));
+            CHECK(!fs::is_symlink(targetLink));
+            CHECK(!fs::exists(targetLink));
+        }
+    }
+    // 3) 恶意 object 目标 symlink：提交必须拒绝，绝不覆盖外部 victim。
+    {
+        Fixture f("symlink-object-target");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto data = sampleData(64 * 1024 + 3, 47); const auto src = f.root / "s.bin"; writeBytes(src, data);
+        const std::string sha = shaOf(data);
+        const auto victim = f.root / "victim-object.txt"; const std::string sentinel = "EXTERNAL-OBJECT-VICTIM";
+        writeBytes(victim, std::vector<unsigned char>(sentinel.begin(), sentinel.end()));
+        const auto bucket = f.root / "models" / "objects" / "sha256" / sha.substr(0, 2); std::error_code ec; fs::create_directories(bucket, ec);
+        const auto linkPath = bucket / sha;
+        if (createFileSymlinkOrSkip(victim, linkPath, "object target symlink")) {
+            auto r = f.service->importFile(u8(src), makeDescriptor("sym-object", sha, data.size()), "inst-sym-object");
+            CHECK(!r.ok);
+            CHECK(readBytes(victim) == std::vector<unsigned char>(sentinel.begin(), sentinel.end()));
+            CHECK(!f.repo->getInstance("inst-sym-object").value.has_value());
+            CHECK(fs::is_symlink(linkPath));
+            CHECK(f.store->listObjectShas().ok && f.store->listObjectShas().value.empty());
+        }
+    }
+    // 4) 恶意 quarantine 目录 symlink：最后引用删除必须失败，instance/object 原样保留，外部目录为空。
+    {
+        Fixture f("symlink-quarantine-dir");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto data = sampleData(64 * 1024 + 4, 53); const auto src = f.root / "s.bin"; writeBytes(src, data);
+        const std::string sha = shaOf(data);
+        CHECK(f.service->importFile(u8(src), makeDescriptor("sym-quarantine", sha, data.size()), "inst-sym-q").ok);
+        const auto outside = f.root / "outside-quarantine"; std::error_code ec; fs::create_directories(outside, ec);
+        fs::remove_all(f.root / "models" / "quarantine", ec);
+        if (createDirSymlinkOrSkip(outside, f.root / "models" / "quarantine", "quarantine dir symlink")) {
+            auto r = f.service->deleteInstance("inst-sym-q");
+            CHECK(!r.ok);
+            auto inst = f.repo->getInstance("inst-sym-q"); CHECK(inst.ok && inst.value && inst.value->integrity == ModelIntegrityStatus::Ready);
+            CHECK(f.store->objectExists(sha, data.size()).ok && f.store->objectExists(sha, data.size()).value);
+            CHECK(fs::is_empty(outside));
+        }
+    }
+    std::cout << "[ok] symlink/directory safety (staging dir, staging target, object target, quarantine dir)\n";
+}
+
 }  // namespace
 
 int main() {
@@ -417,6 +704,9 @@ int main() {
     testHashSizeErrorsAndConcurrentImport();
     testOrphanGcLeaseGateAndPathSafety();
     testCrashAtImportStagesAndRecovery();
+    testLifecycleConcurrencyAndTransactionLock();
+    testRepositoryOperationInvariants();
+    testSymlinkAndDirectorySafety();
     if (gFailures == 0) {
         std::cout << "ModelFileStore Phase 3 tests passed (" << gChecks << " checks)\n";
         return 0;

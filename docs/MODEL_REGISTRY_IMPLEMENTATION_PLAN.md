@@ -1,6 +1,6 @@
 ﻿# EchoLRC v0.6.6 Phase 1 — ModelRegistry 分阶段开发任务与测试计划
 
-> 状态：**Phase 1 已审查；Phase 2 已冻结；Phase 3（ModelFileStore / ObjectStore / SHA-256 / journal recovery / GC）已实现；Phase 4+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.5.3`（按审查要求本阶段不升版本、不打包）。
+> 状态：**Phase 1 已审查；Phase 2 已冻结；Phase 3（ModelFileStore / ObjectStore / SHA-256 / journal recovery / GC）已实现并完成 fix1 安全修订；Phase 4+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.6`（Android versionCode 18，尚未打 tag）（按审查要求本阶段不升版本、不打包）。
 > 依据《0.6.6详细开发方案》十二/十三/十五/十六节。配套：`MODEL_REGISTRY_ARCHITECTURE.md`、`MODEL_REGISTRY_DATABASE.md`、`MODEL_REGISTRY_MIGRATION.md`。
 
 ## 1. Phase 1 交付物对照（10/10）
@@ -282,14 +282,14 @@ Android: JVM Transaction tests（保留）+ JNI build
 - `SqliteModelRepository::open()`、`integrityCheck()`、`restoreFromBackup()` 都要求完整指纹一致；新增 `schemaFingerprint()`。当前 v1 指纹 `fnv1a64:4e779c9cdb75a1aa:len:10186`。
 - 新增篡改 Schema 测试：六表/同名列/同名 trigger 但 ①删 model_instances→model_descriptors 外键 ②删 integrity READY CHECK ③把 trigger 弱化为 BEFORE UPDATE OF stage ④删显式索引；逐项 `open()` 拒绝、restore 拒绝（fingerprint mismatch）、live 原库 marker/数据不变。
 - 新增 `RestoreFaults.failDuringRollback=true` 测试：错误包含 `rollback FAILED` 与 `safety snapshot retained at`；保留的 `.pre-restore-*.bak` 快照 integrity_check==ok，且含替换前原库 marker（可恢复原库）；live 未被错误地声称为已恢复。
-- 测试总数 **256 checks**；MinGW/Windows MSVC/Android NDK 构建与 CI 待提交后核验；版本仍 0.6.5.3，Phase 3 仍未开始。
+- 测试总数 **256 checks**；Phase 3 尚未开始（该记录为当时状态）。
 
 ## 12. Phase 2 修复3（完整 Snapshot 比较）
 
 - `verify` 修正：新增公开 `sqliteRegistrySchemaSnapshot()/currentModelRegistrySchemaSnapshot()`；`validateSqliteRegistrySchema()` 直接比较完整 canonical snapshot 字符串逐字节（不再只比较 FNV-1a 64 诊断指纹）；不一致返回 `schema fingerprint mismatch (full snapshot differs): expected <fp>, actual <fp>`。`sqliteRegistrySchemaFingerprint()` 仍保留为日志/UI 诊断 ID。
 - 测试：clean v1 snapshot == currentModelRegistrySchemaSnapshot()；四类篡改 variant 先直接断言 snapshot != expected（Snapshot 不一致测试），再断言 open()/restoreFromBackup() 拒绝且 live 不变。
 - 文档同步：DATABASE 旧“六表必需列+trigger 存在性检查”恢复流程句子改为完整 canonical snapshot 校验；测试总数 256 checks。
-- 版本仍 0.6.5.3，Phase 3 未开始。
+- 当时版本 0.6.5.3，Phase 3 未开始。
 
 ## 13. Phase 3 实现记录（ModelFileStore / ObjectStore / SHA-256 / Recovery / GC）
 
@@ -325,4 +325,40 @@ Android: JVM Transaction tests（保留）+ JNI build
 
 - MinGW/Vulkan+Qwen：`echolrc-model-file-store-tests` 147 checks passed；`ctest` 4/4 passed（echolrc_unit / echolrc_model_registry / echolrc_model_file_store / echolrc_cli_smoke）。
 - MSVC、Android NDK、GitHub Actions：见提交 CI。
-- 版本仍 0.6.5.3；未重写 ASR/Resolver/UI/旧扫描调用链。
+- 当时版本 0.6.5.3；未重写 ASR/Resolver/UI/旧扫描调用链。
+
+## 14. Phase 3 修复1（安全加固 / 并发生命周期 / Repository 不变量 / 0.6.6 版本）
+
+**运行时版本**：本提交把 kVersion / CMake / app.rc + 重新生成的 app.res / NSIS / Android versionName / android echolrcVersion / Linux 打包脚本统一升到 **0.6.6**，Android versionCode **18**（`scripts/version_codes.json` 增加 `0.6.6→18`）；`check_version_consistency.py` 通过。**尚未打 tag、未制作正式安装包、未做 Release**；`docs/RELEASE_NOTES.md` 明确标注为开发版本。
+
+**P0：统一 ObjectStore 生命周期事务锁（`beginExclusiveTransaction`）**
+
+- `LocalModelFileStore` 按 canonical models root 共享同一个进程内 `recursive_mutex`（跨多个 Store/Service 实例）；同时持有跨进程文件锁 `models/.locks/store.lock`：Windows `CreateFileW` 独占 share mode 0；POSIX `flock(LOCK_EX)`。获取失败/超时返回错误，RAII 释放。
+- `ModelFileService` 的 `importFile` / `deleteInstance` / `recoverPendingOperations` / `collectGarbage` / `reconcileInstances` / `verifyObject` 在所有 DB 读取、文件 move、journal 更新之前统一获取该锁，整个生命周期操作整体串行。因此 GC 扫描引用后，import 不可能插入复用对象；delete/quarantine 与 import 也不会交错。
+- 测试：两个独立 Store/Service 指向同一 root；`gc:after-reference-scan` 暂停 GC → import 线程必须等待（否则旧实现会完成 → GC 隔离其对象）；`delete:after-start` 暂停 delete → 同 SHA import 必须等待（否则旧实现复用随后被隔离的对象）；以及两 GC + 两 import 并发全部成功。
+
+**P0：符号链接 / TOCTOU 防护**
+
+- POSIX（Linux/Android）：新增 `PosixSecureStore`。模型根 fd 起步，`staging`/`objects`/`sha256`/`<ab>`/`quarantine` 逐级 `openat(..., O_DIRECTORY|O_NOFOLLOW)`，不存在用 `mkdirat` 创建；目标文件 `openat(..., O_NOFOLLOW)` 读取、`openat(..., O_CREAT|O_EXCL|O_NOFOLLOW)` 独占创建；对象发布/隔离/恢复用 `linkat`+`unlinkat` 的 no-replace 语义（绝不覆盖/跟随已有 symlink）。源文件直接 `open(O_RDONLY|O_NOFOLLOW)` + `fstat` 校验 regular；不再先 `symlink_status` 再按 path 打开。`unlinkat` 清除 staging 旧名字时只删名字本身（symlink 不跟随）。
+- Windows：`ensureWindowsSafeDirChain` 逐级创建/验证 `staging`、`objects/sha256/<ab>`、`quarantine`，任何组件为 `FILE_ATTRIBUTE_REPARSE_POINT` 或非目录即拒绝；源文件拒绝 reparse point；staging 先删除同名旧条目（只删链接）再用 `_wopen(O_CREAT|O_EXCL)` 独占创建 + `_commit`；对象发布继续 `MoveFileExW` no-replace；对象/目标经 `symlink_status` 拒绝 symlink。Windows 无 openat 等价物，为平台最佳努力（目录 reparse 校验 + 独占创建/不覆盖）。
+- 测试：恶意 `staging` 目录 symlink、恶意 staging 目标文件 symlink（不得截断外部 victim）、恶意 object 目标文件 symlink（不得覆盖）、恶意 quarantine 目录 symlink（删除失败、实例/对象保留）。本机 Windows 因无 symlink 权限跳过创建（输出 `[skip]`）；Linux CI 实际创建并执行。
+
+**P1：目录 fsync 错误处理**
+
+- POSIX `syncDir`：`fsync(dirfd)==0` 成功；仅 `EINVAL` / `ENOTSUP` / `EOPNOTSUPP` 按“文件系统不支持目录 fsync”的明确降级策略忽略；`EACCES` / `ENOENT` / `EIO` / `EBADF` 等真实错误返回 `FileOperationFailed`，调用方不发布成功结果（staging fsync 失败会 unlink、commit/quarantine 失败会向上传播，由 journal/recovery 处理）。
+- Windows：目录 fsync 无 POSIX 等价物；明确依赖 `_commit` 文件 flush + `MoveFileExW` no-replace 发布，`syncDirectory` 不做假装成功的 POSIX 语义；文件 `_commit` 失败返回错误。
+
+**P1：Repository 原子提交入口操作不变量**
+
+- `commitImportOperation` 在任何写入之前校验：`opId` 存在、`opType=="IMPORT"`、`stage=="FILE_COMMITTED"`、`op.instanceId==instance.instanceId`、`op.modelId==descriptor.id`、`instance.modelId==descriptor.id`、`op.objectSha256==instance.actualSha256`（大小写不敏感）。失败返回 `NotFound` / `InvalidState` / `InvalidMetadata` 并 ROLLBACK，不写 descriptor/instance、不改 operation stage。
+- `finishDeleteOperation` 校验：`opId` 存在、`opType=="DELETE"`、`stage ∈ {DELETE_STARTED, FILE_QUARANTINED}`、`op.instanceId==目标`、`op.objectSha256` 合法且存在目标实例时与实例 actualSha/modelId 一致、`FILE_QUARANTINED` 必须有 `quarantine/` 下且不含 `..` 的路径。全部在 `eraseInstance` 之前。
+- 测试 `testRepositoryOperationInvariants`：错误 opId、错误 opType、错误 stage、错误 instanceId、错误 modelId、错误 objectSha、instance.modelId 不匹配、错误 quarantinePath（目录穿越）逐项拒绝；验证被拒绝调用不产生 DB 写，随后正确 op 可成功。测试总数 147 → **225 checks**。
+
+**验证**
+
+- MinGW/Vulkan+Qwen：`echolrc-model-file-store-tests` 225 checks passed（Windows symlink 4 项 skip）；CTest 4/4；CLI/GUI 构建成功且版本 0.6.6。
+- MSVC：构建成功；225 checks passed（Windows symlink skip）；Registry 测试通过。
+- Android NDK r27 arm64-v8a：新增 POSIX 安全分支/锁/Repository 校验编译成功，`libasrcore.so` 45,739,672 bytes。
+- `check_version_consistency.py`：kVersion=0.6.6、CMake=0.6.6、app.rc=0,6,6,0、NSIS=0.6.6.0、Android 0.6.6/versionCode 18；RESULT OK。
+- 提交后 GitHub Actions Linux/Windows/Android：见 CI 记录（Linux 实际运行 POSIX openat/symlink 测试）。
+- 未做：真实 ModelLease（仅 leaseProbe 门禁）、Android JNI/SAF 新文件存储 adapter/真机 C++ 测试、旧模型库批量迁移、Inspector/格式识别、Resolver、模型管理 UI 接入；未打 tag/未做正式安装包。

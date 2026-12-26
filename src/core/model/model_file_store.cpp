@@ -1,4 +1,4 @@
-﻿// EchoLRC v0.6.6 Phase 3 — 本地 ModelFileStore / ObjectStore 实现。
+// EchoLRC v0.6.6 Phase 3 — 本地 ModelFileStore / ObjectStore 实现。
 #include "echolrc/model/model_file_store.h"
 
 #include "echolrc/model/sha256.h"
@@ -6,9 +6,16 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <system_error>
 
 #ifdef _WIN32
@@ -17,9 +24,12 @@
 #endif
 #include <fcntl.h>
 #include <io.h>
+#include <sys/stat.h>
 #include <windows.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -122,6 +132,38 @@ Result<void> hashAndSizeFile(const fs::path &path, const std::string &what, std:
     return Result<void>::success();
 }
 
+#ifdef _WIN32
+// v0.6.6 Phase 3 fix1：Windows 目录组件 reparse point / symlink 检查。
+// Windows 没有 openat；先逐级验证/创建目录组件（拒绝 FILE_ATTRIBUTE_REPARSE_POINT），
+// 目标文件用 CREATE_NEW / _O_EXCL 独占创建、no-replace MoveFileEx 发布，绝不覆盖已有/symlink 目标。
+bool windowsIsReparsePoint(const fs::path &path) {
+    const DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+}
+
+Result<void> ensureWindowsSafeDirChain(const fs::path &root, const std::vector<std::wstring> &components) {
+    fs::path current = root;
+    for (const std::wstring &component : components) {
+        current /= component;
+        DWORD attr = GetFileAttributesW(current.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) {
+            if (!CreateDirectoryW(current.c_str(), nullptr)) {
+                const DWORD err = GetLastError();
+                if (err != ERROR_ALREADY_EXISTS) {
+                    return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot create safe Windows directory " + current.u8string() + " (winerror " + std::to_string(err) + ")");
+                }
+            }
+            attr = GetFileAttributesW(current.c_str());
+        }
+        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+            return Result<void>::failure(ModelErrorCode::FileOperationFailed,
+                                         "unsafe Windows directory component (reparse point/symlink or not directory): " + current.u8string());
+        }
+    }
+    return Result<void>::success();
+}
+#endif
+
 bool pathIsRegularNonSymlink(const fs::path &path, uint64_t *sizeOut = nullptr) {
     std::error_code ec;
     const fs::file_status st = fs::symlink_status(path, ec);
@@ -131,6 +173,492 @@ bool pathIsRegularNonSymlink(const fs::path &path, uint64_t *sizeOut = nullptr) 
 }
 
 }  // namespace
+
+namespace {
+
+std::mutex &storeLockRegistryMutex() {
+    static std::mutex m;
+    return m;
+}
+std::map<std::string, std::weak_ptr<std::recursive_mutex>> &storeLockRegistry() {
+    static std::map<std::string, std::weak_ptr<std::recursive_mutex>> registry;
+    return registry;
+}
+
+std::string storeLockKey(const fs::path &root) {
+    std::error_code ec;
+    fs::path canonical = fs::weakly_canonical(fs::absolute(root, ec), ec);
+    std::string key = (ec ? (fs::absolute(root, ec) / "..").lexically_normal() : canonical).generic_u8string();
+#ifdef _WIN32
+    for (char &c : key) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+#endif
+    return key;
+}
+
+class LocalStoreTransaction final : public IModelFileStoreTransaction {
+public:
+    LocalStoreTransaction(std::shared_ptr<std::recursive_mutex> m, fs::path lockPath)
+        : mutex_(std::move(m)), lock_(std::make_unique<std::unique_lock<std::recursive_mutex>>(*mutex_)), path_(std::move(lockPath)) {
+#ifdef _WIN32
+        constexpr int kMaxAttempts = 3000;
+        for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+            handle_ = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (handle_ != INVALID_HANDLE_VALUE) break;
+            const DWORD err = GetLastError();
+            if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (handle_ != INVALID_HANDLE_VALUE) error_.clear();
+        else error_ = "cannot acquire cross-process store lock " + path_.u8string() + " (winerror " + std::to_string(GetLastError()) + ")";
+#else
+        fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (fd_ < 0) {
+            error_ = "cannot open cross-process store lock " + path_.u8string() + ": " + std::strerror(errno);
+        } else {
+            constexpr int kMaxAttempts = 3000;
+            bool locked = false;
+            for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+                if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) { locked = true; break; }
+                if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            if (!locked) error_ = "cannot acquire cross-process store lock " + path_.u8string() + ": " + std::strerror(errno);
+        }
+#endif
+    }
+    ~LocalStoreTransaction() override {
+#ifdef _WIN32
+        if (handle_ != INVALID_HANDLE_VALUE) { CloseHandle(handle_); handle_ = INVALID_HANDLE_VALUE; }
+#else
+        if (fd_ >= 0) { ::flock(fd_, LOCK_UN); ::close(fd_); fd_ = -1; }
+#endif
+        if (lock_) lock_->unlock();
+    }
+    bool ok() const { return error_.empty(); }
+    const std::string &error() const { return error_; }
+
+private:
+    std::shared_ptr<std::recursive_mutex> mutex_;
+    std::unique_ptr<std::unique_lock<std::recursive_mutex>> lock_;
+    fs::path path_;
+    std::string error_;
+#ifdef _WIN32
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+#else
+    int fd_ = -1;
+#endif
+};
+
+}  // namespace
+
+Result<std::unique_ptr<IModelFileStoreTransaction>> LocalModelFileStore::beginExclusiveTransaction() {
+    const fs::path root = fs::u8path(modelsRoot_);
+    std::error_code ec;
+    fs::create_directories(root / ".locks", ec);
+    if (ec) return Result<std::unique_ptr<IModelFileStoreTransaction>>::failure(ModelErrorCode::FileOperationFailed, "cannot create models root lock directory: " + ec.message());
+    const std::string key = storeLockKey(root);
+    std::shared_ptr<std::recursive_mutex> rootMutex;
+    {
+        std::lock_guard<std::mutex> guard(storeLockRegistryMutex());
+        auto &slot = storeLockRegistry()[key];
+        rootMutex = slot.lock();
+        if (!rootMutex) { rootMutex = std::make_shared<std::recursive_mutex>(); slot = rootMutex; }
+    }
+    auto tx = std::make_unique<LocalStoreTransaction>(rootMutex, root / ".locks" / "store.lock");
+    if (!tx->ok()) return Result<std::unique_ptr<IModelFileStoreTransaction>>::failure(ModelErrorCode::DatabaseError, tx->error());
+    return Result<std::unique_ptr<IModelFileStoreTransaction>>::success(std::move(tx));
+}
+
+#ifndef _WIN32
+// v0.6.6 Phase 3 fix1：POSIX 安全文件系统原语。
+// 所有 staging/objects/quarantine 路径通过根目录 fd + openat(..., O_NOFOLLOW|O_DIRECTORY) 逐级打开；
+// 文件用 openat(O_NOFOLLOW) / O_CREAT|O_EXCL 创建，对象发布用 linkat+unlinkat 的 no-replace 语义，
+// 从根源上避免“先 symlink_status 再 path 打开”的 TOCTOU 与目录/目标符号链接跟随。
+namespace {
+
+struct PosixFd {
+    int fd = -1;
+    PosixFd() = default;
+    explicit PosixFd(int f) : fd(f) {}
+    ~PosixFd() { if (fd >= 0) ::close(fd); }
+    PosixFd(const PosixFd &) = delete;
+    PosixFd &operator=(const PosixFd &) = delete;
+    PosixFd(PosixFd &&other) noexcept : fd(other.fd) { other.fd = -1; }
+    PosixFd &operator=(PosixFd &&other) noexcept {
+        if (this != &other) { if (fd >= 0) ::close(fd); fd = other.fd; other.fd = -1; }
+        return *this;
+    }
+    bool ok() const { return fd >= 0; }
+};
+
+class PosixSecureStore {
+public:
+    explicit PosixSecureStore(const std::string &root) : root_(fs::u8path(root)) {}
+
+    Result<StagedModelFile> stageFile(const std::string &operationId, const std::string &sourcePath,
+                                      const ModelFileStoreFaults &faults) {
+        if (!validOperationId(operationId)) return Result<StagedModelFile>::failure(ModelErrorCode::InvalidMetadata, "operationId must be 1..64 chars of [A-Za-z0-9_-]");
+        auto root = openRoot(true);
+        if (!root.ok) return Result<StagedModelFile>::failure(root.error.code, root.error.message);
+        auto staging = childDir(root.value.fd, "staging", true);
+        if (!staging.ok) return Result<StagedModelFile>::failure(staging.error.code, staging.error.message);
+        const std::string name = "import-" + operationId + ".part";
+        // 删除旧 staging 名字（unlinkat 删除的是名字本身，不会跟随 symlink；如果是目录则报错，不递归）。
+        if (::unlinkat(staging.value.fd, name.c_str(), 0) != 0 && errno != ENOENT) {
+            return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed,
+                                                   "cannot clear stale staging entry safely: " + std::string(std::strerror(errno)));
+        }
+        const fs::path source = fs::u8path(sourcePath);
+        PosixFd sourceFd(::open(source.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (!sourceFd.ok()) {
+            return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed,
+                                                   "source must be an existing regular file and not a symlink: " + sourcePath + " (" + std::strerror(errno) + ")");
+        }
+        struct stat sourceStat{};
+        if (::fstat(sourceFd.fd, &sourceStat) != 0 || !S_ISREG(sourceStat.st_mode)) {
+            return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "source is not a regular file: " + sourcePath);
+        }
+        const uint64_t sourceSize = sourceStat.st_size > 0 ? static_cast<uint64_t>(sourceStat.st_size) : 0;
+        if (faults.checkpoint) faults.checkpoint("stage:before-write");
+        // O_EXCL|O_NOFOLLOW：staging 目标已存在（含恶意符号链接）时失败，绝不跟随/截断外部文件。
+        PosixFd targetFd(::openat(staging.value.fd, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600));
+        if (!targetFd.ok()) {
+            return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed,
+                                                   "cannot create exclusive staging file (existing target/symlink rejected): " + std::string(std::strerror(errno)));
+        }
+        Sha256 hasher;
+        std::vector<char> buffer(kIoBlock);
+        uint64_t written = 0;
+        auto failWrite = [&](const std::string &what) {
+            ::unlinkat(staging.value.fd, name.c_str(), 0);
+            return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, what);
+        };
+        for (;;) {
+            const ssize_t got = ::read(sourceFd.fd, buffer.data(), buffer.size());
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                return failWrite("read failed for source model: " + std::string(std::strerror(errno)));
+            }
+            if (got == 0) break;
+            hasher.update(buffer.data(), static_cast<std::size_t>(got));
+            std::size_t offset = 0;
+            while (offset < static_cast<std::size_t>(got)) {
+                const ssize_t put = ::write(targetFd.fd, buffer.data() + offset, static_cast<std::size_t>(got) - offset);
+                if (put < 0) {
+                    if (errno == EINTR) continue;
+                    return failWrite("write failed for staging file: " + std::string(std::strerror(errno)));
+                }
+                offset += static_cast<std::size_t>(put);
+            }
+            written += static_cast<uint64_t>(got);
+        }
+        if (written != sourceSize) return failWrite("copied size differs from source size");
+        if (faults.checkpoint) faults.checkpoint("stage:after-write");
+        if (::fsync(targetFd.fd) != 0) return failWrite("fsync failed for staging file: " + std::string(std::strerror(errno)));
+        auto syncedDir = syncDir(staging.value.fd, "staging");
+        if (!syncedDir.ok) return failWrite(syncedDir.error.message);
+        targetFd = PosixFd();
+        sourceFd = PosixFd();
+        if (faults.checkpoint) faults.checkpoint("stage:after-fsync");
+        StagedModelFile result;
+        result.relativePath = "staging/" + name;
+        result.sha256 = hasher.finalHex();
+        result.sizeBytes = written;
+        return Result<StagedModelFile>::success(std::move(result));
+    }
+
+    Result<void> discardStaged(const StagedModelFile &staged) {
+        const std::string name = stagingName(staged.relativePath);
+        if (name.empty()) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "staged path is not under staging/: " + staged.relativePath);
+        auto root = openRoot(false);
+        if (!root.ok) return Result<void>::failure(root.error.code, root.error.message);
+        bool missing = false;
+        auto staging = childDir(root.value.fd, "staging", false, &missing);
+        if (!staging.ok) return Result<void>::failure(staging.error.code, staging.error.message);
+        if (missing) return Result<void>::success();
+        if (::unlinkat(staging.value.fd, name.c_str(), 0) != 0 && errno != ENOENT) {
+            return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot discard staging entry: " + std::string(std::strerror(errno)));
+        }
+        return syncDir(staging.value.fd, "staging");
+    }
+
+    Result<bool> objectExists(const std::string &sha256, uint64_t sizeBytes) {
+        if (!isValidSha256(sha256)) return Result<bool>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
+        const std::string sha = lowerSha(sha256);
+        bool missing = false;
+        auto bucket = openBucket(sha, false, &missing);
+        if (!bucket.ok) return Result<bool>::failure(bucket.error.code, bucket.error.message);
+        if (missing) return Result<bool>::success(false);
+        PosixFd file(::openat(bucket.value.fd, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (!file.ok()) {
+            if (errno == ENOENT) return Result<bool>::success(false);
+            return Result<bool>::failure(ModelErrorCode::FileOperationFailed, "object is not a safe regular file: " + std::string(std::strerror(errno)));
+        }
+        struct stat st{};
+        if (::fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode)) return Result<bool>::failure(ModelErrorCode::FileOperationFailed, "object is not a regular file");
+        if (static_cast<uint64_t>(st.st_size) != sizeBytes) return Result<bool>::failure(ModelErrorCode::SizeMismatch, "object size mismatch");
+        std::string actualSha; uint64_t actualSize = 0;
+        auto hashed = hashFd(file.fd, &actualSha, &actualSize);
+        if (!hashed.ok) return Result<bool>::failure(hashed.error.code, hashed.error.message);
+        if (actualSha != sha) return Result<bool>::failure(ModelErrorCode::HashMismatch, "object sha256 mismatch for " + sha);
+        return Result<bool>::success(true);
+    }
+
+    Result<void> commitStaged(const StagedModelFile &staged, const ModelFileStoreFaults &faults) {
+        if (!isValidSha256(staged.sha256)) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "invalid staged sha256");
+        const std::string stagingFile = stagingName(staged.relativePath);
+        if (stagingFile.empty()) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "staged path is not under staging/: " + staged.relativePath);
+        const std::string sha = lowerSha(staged.sha256);
+        auto root = openRoot(true);
+        if (!root.ok) return Result<void>::failure(root.error.code, root.error.message);
+        auto staging = childDir(root.value.fd, "staging", false);
+        if (!staging.ok) return Result<void>::failure(staging.error.code, staging.error.message);
+        PosixFd stagedFd(::openat(staging.value.fd, stagingFile.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (!stagedFd.ok()) return Result<void>::failure(ModelErrorCode::FileNotFound, "staged file missing or symlink rejected: " + std::string(std::strerror(errno)));
+        struct stat st{};
+        if (::fstat(stagedFd.fd, &st) != 0 || !S_ISREG(st.st_mode)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "staged entry is not a regular file");
+        if (static_cast<uint64_t>(st.st_size) != staged.sizeBytes) return Result<void>::failure(ModelErrorCode::SizeMismatch, "staged file size mismatch");
+        std::string actualSha; uint64_t actualSize = 0;
+        auto hashed = hashFd(stagedFd.fd, &actualSha, &actualSize);
+        if (!hashed.ok) return Result<void>::failure(hashed.error.code, hashed.error.message);
+        if (actualSha != sha) return Result<void>::failure(ModelErrorCode::HashMismatch, "staged file sha256 mismatch");
+        stagedFd = PosixFd();
+        auto bucket = openBucket(sha, true);
+        if (!bucket.ok) return Result<void>::failure(bucket.error.code, bucket.error.message);
+
+        PosixFd existing(::openat(bucket.value.fd, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (existing.ok()) {
+            auto valid = verifyOpenObject(existing.fd, sha, staged.sizeBytes);
+            if (!valid.ok) return Result<void>::failure(valid.error.code, "existing object is invalid and is not overwritten: " + valid.error.message);
+            if (::unlinkat(staging.value.fd, stagingFile.c_str(), 0) != 0)
+                return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot remove deduplicated staging file: " + std::string(std::strerror(errno)));
+            (void)syncDir(staging.value.fd, "staging");
+            return Result<void>::success();
+        }
+        if (errno != ENOENT) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "object target is unsafe (symlink or permission): " + std::string(std::strerror(errno)));
+        if (faults.checkpoint) faults.checkpoint("commit:before-publish");
+        // linkat 原子创建目标名字且绝不覆盖已有目标；完成后 unlink staging。无 rename 覆盖窗口。
+        if (::linkat(staging.value.fd, stagingFile.c_str(), bucket.value.fd, sha.c_str(), 0) != 0) {
+            if (errno == EEXIST) {
+                PosixFd raced(::openat(bucket.value.fd, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+                if (raced.ok()) {
+                    auto valid = verifyOpenObject(raced.fd, sha, staged.sizeBytes);
+                    if (valid.ok) {
+                        if (::unlinkat(staging.value.fd, stagingFile.c_str(), 0) == 0) return Result<void>::success();
+                    }
+                }
+            }
+            return Result<void>::failure(ModelErrorCode::FileOperationFailed, "atomic no-replace object publish failed: " + std::string(std::strerror(errno)));
+        }
+        if (::unlinkat(staging.value.fd, stagingFile.c_str(), 0) != 0) {
+            return Result<void>::failure(ModelErrorCode::FileOperationFailed, "object linked but staging unlink failed: " + std::string(std::strerror(errno)));
+        }
+        PosixFd objectFd(::openat(bucket.value.fd, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (!objectFd.ok()) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot reopen published object safely: " + std::string(std::strerror(errno)));
+        if (::fsync(objectFd.fd) != 0) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "fsync published object failed: " + std::string(std::strerror(errno)));
+        auto syncBucket = syncDir(bucket.value.fd, "objects/sha256 bucket");
+        if (!syncBucket.ok) return Result<void>::failure(syncBucket.error.code, syncBucket.error.message);
+        auto syncStaging = syncDir(staging.value.fd, "staging");
+        if (!syncStaging.ok) return Result<void>::failure(syncStaging.error.code, syncStaging.error.message);
+        if (faults.checkpoint) faults.checkpoint("commit:after-publish");
+        return Result<void>::success();
+    }
+
+    Result<std::string> quarantineObject(const std::string &sha256, const std::string &operationId,
+                                         const ModelFileStoreFaults &faults) {
+        if (!isValidSha256(sha256)) return Result<std::string>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
+        if (!validOperationId(operationId)) return Result<std::string>::failure(ModelErrorCode::InvalidMetadata, "operationId is invalid for quarantine");
+        const std::string sha = lowerSha(sha256);
+        auto root = openRoot(true);
+        if (!root.ok) return Result<std::string>::failure(root.error.code, root.error.message);
+        auto bucket = openBucket(sha, false);
+        if (!bucket.ok) return Result<std::string>::failure(bucket.error.code, bucket.error.message);
+        PosixFd objectFd(::openat(bucket.value.fd, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (!objectFd.ok()) return Result<std::string>::failure(ModelErrorCode::FileNotFound, "object to quarantine not found or symlink rejected");
+        struct stat st{};
+        if (::fstat(objectFd.fd, &st) != 0 || !S_ISREG(st.st_mode)) return Result<std::string>::failure(ModelErrorCode::FileOperationFailed, "object to quarantine is not a regular file");
+        auto quarantine = childDir(root.value.fd, "quarantine", true);
+        if (!quarantine.ok) return Result<std::string>::failure(quarantine.error.code, quarantine.error.message);
+        const std::string name = operationId + "-" + sha + ".bin";
+        struct stat existing{};
+        if (::fstatat(quarantine.value.fd, name.c_str(), &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+            return Result<std::string>::failure(ModelErrorCode::AlreadyExists, "quarantine target already exists: quarantine/" + name);
+        }
+        if (errno != ENOENT) return Result<std::string>::failure(ModelErrorCode::FileOperationFailed, "cannot inspect quarantine target: " + std::string(std::strerror(errno)));
+        if (faults.checkpoint) faults.checkpoint("quarantine:before-move");
+        if (::linkat(bucket.value.fd, sha.c_str(), quarantine.value.fd, name.c_str(), 0) != 0) {
+            return Result<std::string>::failure(ModelErrorCode::FileOperationFailed, "quarantine no-replace link failed: " + std::string(std::strerror(errno)));
+        }
+        if (::unlinkat(bucket.value.fd, sha.c_str(), 0) != 0) {
+            ::unlinkat(quarantine.value.fd, name.c_str(), 0);
+            return Result<std::string>::failure(ModelErrorCode::FileOperationFailed, "quarantine unlink source failed: " + std::string(std::strerror(errno)));
+        }
+        auto syncQ = syncDir(quarantine.value.fd, "quarantine");
+        if (!syncQ.ok) return Result<std::string>::failure(syncQ.error.code, syncQ.error.message);
+        auto syncBucket = syncDir(bucket.value.fd, "objects/sha256 bucket");
+        if (!syncBucket.ok) return Result<std::string>::failure(syncBucket.error.code, syncBucket.error.message);
+        if (faults.checkpoint) faults.checkpoint("quarantine:after-move");
+        return Result<std::string>::success("quarantine/" + name);
+    }
+
+    Result<void> restoreQuarantined(const std::string &quarantineRelative, const std::string &sha256,
+                                    const ModelFileStoreFaults &faults) {
+        if (!isValidSha256(sha256)) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "invalid sha256");
+        const std::string qName = quarantineName(quarantineRelative);
+        if (qName.empty()) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "quarantine path is not under quarantine/: " + quarantineRelative);
+        const std::string sha = lowerSha(sha256);
+        auto root = openRoot(false);
+        if (!root.ok) return Result<void>::failure(root.error.code, root.error.message);
+        auto quarantine = childDir(root.value.fd, "quarantine", false);
+        if (!quarantine.ok) return Result<void>::failure(quarantine.error.code, quarantine.error.message);
+        PosixFd qFd(::openat(quarantine.value.fd, qName.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (!qFd.ok()) return Result<void>::failure(ModelErrorCode::FileNotFound, "quarantined file missing or symlink rejected");
+        struct stat st{};
+        if (::fstat(qFd.fd, &st) != 0 || !S_ISREG(st.st_mode)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "quarantined entry is not a regular file");
+        std::string qSha; uint64_t qSize = 0;
+        auto qHash = hashFd(qFd.fd, &qSha, &qSize);
+        if (!qHash.ok) return Result<void>::failure(qHash.error.code, qHash.error.message);
+        if (qSha != sha) return Result<void>::failure(ModelErrorCode::HashMismatch, "quarantined file content does not match its object sha256");
+        auto bucket = openBucket(sha, true);
+        if (!bucket.ok) return Result<void>::failure(bucket.error.code, bucket.error.message);
+        PosixFd existing(::openat(bucket.value.fd, sha.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC));
+        if (existing.ok()) {
+            auto valid = verifyOpenObject(existing.fd, sha, qSize);
+            if (!valid.ok) return Result<void>::failure(ModelErrorCode::AlreadyExists, "object destination exists and is not the same valid object");
+            if (::unlinkat(quarantine.value.fd, qName.c_str(), 0) != 0)
+                return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot drop duplicate quarantined file: " + std::string(std::strerror(errno)));
+            (void)syncDir(quarantine.value.fd, "quarantine");
+            return Result<void>::success();
+        }
+        if (errno != ENOENT) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "object destination is unsafe: " + std::string(std::strerror(errno)));
+        if (faults.checkpoint) faults.checkpoint("restore:before-publish");
+        if (::linkat(quarantine.value.fd, qName.c_str(), bucket.value.fd, sha.c_str(), 0) != 0) {
+            return Result<void>::failure(ModelErrorCode::FileOperationFailed, "restore quarantine no-replace link failed: " + std::string(std::strerror(errno)));
+        }
+        if (::unlinkat(quarantine.value.fd, qName.c_str(), 0) != 0) {
+            ::unlinkat(bucket.value.fd, sha.c_str(), 0);
+            return Result<void>::failure(ModelErrorCode::FileOperationFailed, "restore quarantine unlink failed: " + std::string(std::strerror(errno)));
+        }
+        auto syncBucket = syncDir(bucket.value.fd, "objects/sha256 bucket");
+        if (!syncBucket.ok) return Result<void>::failure(syncBucket.error.code, syncBucket.error.message);
+        auto syncQ = syncDir(quarantine.value.fd, "quarantine");
+        if (!syncQ.ok) return Result<void>::failure(syncQ.error.code, syncQ.error.message);
+        if (faults.checkpoint) faults.checkpoint("restore:after-publish");
+        return Result<void>::success();
+    }
+
+    Result<void> purgeQuarantine(const std::string &quarantineRelative) {
+        const std::string qName = quarantineName(quarantineRelative);
+        if (qName.empty()) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "quarantine path is not under quarantine/: " + quarantineRelative);
+        auto root = openRoot(false);
+        if (!root.ok) return Result<void>::failure(root.error.code, root.error.message);
+        auto quarantine = childDir(root.value.fd, "quarantine", false);
+        if (!quarantine.ok) return Result<void>::failure(quarantine.error.code, quarantine.error.message);
+        // unlinkat 移除名字本身（symlink 只删除链接，不跟随到外部目标）。
+        if (::unlinkat(quarantine.value.fd, qName.c_str(), 0) != 0) {
+            if (errno == ENOENT) return Result<void>::failure(ModelErrorCode::FileNotFound, "quarantined file not found: " + quarantineRelative);
+            return Result<void>::failure(ModelErrorCode::FileOperationFailed, "purge quarantine failed: " + std::string(std::strerror(errno)));
+        }
+        return syncDir(quarantine.value.fd, "quarantine");
+    }
+
+private:
+    Result<PosixFd> openRoot(bool create) {
+        std::error_code ec;
+        if (create) { fs::create_directories(root_, ec); if (ec) return Result<PosixFd>::failure(ModelErrorCode::FileOperationFailed, "cannot create models root: " + ec.message()); }
+        PosixFd fd(::open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+        if (!fd.ok()) return Result<PosixFd>::failure(ModelErrorCode::FileOperationFailed, "cannot open models root safely: " + std::string(std::strerror(errno)));
+        return Result<PosixFd>::success(std::move(fd));
+    }
+    Result<PosixFd> childDir(int parentFd, const std::string &name, bool create, bool *missing = nullptr) {
+        if (create) {
+            if (::mkdirat(parentFd, name.c_str(), 0700) != 0 && errno != EEXIST) {
+                return Result<PosixFd>::failure(ModelErrorCode::FileOperationFailed, "cannot create directory component '" + name + "': " + std::string(std::strerror(errno)));
+            }
+        }
+        PosixFd fd(::openat(parentFd, name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (!fd.ok()) {
+            const int e = errno;
+            if (!create && missing && e == ENOENT) { *missing = true; return Result<PosixFd>::success(PosixFd()); }
+            return Result<PosixFd>::failure(ModelErrorCode::FileOperationFailed,
+                                           "directory component '" + name + "' missing, symlink, or not a directory: " + std::string(std::strerror(e)));
+        }
+        return Result<PosixFd>::success(std::move(fd));
+    }
+    Result<PosixFd> openBucket(const std::string &sha, bool create, bool *missing = nullptr) {
+        auto root = openRoot(create);
+        if (!root.ok) return root;
+        PosixFd current = std::move(root.value);
+        bool localMissing = false;
+        auto objects = childDir(current.fd, "objects", create, &localMissing);
+        if (!objects.ok) return objects;
+        if (!objects.value.ok()) { if (missing) *missing = true; return Result<PosixFd>::success(PosixFd()); }
+        current = std::move(objects.value);
+        auto shaDir = childDir(current.fd, "sha256", create, &localMissing);
+        if (!shaDir.ok) return shaDir;
+        if (!shaDir.value.ok()) { if (missing) *missing = true; return Result<PosixFd>::success(PosixFd()); }
+        current = std::move(shaDir.value);
+        auto bucket = childDir(current.fd, sha.substr(0, 2), create, &localMissing);
+        if (!bucket.ok) return bucket;
+        if (!bucket.value.ok()) { if (missing) *missing = true; return Result<PosixFd>::success(PosixFd()); }
+        return bucket;
+    }
+    static std::string stagingName(const std::string &relative) {
+        constexpr const char *prefix = "staging/";
+        if (relative.rfind(prefix, 0) != 0) return {};
+        const std::string name = relative.substr(std::strlen(prefix));
+        if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) return {};
+        return name;
+    }
+    static std::string quarantineName(const std::string &relative) {
+        constexpr const char *prefix = "quarantine/";
+        if (relative.rfind(prefix, 0) != 0) return {};
+        const std::string name = relative.substr(std::strlen(prefix));
+        if (name.empty() || name == "." || name == ".." || name.find('/') != std::string::npos) return {};
+        return name;
+    }
+    static Result<void> syncDir(int fd, const std::string &what) {
+        if (::fsync(fd) == 0) return Result<void>::success();
+        const int e = errno;
+        // EINVAL/ENOTSUP/EOPNOTSUPP：文件系统不支持目录 fsync，按明确的降级策略处理；
+        // EACCES/ENOENT/EIO/EBADF 等真实错误必须上报，不能假装持久化成功。
+        if (e == EINVAL || e == ENOTSUP || e == EOPNOTSUPP) return Result<void>::success();
+        return Result<void>::failure(ModelErrorCode::FileOperationFailed, "directory fsync failed for " + what + ": " + std::string(std::strerror(e)));
+    }
+    static Result<void> hashFd(int fd, std::string *shaOut, uint64_t *sizeOut) {
+        if (::lseek(fd, 0, SEEK_SET) == static_cast<off_t>(-1)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "lseek failed: " + std::string(std::strerror(errno)));
+        Sha256 hasher;
+        std::vector<char> buffer(kIoBlock);
+        uint64_t total = 0;
+        for (;;) {
+            const ssize_t got = ::read(fd, buffer.data(), buffer.size());
+            if (got < 0) {
+                if (errno == EINTR) continue;
+                return Result<void>::failure(ModelErrorCode::FileOperationFailed, "read failed: " + std::string(std::strerror(errno)));
+            }
+            if (got == 0) break;
+            hasher.update(buffer.data(), static_cast<std::size_t>(got));
+            total += static_cast<uint64_t>(got);
+        }
+        *shaOut = hasher.finalHex();
+        *sizeOut = total;
+        return Result<void>::success();
+    }
+    static Result<void> verifyOpenObject(int fd, const std::string &sha, uint64_t size) {
+        struct stat st{};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "object is not a regular file");
+        if (static_cast<uint64_t>(st.st_size) != size) return Result<void>::failure(ModelErrorCode::SizeMismatch, "object size mismatch");
+        std::string actual; uint64_t actualSize = 0;
+        auto hashed = hashFd(fd, &actual, &actualSize);
+        if (!hashed.ok) return Result<void>::failure(hashed.error.code, hashed.error.message);
+        if (actual != sha) return Result<void>::failure(ModelErrorCode::HashMismatch, "object sha256 mismatch");
+        return Result<void>::success();
+    }
+    fs::path root_;
+};
+
+}  // namespace
+#endif  // !_WIN32
 
 LocalModelFileStore::LocalModelFileStore(std::string modelsRoot) : modelsRoot_(std::move(modelsRoot)) {}
 
@@ -145,6 +673,11 @@ Result<std::string> LocalModelFileStore::objectRelativePath(const std::string &s
 }
 
 Result<bool> LocalModelFileStore::objectExists(const std::string &sha256, uint64_t sizeBytes) const {
+#ifdef _WIN32
+    const std::string safeSha = lowerSha(sha256);
+    if (!isValidSha256(sha256)) return Result<bool>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
+    const Result<void> safeDirs = ensureWindowsSafeDirChain(fs::u8path(modelsRoot_), {L"objects", L"sha256", std::wstring(safeSha.begin(), safeSha.end()).substr(0, 2)});
+    if (!safeDirs.ok) return Result<bool>::failure(safeDirs.error.code, safeDirs.error.message);
     const Result<std::string> rel = objectRelativePath(sha256);
     if (!rel.ok) return Result<bool>::failure(rel.error.code, rel.error.message);
     const fs::path full = fs::u8path(modelsRoot_) / fs::u8path(rel.value);
@@ -159,74 +692,80 @@ Result<bool> LocalModelFileStore::objectExists(const std::string &sha256, uint64
     if (!hashed.ok) return Result<bool>::failure(hashed.error.code, hashed.error.message);
     if (actualSha != lowerSha(sha256)) return Result<bool>::failure(ModelErrorCode::HashMismatch, "object sha256 mismatch for " + rel.value);
     return Result<bool>::success(true);
+
+#else
+    return PosixSecureStore(modelsRoot_).objectExists(sha256, sizeBytes);
+#endif
 }
 
 Result<StagedModelFile> LocalModelFileStore::stageFile(const std::string &operationId, const std::string &sourcePath,
                                                        const ModelFileStoreFaults &faults) {
+#ifdef _WIN32
     if (!validOperationId(operationId)) return Result<StagedModelFile>::failure(ModelErrorCode::InvalidMetadata, "operationId must be 1..64 chars of [A-Za-z0-9_-]");
     const fs::path source = fs::u8path(sourcePath);
     uint64_t sourceSize = 0;
-    if (!pathIsRegularNonSymlink(source, &sourceSize)) {
-        return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "source must be a regular file and not a symlink: " + sourcePath);
+    if (!pathIsRegularNonSymlink(source, &sourceSize) || windowsIsReparsePoint(source)) {
+        return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "source must be a regular file and not a symlink/reparse point: " + sourcePath);
     }
     const fs::path root = fs::u8path(modelsRoot_);
-    const Result<void> dirs = ensureDir(root / "staging");
-    if (!dirs.ok) return Result<StagedModelFile>::failure(dirs.error.code, dirs.error.message);
+    const Result<void> safeDirs = ensureWindowsSafeDirChain(root, {L"staging"});
+    if (!safeDirs.ok) return Result<StagedModelFile>::failure(safeDirs.error.code, safeDirs.error.message);
     const std::string relative = "staging/import-" + operationId + ".part";
     const fs::path staged = root / fs::u8path(relative);
     if (faults.checkpoint) faults.checkpoint("stage:before-write");
     std::ifstream in(source, std::ios::binary);
     if (!in) return Result<StagedModelFile>::failure(ModelErrorCode::FileNotFound, "source model not found: " + sourcePath);
-    std::ofstream out(staged, std::ios::binary | std::ios::trunc);
-    if (!out) return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "cannot open staging file: " + staged.u8string());
+    // 先移除同名旧条目（std::filesystem::remove 只删除 symlink 本身，不跟随）；随后用 O_EXCL 独占创建。
+    std::error_code rec;
+    fs::remove(staged, rec);
+    const int outFd = _wopen(staged.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
+    if (outFd < 0) return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "cannot create exclusive staging file (existing target/symlink rejected): " + staged.u8string());
     Sha256 hasher;
     std::vector<char> buffer(kIoBlock);
     uint64_t written = 0;
+    auto failWrite = [&](const std::string &what) {
+        _close(outFd);
+        std::error_code ec; fs::remove(staged, ec);
+        return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, what);
+    };
     for (;;) {
         in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
         const std::streamsize got = in.gcount();
         if (got > 0) {
             hasher.update(buffer.data(), static_cast<std::size_t>(got));
-            out.write(buffer.data(), got);
-            if (!out) {
-                in.close(); out.close(); std::error_code ec; fs::remove(staged, ec);
-                return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "write failed for staging file: " + staged.u8string());
+            std::size_t offset = 0;
+            while (offset < static_cast<std::size_t>(got)) {
+                const int put = _write(outFd, buffer.data() + offset, static_cast<unsigned int>(static_cast<std::size_t>(got) - offset));
+                if (put <= 0) return failWrite("write failed for staging file: " + staged.u8string());
+                offset += static_cast<std::size_t>(put);
             }
             written += static_cast<uint64_t>(got);
         }
         if (in.eof()) break;
-        if (!in) {
-            in.close(); out.close(); std::error_code ec; fs::remove(staged, ec);
-            return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "read failed for source: " + sourcePath);
-        }
+        if (!in) return failWrite("read failed for source: " + sourcePath);
     }
-    out.flush();
-    if (!out) {
-        out.close(); std::error_code ec; fs::remove(staged, ec);
-        return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "flush failed for staging file");
-    }
-    out.close();
+    if (written != sourceSize) return failWrite("staging copied size differs from source");
+    if (_commit(outFd) != 0) return failWrite("fsync failed for staging file: " + staged.u8string());
+    _close(outFd);
     in.close();
-    if (written != sourceSize) {
-        std::error_code ec; fs::remove(staged, ec);
-        return Result<StagedModelFile>::failure(ModelErrorCode::SizeMismatch, "staging copied size differs from source");
-    }
     if (faults.checkpoint) faults.checkpoint("stage:after-write");
-    if (!syncFile(staged)) {
-        std::error_code ec; fs::remove(staged, ec);
-        return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "fsync failed for staging file: " + staged.u8string());
-    }
-    syncDirectory(root / "staging");
     if (faults.checkpoint) faults.checkpoint("stage:after-fsync");
     StagedModelFile result;
     result.relativePath = relative;
     result.sha256 = hasher.finalHex();
     result.sizeBytes = written;
     return Result<StagedModelFile>::success(std::move(result));
+
+#else
+    return PosixSecureStore(modelsRoot_).stageFile(operationId, sourcePath, faults);
+#endif
 }
 
 Result<void> LocalModelFileStore::discardStaged(const StagedModelFile &staged) {
+#ifdef _WIN32
     const fs::path root = fs::u8path(modelsRoot_);
+    const Result<void> safeDirs = ensureWindowsSafeDirChain(root, {L"staging"});
+    if (!safeDirs.ok) return Result<void>::failure(safeDirs.error.code, safeDirs.error.message);
     const Result<std::string> abs = resolveRelativeSafe(root, staged.relativePath);
     if (!abs.ok) return Result<void>::failure(abs.error.code, abs.error.message);
     const fs::path p = fs::u8path(abs.value);
@@ -235,10 +774,25 @@ Result<void> LocalModelFileStore::discardStaged(const StagedModelFile &staged) {
     const bool removed = fs::remove(p, ec);
     if (!removed && ec) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot discard staging file: " + ec.message());
     return Result<void>::success();
+
+#else
+    return PosixSecureStore(modelsRoot_).discardStaged(staged);
+#endif
 }
 
 Result<void> LocalModelFileStore::commitStaged(const StagedModelFile &staged, const ModelFileStoreFaults &faults) {
+#ifdef _WIN32
     const fs::path root = fs::u8path(modelsRoot_);
+    const std::string commitSha = lowerSha(staged.sha256);
+    const Result<void> stagingSafe = ensureWindowsSafeDirChain(root, {L"staging"});
+    if (!stagingSafe.ok) return Result<void>::failure(stagingSafe.error.code, stagingSafe.error.message);
+    const Result<void> objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
+    if (!objectsSafe.ok) return Result<void>::failure(objectsSafe.error.code, objectsSafe.error.message);
+    if (isValidSha256(commitSha)) {
+        const std::wstring bucket(commitSha.begin(), commitSha.end());
+        const Result<void> bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", bucket.substr(0, 2)});
+        if (!bucketSafe.ok) return Result<void>::failure(bucketSafe.error.code, bucketSafe.error.message);
+    }
     const Result<std::string> stagedAbsRes = resolveRelativeSafe(root, staged.relativePath);
     if (!stagedAbsRes.ok) return Result<void>::failure(stagedAbsRes.error.code, stagedAbsRes.error.message);
     const fs::path stagedAbs = fs::u8path(stagedAbsRes.value);
@@ -278,14 +832,27 @@ Result<void> LocalModelFileStore::commitStaged(const StagedModelFile &staged, co
     syncDirectory(objectAbs.parent_path());
     if (faults.checkpoint) faults.checkpoint("commit:after-publish");
     return Result<void>::success();
+
+#else
+    return PosixSecureStore(modelsRoot_).commitStaged(staged, faults);
+#endif
 }
 
 Result<std::string> LocalModelFileStore::quarantineObject(const std::string &sha256, const std::string &operationId,
                                                           const ModelFileStoreFaults &faults) {
+#ifdef _WIN32
     const Result<std::string> objRel = objectRelativePath(sha256);
     if (!objRel.ok) return Result<std::string>::failure(objRel.error.code, objRel.error.message);
     if (!validOperationId(operationId)) return Result<std::string>::failure(ModelErrorCode::InvalidMetadata, "operationId is invalid for quarantine");
     const fs::path root = fs::u8path(modelsRoot_);
+    const std::string qSha = lowerSha(sha256);
+    if (!isValidSha256(sha256)) return Result<std::string>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
+    const Result<void> objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
+    if (!objectsSafe.ok) return Result<std::string>::failure(objectsSafe.error.code, objectsSafe.error.message);
+    const Result<void> bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", std::wstring(qSha.begin(), qSha.end()).substr(0, 2)});
+    if (!bucketSafe.ok) return Result<std::string>::failure(bucketSafe.error.code, bucketSafe.error.message);
+    const Result<void> quarantineSafe = ensureWindowsSafeDirChain(root, {L"quarantine"});
+    if (!quarantineSafe.ok) return Result<std::string>::failure(quarantineSafe.error.code, quarantineSafe.error.message);
     const fs::path objectAbs = root / fs::u8path(objRel.value);
     uint64_t actual = 0;
     if (!pathIsRegularNonSymlink(objectAbs, &actual)) return Result<std::string>::failure(ModelErrorCode::FileNotFound, "object to quarantine not found or not regular");
@@ -303,11 +870,26 @@ Result<std::string> LocalModelFileStore::quarantineObject(const std::string &sha
     syncDirectory(objectAbs.parent_path());
     if (faults.checkpoint) faults.checkpoint("quarantine:after-move");
     return Result<std::string>::success(rel);
+
+#else
+    return PosixSecureStore(modelsRoot_).quarantineObject(sha256, operationId, faults);
+#endif
 }
 
 Result<void> LocalModelFileStore::restoreQuarantined(const std::string &quarantineRelative, const std::string &sha256,
                                                      const ModelFileStoreFaults &faults) {
+#ifdef _WIN32
     const fs::path root = fs::u8path(modelsRoot_);
+    const std::string restoreSha = lowerSha(sha256);
+    const Result<void> quarantineSafe = ensureWindowsSafeDirChain(root, {L"quarantine"});
+    if (!quarantineSafe.ok) return Result<void>::failure(quarantineSafe.error.code, quarantineSafe.error.message);
+    const Result<void> objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
+    if (!objectsSafe.ok) return Result<void>::failure(objectsSafe.error.code, objectsSafe.error.message);
+    if (isValidSha256(restoreSha)) {
+        const std::wstring bucket(restoreSha.begin(), restoreSha.end());
+        const Result<void> bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", bucket.substr(0, 2)});
+        if (!bucketSafe.ok) return Result<void>::failure(bucketSafe.error.code, bucketSafe.error.message);
+    }
     const Result<std::string> qAbsRes = resolveRelativeSafe(root, quarantineRelative);
     if (!qAbsRes.ok) return Result<void>::failure(qAbsRes.error.code, qAbsRes.error.message);
     const fs::path quarantineAbs = fs::u8path(qAbsRes.value);
@@ -335,10 +917,17 @@ Result<void> LocalModelFileStore::restoreQuarantined(const std::string &quaranti
     syncDirectory(quarantineAbs.parent_path());
     if (faults.checkpoint) faults.checkpoint("restore:after-publish");
     return Result<void>::success();
+
+#else
+    return PosixSecureStore(modelsRoot_).restoreQuarantined(quarantineRelative, sha256, faults);
+#endif
 }
 
 Result<void> LocalModelFileStore::purgeQuarantine(const std::string &quarantineRelative) {
+#ifdef _WIN32
     const fs::path root = fs::u8path(modelsRoot_);
+    const Result<void> safeDirs = ensureWindowsSafeDirChain(root, {L"quarantine"});
+    if (!safeDirs.ok) return Result<void>::failure(safeDirs.error.code, safeDirs.error.message);
     const Result<std::string> qAbsRes = resolveRelativeSafe(root, quarantineRelative);
     if (!qAbsRes.ok) return Result<void>::failure(qAbsRes.error.code, qAbsRes.error.message);
     const fs::path qAbs = fs::u8path(qAbsRes.value);
@@ -349,6 +938,10 @@ Result<void> LocalModelFileStore::purgeQuarantine(const std::string &quarantineR
     if (!fs::remove(qAbs, ec)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "purge quarantine failed: " + ec.message());
     syncDirectory(qAbs.parent_path());
     return Result<void>::success();
+
+#else
+    return PosixSecureStore(modelsRoot_).purgeQuarantine(quarantineRelative);
+#endif
 }
 
 Result<std::vector<std::string>> LocalModelFileStore::listObjectShas() const {

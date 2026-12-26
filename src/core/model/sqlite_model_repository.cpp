@@ -21,6 +21,11 @@ namespace {
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
+std::string lowerAscii(std::string text) {
+    for (char &c : text) if (c >= 'A' && c <= 'F') c = static_cast<char>(c - 'A' + 'a');
+    return text;
+}
+
 int64_t nowMs() {
     using namespace std::chrono;
     return duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -802,14 +807,28 @@ Result<void> SqliteModelRepository::commitImportOperation(const ModelDescriptor 
         sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr);
         return Result<void>::failure(err.code, err.message);
     };
-    const Result<void> saved = saveDescriptor(descriptor);
-    if (!saved.ok) return rollback(saved.error);
-    const Result<void> inserted = insertInstance(instance);
-    if (!inserted.ok) return rollback(inserted.error);
+    // v0.6.6 Phase 3 fix1：Repository 是持久化边界，必须自行校验 operation 身份/阶段/关联字段，
+    // 不能只相信调用者传入了正确的 opId。以下检查全部在任何 descriptor/instance/operation 写入前完成。
     const Result<std::optional<ModelOperation>> opGot = getOperation(opId);
     if (!opGot.ok) return rollback(opGot.error);
     if (!opGot.value) return rollback(ModelError{ModelErrorCode::NotFound, "model operation not found: " + std::to_string(opId)});
     ModelOperation op = *opGot.value;
+    if (op.opType != "IMPORT")
+        return rollback(ModelError{ModelErrorCode::InvalidState, "commitImportOperation requires opType=IMPORT, got " + op.opType});
+    if (op.stage != "FILE_COMMITTED")
+        return rollback(ModelError{ModelErrorCode::InvalidState, "commitImportOperation requires stage=FILE_COMMITTED, got " + op.stage});
+    if (op.instanceId != instance.instanceId)
+        return rollback(ModelError{ModelErrorCode::InvalidMetadata, "commitImportOperation operation instanceId mismatch"});
+    if (op.modelId != descriptor.id)
+        return rollback(ModelError{ModelErrorCode::InvalidMetadata, "commitImportOperation operation modelId mismatch"});
+    if (instance.modelId != descriptor.id)
+        return rollback(ModelError{ModelErrorCode::InvalidMetadata, "commitImportOperation instance.modelId does not match descriptor.id"});
+    if (lowerAscii(op.objectSha256) != lowerAscii(instance.actualSha256))
+        return rollback(ModelError{ModelErrorCode::InvalidMetadata, "commitImportOperation operation objectSha256 mismatch"});
+    const Result<void> saved = saveDescriptor(descriptor);
+    if (!saved.ok) return rollback(saved.error);
+    const Result<void> inserted = insertInstance(instance);
+    if (!inserted.ok) return rollback(inserted.error);
     op.stage = "DB_COMMITTED";
     op.updatedAt = nowMs();
     op.errorMessage.clear();
@@ -835,10 +854,25 @@ Result<void> SqliteModelRepository::finishDeleteOperation(int64_t opId, const st
     if (!opGot.ok) return rollback(opGot.error);
     if (!opGot.value) return rollback(ModelError{ModelErrorCode::NotFound, "model operation not found: " + std::to_string(opId)});
     ModelOperation op = *opGot.value;
-    if (op.instanceId != instanceId) return rollback(ModelError{ModelErrorCode::InvalidMetadata, "operation instance does not match delete target"});
+    if (op.opType != "DELETE")
+        return rollback(ModelError{ModelErrorCode::InvalidState, "finishDeleteOperation requires opType=DELETE, got " + op.opType});
+    if (op.stage != "DELETE_STARTED" && op.stage != "FILE_QUARANTINED")
+        return rollback(ModelError{ModelErrorCode::InvalidState, "finishDeleteOperation stage is not completable: " + op.stage});
+    if (op.instanceId != instanceId)
+        return rollback(ModelError{ModelErrorCode::InvalidMetadata, "operation instance does not match delete target"});
+    if (!isValidSha256(op.objectSha256))
+        return rollback(ModelError{ModelErrorCode::InvalidMetadata, "finishDeleteOperation operation objectSha256 is invalid"});
+    if (op.stage == "FILE_QUARANTINED") {
+        if (op.quarantinePath.rfind("quarantine/", 0) != 0 || op.quarantinePath.find("..") != std::string::npos)
+            return rollback(ModelError{ModelErrorCode::InvalidMetadata, "finishDeleteOperation quarantined path is invalid"});
+    }
     const Result<std::optional<ModelInstance>> existing = getInstance(instanceId);
     if (!existing.ok) return rollback(existing.error);
     if (existing.value) {
+        if (lowerAscii(op.objectSha256) != lowerAscii(existing.value->actualSha256))
+            return rollback(ModelError{ModelErrorCode::InvalidMetadata, "finishDeleteOperation operation objectSha256 does not match target instance"});
+        if (op.modelId != existing.value->modelId)
+            return rollback(ModelError{ModelErrorCode::InvalidMetadata, "finishDeleteOperation operation modelId does not match target instance"});
         const Result<void> erased = eraseInstance(instanceId);
         if (!erased.ok) return rollback(erased.error);
     }

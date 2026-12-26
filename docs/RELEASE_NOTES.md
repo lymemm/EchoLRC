@@ -1,3 +1,19 @@
+# EchoLRC v0.6.6 发布说明
+
+发布日期：开发版本（尚未打 tag） · 许可：GPL-3.0-or-later
+
+> **v0.6.6 为开发中版本，不是正式 Release。** 运行时版本已统一升到 `0.6.6`（Android versionCode 18），但尚未打 tag、未生成正式安装包。Phase 3 核心库已完成并经过 Linux/Windows 自动化测试；Android 真机文件存储、真实 ModelLease、Resolver/UI/旧模型迁移仍未接入，不要把它理解为面向用户的完整模型管理功能。
+
+## 本轮更新（v0.6.6）
+
+- 运行时 / 构建 / Android / Linux / Windows 版本资源统一升到 **0.6.6**（Android versionCode **18**）。`check_version_consistency.py` 强制通过。
+- Phase 2：Domain Model & SQLite Repository 冻结；SQLite 3.55.0、安全 backup/restore、完整 Schema Snapshot 校验。
+- Phase 3：C++ `ModelFileStore` / `ObjectStore` / 流式 SHA-256 / import-delete journal recovery / 引用安全 GC 与 147-check 故障注入测试。
+- Phase 3 fix1（本版本重点）：同 root 生命周期事务锁（进程内 + 跨进程 `.locks/store.lock`），消除 import/delete/recovery/GC 并发竞态；POSIX 用 openat/O_NOFOLLOW/O_EXCL/linkat，Windows 检查 reparse point 并独占创建，拒绝对 staging/objects/quarantine 的符号链接与 TOCTOU 攻击；目录 fsync 区分 EINVAL/ENOTSUP 降级与真实 I/O 错误；Repository `commitImportOperation` / `finishDeleteOperation` 校验 opType/stage/instanceId/modelId/objectSha/quarantinePath 不变量。
+- 仍未做：真正的 ModelLease（目前仅 `ModelLeaseProbe` 门禁回调）、Android JNI/SAF 新文件存储 adapter 与真机 C++ 测试、旧模型库批量迁移、Inspector/格式识别、Resolver、模型管理 UI 接入。详见 `docs/MODEL_REGISTRY_IMPLEMENTATION_PLAN.md` §13/§14。
+
+---
+
 # EchoLRC v0.6.5.3 发布说明
 
 发布日期：2026-12-26 · 许可：GPL-3.0-or-later

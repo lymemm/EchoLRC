@@ -59,6 +59,15 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 本地资源层（用户本地模型、音频文件、输出文件）
 ```
 
+## v0.6.6 更新（开发版本，尚未打 tag）
+
+**Phase 2 冻结、Phase 3 核心文件存储落地；Phase 3 fix1 修复并发生命周期、符号链接、目录 fsync 与 Repository 操作不变量。运行时版本升至 0.6.6（Android versionCode 18）。**
+
+- 新增 `ModelFileStore` / `ObjectStore` / 流式 SHA-256 / import-delete 操作日志恢复 / 引用安全 GC（147 checks，见 `docs/MODEL_REGISTRY_IMPLEMENTATION_PLAN.md` §13）。
+- Phase 3 fix1：同一 models root 的 import/delete/recover/GC/reconcile 使用统一事务锁（进程内 + 跨进程 `.locks/store.lock`）；POSIX 用 `openat`/`O_NOFOLLOW`/`O_EXCL`/`linkat`，Windows 检查 reparse point 并独占创建；目录 fsync 区分不支持降级与真实 I/O 错误；Repository 校验操作类型、阶段和关联字段；测试总数 225 checks（见 §14）。
+- 仍未接入：真实 `ModelLease`（目前仅门禁回调）、Android JNI/SAF 新文件存储 adapter 与真机 C++ 测试、旧模型库批量迁移、Inspector/格式识别、Resolver、模型管理 UI。Phase 3 核心库完成不等于用户可用模型管理流程完成。
+- 版本统一为 **0.6.6**（Android versionCode 18），尚未打 tag / 正式打包。
+
 ## v0.6.5.3 更新（2026-12-26）
 
 **v0.6.5.2 审查修复：Windows Tag Job 的大模型恢复与最终便携包校验；Android versionCode 严格映射。**

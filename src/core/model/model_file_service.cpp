@@ -148,6 +148,10 @@ ModelFileService::ModelFileService(SqliteModelRepository &repository, IModelFile
 
 Result<ModelInstance> ModelFileService::importFile(const std::string &sourcePath, const ModelDescriptor &descriptor,
                                                    const std::string &instanceId, const ModelFileStoreFaults &faults) {
+    auto lockResult = fileStore_.beginExclusiveTransaction();
+    if (!lockResult.ok) return Result<ModelInstance>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
+    auto storeTransaction = std::move(lockResult.value);
+    (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
     const Result<void> descValid = validateModelDescriptor(descriptor);
     if (!descValid.ok) return Result<ModelInstance>::failure(descValid.error.code, descValid.error.message);
     if (!validInstanceId(instanceId)) return Result<ModelInstance>::failure(ModelErrorCode::InvalidMetadata, "invalid instanceId");
@@ -237,6 +241,10 @@ Result<ModelInstance> ModelFileService::importFile(const std::string &sourcePath
 }
 
 Result<void> ModelFileService::deleteInstance(const std::string &instanceId, const ModelFileStoreFaults &faults) {
+    auto lockResult = fileStore_.beginExclusiveTransaction();
+    if (!lockResult.ok) return Result<void>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
+    auto storeTransaction = std::move(lockResult.value);
+    (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
     auto got = repository_.getInstance(instanceId);
     if (!got.ok) return Result<void>::failure(got.error.code, got.error.message);
     if (!got.value) return Result<void>::failure(ModelErrorCode::NotFound, "model instance not found: " + instanceId);
@@ -312,6 +320,10 @@ Result<void> ModelFileService::deleteInstance(const std::string &instanceId, con
 }
 
 Result<int> ModelFileService::recoverPendingOperations(const ModelFileStoreFaults &faults) {
+    auto lockResult = fileStore_.beginExclusiveTransaction();
+    if (!lockResult.ok) return Result<int>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
+    auto storeTransaction = std::move(lockResult.value);
+    (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
     auto opsRes = repository_.listOperations();
     if (!opsRes.ok) return Result<int>::failure(opsRes.error.code, opsRes.error.message);
     int actions = 0;
@@ -462,6 +474,10 @@ Result<int> ModelFileService::recoverPendingOperations(const ModelFileStoreFault
 }
 
 Result<void> ModelFileService::verifyObject(const std::string &sha256, std::uint64_t expectedSizeBytes) const {
+    auto lockResult = fileStore_.beginExclusiveTransaction();
+    if (!lockResult.ok) return Result<void>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
+    auto storeTransaction = std::move(lockResult.value);
+    (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
     auto exists = fileStore_.objectExists(sha256, expectedSizeBytes);
     if (!exists.ok) return Result<void>::failure(exists.error.code, exists.error.message);
     if (!exists.value) return Result<void>::failure(ModelErrorCode::FileNotFound, "object not found: " + sha256);
@@ -469,6 +485,10 @@ Result<void> ModelFileService::verifyObject(const std::string &sha256, std::uint
 }
 
 Result<int> ModelFileService::reconcileInstances() {
+    auto lockResult = fileStore_.beginExclusiveTransaction();
+    if (!lockResult.ok) return Result<int>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
+    auto storeTransaction = std::move(lockResult.value);
+    (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
     auto instances = repository_.listInstances();
     if (!instances.ok) return Result<int>::failure(instances.error.code, instances.error.message);
     int changed = 0;
@@ -506,6 +526,10 @@ Result<int> ModelFileService::reconcileInstances() {
 }
 
 Result<int> ModelFileService::collectGarbage(const ModelFileStoreFaults &faults) {
+    auto lockResult = fileStore_.beginExclusiveTransaction();
+    if (!lockResult.ok) return Result<int>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
+    auto storeTransaction = std::move(lockResult.value);
+    (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
     auto instances = repository_.listInstances();
     if (!instances.ok) return Result<int>::failure(instances.error.code, instances.error.message);
     auto operations = repository_.listOperations();
@@ -524,8 +548,12 @@ Result<int> ModelFileService::collectGarbage(const ModelFileStoreFaults &faults)
         if (!op.quarantinePath.empty()) pendingQuarantine.insert(op.quarantinePath);
     }
     const bool probe = static_cast<bool>(leaseProbe_);
+    // 测试/故障注入点：此时引用集合与 pending 集合已读取；整个 GC 仍持有生命周事务锁，
+    // 因此 import/delete 不可能插入到扫描与移动之间。
+    if (faults.checkpoint) faults.checkpoint("gc:after-reference-scan");
     auto objectShas = fileStore_.listObjectShas();
     if (!objectShas.ok) return Result<int>::failure(objectShas.error.code, objectShas.error.message);
+    const std::set<std::string> objectShaSet(objectShas.value.begin(), objectShas.value.end());
     int collected = 0;
     for (const auto &sha : objectShas.value) {
         if (referencedShas.count(sha) || pendingShas.count(sha)) continue;
@@ -539,7 +567,10 @@ Result<int> ModelFileService::collectGarbage(const ModelFileStoreFaults &faults)
     for (const auto &relative : quarantined.value) {
         const std::string sha = shaFromQuarantineName(relative);
         if (pendingQuarantine.count(relative)) continue;
-        if (!sha.empty() && (pendingShas.count(sha) || referencedShas.count(sha))) continue;
+        if (!sha.empty() && pendingShas.count(sha)) continue;
+        // 若该 SHA 仍被实例引用，只有 objects/ 中已存在活跃对象时才可清理 quarantine 里的重复副本；
+        // 若 objects/ 中不存在，则 quarantine 可能是最后一份，必须保留。
+        if (!sha.empty() && referencedShas.count(sha) && objectShaSet.count(sha) == 0) continue;
         if (probe && !sha.empty() && leaseProbe_(std::string(), sha)) continue;
         auto purged = fileStore_.purgeQuarantine(relative);
         if (!purged.ok) return Result<int>::failure(purged.error.code, "GC purge failed for " + relative + ": " + purged.error.message);
