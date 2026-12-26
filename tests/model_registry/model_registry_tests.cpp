@@ -202,6 +202,9 @@ void testMigrationCreateAndRollback() {
             CHECK(runSqliteMigrations(cleanFp, all).ok);
             auto cleanFpValue = sqliteRegistrySchemaFingerprint(cleanFp);
             CHECK(cleanFpValue.ok && cleanFpValue.value == currentModelRegistrySchemaFingerprint());
+            auto cleanSnapshot = sqliteRegistrySchemaSnapshot(cleanFp);
+            CHECK(cleanSnapshot.ok && cleanSnapshot.value == currentModelRegistrySchemaSnapshot());
+            CHECK(cleanSnapshot.ok && cleanSnapshot.value.find("object|table|model_descriptors|") != std::string::npos);
             CHECK(validateSqliteRegistrySchema(cleanFp).ok);
             closeRaw(cleanFp);
         }
@@ -550,6 +553,13 @@ void testAllTablesAndBackupRestore() {
     }
     for (const auto &variant : badVariants) {
         const fs::path p = makeTamperedSchema(variant.name, variant.sql);
+        sqlite3 *badRaw = openRaw(p);
+        CHECK(badRaw != nullptr);
+        if (badRaw) {
+            auto badSnapshot = sqliteRegistrySchemaSnapshot(badRaw);
+            CHECK(badSnapshot.ok && badSnapshot.value != currentModelRegistrySchemaSnapshot());  // direct full-snapshot inequality test
+            closeRaw(badRaw);
+        }
         auto openedBad = SqliteModelRepository::open(pathU8(p));
         CHECK(!openedBad.ok && openedBad.error.code == ModelErrorCode::DatabaseError);
         auto rejected = repo->restoreFromBackup(pathU8(p));

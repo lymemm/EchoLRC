@@ -33,8 +33,12 @@ Result<void> runSqliteMigrations(sqlite3 *db, const std::vector<SqliteMigration>
 // foreign_key_list / index_list / index_info 的完整结构快照做规范化，再以稳定指纹标识。
 // 不是仅比较表名/列名：列类型、NOT NULL、DEFAULT、CHECK、外键、唯一/普通索引、trigger SQL
 // 的差异都会改变 fingerprint，恢复/启动时必须与 currentModelRegistrySchemaFingerprint() 完全一致。
+// 完整 canonical snapshot（逐字节比较的权威）；fingerprint 只是其稳定诊断 ID。
+Result<std::string> sqliteRegistrySchemaSnapshot(sqlite3 *db);
+const std::string &currentModelRegistrySchemaSnapshot();
 Result<std::string> sqliteRegistrySchemaFingerprint(sqlite3 *db);
 const std::string &currentModelRegistrySchemaFingerprint();
+// 比较完整 snapshot（不是只比较 FNV 指纹）；不一致返回 DatabaseError。
 Result<void> validateSqliteRegistrySchema(sqlite3 *db);
 
 }  // namespace echolrc

@@ -364,13 +364,11 @@ Result<void> runSqliteMigrations(sqlite3 *db, const std::vector<SqliteMigration>
     return Result<void>::success();
 }
 
-Result<std::string> sqliteRegistrySchemaFingerprint(sqlite3 *db) {
-    Result<std::string> snapshot = buildSchemaSnapshot(db);
-    if (!snapshot.ok) return snapshot;
-    return Result<std::string>::success(schemaFingerprintFromSnapshot(snapshot.value));
+Result<std::string> sqliteRegistrySchemaSnapshot(sqlite3 *db) {
+    return buildSchemaSnapshot(db);
 }
 
-const std::string &currentModelRegistrySchemaFingerprint() {
+const std::string &currentModelRegistrySchemaSnapshot() {
     static const std::string expected = []() {
         sqlite3 *reference = nullptr;
         if (sqlite3_open_v2(":memory:", &reference, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
@@ -378,27 +376,46 @@ const std::string &currentModelRegistrySchemaFingerprint() {
             return std::string("unavailable:reference-open-failed");
         }
         const Result<void> migrated = runSqliteMigrations(reference, builtinModelRegistryMigrations());
-        Result<std::string> fp = migrated.ok ? sqliteRegistrySchemaFingerprint(reference)
-                                             : Result<std::string>::failure(migrated.error.code, migrated.error.message);
+        Result<std::string> snapshot = migrated.ok ? buildSchemaSnapshot(reference)
+                                                   : Result<std::string>::failure(migrated.error.code, migrated.error.message);
         sqlite3_close_v2(reference);
-        if (!fp.ok) return std::string("unavailable:") + fp.error.message;
-        return fp.value;
+        if (!snapshot.ok) return std::string("unavailable:") + snapshot.error.message;
+        return snapshot.value;
     }();
     return expected;
 }
 
+Result<std::string> sqliteRegistrySchemaFingerprint(sqlite3 *db) {
+    Result<std::string> snapshot = sqliteRegistrySchemaSnapshot(db);
+    if (!snapshot.ok) return snapshot;
+    return Result<std::string>::success(schemaFingerprintFromSnapshot(snapshot.value));
+}
+
+const std::string &currentModelRegistrySchemaFingerprint() {
+    static const std::string fingerprint = []() {
+        const std::string &snapshot = currentModelRegistrySchemaSnapshot();
+        if (snapshot.rfind("unavailable:", 0) == 0) return snapshot;
+        return schemaFingerprintFromSnapshot(snapshot);
+    }();
+    return fingerprint;
+}
+
 Result<void> validateSqliteRegistrySchema(sqlite3 *db) {
-    Result<std::string> actual = sqliteRegistrySchemaFingerprint(db);
-    if (!actual.ok) return Result<void>::failure(actual.error.code, "schema fingerprint failed: " + actual.error.message);
-    const std::string &expected = currentModelRegistrySchemaFingerprint();
+    // v0.6.6 Phase 2 fix3：比较完整 canonical Schema Snapshot（逐字节），不是只比较 FNV-1a 诊断指纹。
+    // FNV-1a 无密码学抗碰撞保证，只能用于日志/UI；即使人为构造出相同指纹，snapshot 不同仍必须拒绝。
+    Result<std::string> actual = sqliteRegistrySchemaSnapshot(db);
+    if (!actual.ok) return Result<void>::failure(actual.error.code, "schema snapshot failed: " + actual.error.message);
+    const std::string &expected = currentModelRegistrySchemaSnapshot();
     if (expected.rfind("unavailable:", 0) == 0) {
-        return Result<void>::failure(ModelErrorCode::DatabaseError, "cannot compute expected schema fingerprint: " + expected);
+        return Result<void>::failure(ModelErrorCode::DatabaseError, "cannot compute expected schema snapshot: " + expected);
     }
     if (actual.value != expected) {
+        const std::string actualFp = schemaFingerprintFromSnapshot(actual.value);
+        const std::string expectedFp = schemaFingerprintFromSnapshot(expected);
         return Result<void>::failure(ModelErrorCode::DatabaseError,
-                                     "schema fingerprint mismatch: expected " + expected + ", actual " + actual.value);
+                                     "schema fingerprint mismatch (full snapshot differs): expected " + expectedFp +
+                                         ", actual " + actualFp);
     }
     return Result<void>::success();
 }
-
 }  // namespace echolrc
