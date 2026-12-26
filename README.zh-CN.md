@@ -82,7 +82,7 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 - **修复拖入自动识别**：文件拖到任务队列/窗口后只入队，不再自动开始识别；需手动点击「开始识别」。
 - **底部暂停生效**：点击暂停会中止当前正在运行的识别并把该任务退回待处理（显示已暂停）；再次点击「继续」从头重新识别。此前暂停只阻止领取下一个任务，当前任务仍在跑，所以看起来无效。
 - **修复点击播放闪退**：`onPlayerPosition` 调用了恒为空指针的 `centralWidget()->findChild(...)`，播放一开始在 Qt6Core.dll `qt_qFindChild_helper`（偏移 0xc5404）访问冲突崩溃；现改为在 MainWindow 上 `findChild`。
-- 版本升至 **0.6.3**（Android versionCode 11）；功能与 0.6.0 相同（Qwen3-ASR Q8_0/Q4_K_M + Silero VAD 句级时间等）。0.6.0 的 Release 已撤回，请使用 0.6.3。
+- 版本升至 **0.6.3**（Android versionCode 12）；功能与 0.6.0 相同（Qwen3-ASR Q8_0/Q4_K_M + Silero VAD 句级时间等）。0.6.0 的 Release 已撤回，请使用 0.6.3。
 
 - 界面：任务列表逐项勾选 + 全选（开始识别只跑勾选项，识别中禁止改勾选）；新增「停止」；「移除勾选」批量移除并去掉清空按钮；识别参数移入「设置 → 首选项…」左右分栏对话框（即时生效，运行中禁用）；默认布局播放器固定在右下；帮助 → 模型下载…页面。
 
@@ -421,8 +421,8 @@ python scripts/linux/build_packages.py `
 | 真实 whisper.cpp 推理（Windows 内置源码，ggml-tiny-q5_1.bin） | ✅ 中文 MP3（4.85s）识别 2 句：「今天天氣很好」「我們一起去公園散步吧」；英文 M4A（9.35s）识别输出 1 段；**批量模式 7/7 全部成功**；修复 abort 回调 bug 后在 Debian 13 也通过 |
 | MP3 ID3v2 USLT + SYLT 写入/读取 | ✅ `echolrc embed` 写入后 `echolrc inspect` 回读 USLT 全文 + SYLT 2 句时间/文本；生成 `*.bak` |
 | Windows GUI 渲染 | ✅ v0.6.3 `--screenshot`（1420×880 深/浅、900×580 窄窗、标签页/自定义）：六个可停靠工具窗口（项目目录树、任务队列、识别参数、播放器、时间轴、歌词校对）全部渲染并可持久化；停靠/标签/浮动/隐藏布局经隔离 `ui/dockState` 往返恢复。无可用 vision 模型，未做人工观感评审；真实鼠标拖拽手感需人工确认 |
-| Windows 安装包 | ✅ NSIS 3.11 编译成功 `EchoLRC-0.6.3-win64-setup.exe`（约 977 MiB / 1,024,242,474 字节，7-Zip 校验 `Everything is Ok`，5960 个文件；GUI/CLI 含 ggml Vulkan 后端 + Qwen3-ASR Q8_0），含 GUI/CLI、FFmpeg、sherpa-onnx DLL、嵌入式 Python 3.12 + faster-whisper 运行时、Qwen3-ASR-0.6B-Q8_0（850,423,456 字节）+ silero-vad-v6.2-F32.gguf + transcribe.cpp 运行时 DLL、tiny 回退模型、文档、卸载程序。⚠️ 本机为受限非管理员环境，未做静默安装自动化验证；建议在普通桌面双击完成安装→运行→卸载 |
-| Android APK | ✅ v0.6.3 `EchoLRC-0.6.3-arm64-v8a-release.apk`（666,617,802 字节，正式签名 v2/v3，内置 Q4_K_M 590MB + Silero VAD + transcribe.cpp arm64 .so）；`aapt dump badging`：versionCode 11、versionName 0.6.3、arm64-v8a、无 INTERNET。⚠️ 0.5.0 APK 曾在真机（25079RPDCC / Android 17）覆盖安装并冷启动成功；0.6.3 打发布包时 `adb devices` 无设备，仅做 apksigner/aapt 静态校验，未在真机安装 |
+| Windows 安装包 | ✅ NSIS 3.11 编译成功 `EchoLRC-0.6.3-win64-setup.exe`（约 977 MiB / 1,025,295,521 字节，7-Zip 校验 `Everything is Ok`，5960 个文件；GUI/CLI 含 ggml Vulkan 后端 + Qwen3-ASR Q8_0），含 GUI/CLI、FFmpeg、sherpa-onnx DLL、嵌入式 Python 3.12 + faster-whisper 运行时、Qwen3-ASR-0.6B-Q8_0（850,423,456 字节）+ silero-vad-v6.2-F32.gguf + transcribe.cpp 运行时 DLL、tiny 回退模型、文档、卸载程序。⚠️ 本机为受限非管理员环境，未做静默安装自动化验证；建议在普通桌面双击完成安装→运行→卸载 |
+| Android APK | ✅ v0.6.3 `EchoLRC-0.6.3-arm64-v8a-release.apk`（666,636,673 字节，正式签名 v2/v3，内置 Q4_K_M 590MB + Silero VAD + transcribe.cpp arm64 .so）；`aapt dump badging`：versionCode 12、versionName 0.6.3、arm64-v8a、无 INTERNET。⚠️ 0.5.0 APK 曾在真机（25079RPDCC / Android 17）覆盖安装并冷启动成功；0.6.3 打发布包时 `adb devices` 无设备，仅做 apksigner/aapt 静态校验，未在真机安装 |
 | Linux x86_64 ELF | ✅ Zig 交叉编译成功，ELF64 x86_64，glibc 需求 ≤2.28 |
 | Linux ARM64 ELF | ✅ Zig 交叉编译成功（`-DGGML_CPU_REPACK=OFF`），ELF64 AArch64（machine=183） |
 | Linux deb/rpm | ✅ 4 个包生成成功；解析 deb 确认架构 amd64/arm64、依赖 ffmpeg、postinst、文件清单（`/usr/bin/echolrc-cli`、`/usr/bin/echolrc` 相对符号链接、`/usr/share/echolrc/models/ggml-tiny-q5_1.bin`、文档）；rpm 有合法 lead/header、x86_64/aarch64 字符串。✅ **在真实 Debian 13 (trixie) x86_64 虚拟机（SSH，4 vCPU / 2 GB）上 `sudo dpkg -i echolrc_0.6.3_amd64.deb` 安装成功**：`echolrc doctor`、中文 MP3 识别 2 句、显式 zh/en 识别、`batch` 混合 MP3/FLAC/M4A 且 `--language auto` 自动检测中/英文 3/3 并写入嵌套目录 LRC+SRT、`lrc` 转换、`config set/show`、`embed` + `inspect` 回读 USLT+SYLT 及 `.bak` 均通过。⚠️ ARM64 包与 RPM 未在对应真机安装运行 |
