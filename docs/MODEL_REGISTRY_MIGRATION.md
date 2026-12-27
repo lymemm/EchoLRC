@@ -1,6 +1,6 @@
 # EchoLRC v0.6.6 Phase 1 — 模型迁移、文件事务与恢复方案
 
-> 状态：**Phase 1 设计 + 审查后修订；Phase 3 已实现 C++ LocalModelFileStore/ObjectStore、import/delete journal recovery、引用安全 GC（见 IMPLEMENTATION_PLAN §13）；旧用户模型批量迁移、Android SAF/JNI adapter 与 Resolver/Lease 仍为后续设计，未实现**；基线 `9bec5bd` / v0.6.5.3。
+> 状态：**Phase 1 设计 + 审查后修订（历史基线 `9bec5bd` / v0.6.5.3）。当前 main：Phase 3 已实现 C++ LocalModelFileStore/ObjectStore、import/delete journal recovery、引用安全 GC，并完成 fix1/fix2 生命周期锁/符号链接/Windows reparse 收尾；运行时 0.6.6（未打 tag）。** 旧用户模型批量迁移、Android SAF/JNI adapter、真实 ModelLease、Resolver/UI 仍为后续设计，未实现。
 > 配套：`MODEL_REGISTRY_ARCHITECTURE.md`、`MODEL_REGISTRY_DATABASE.md`、`MODEL_REGISTRY_IMPLEMENTATION_PLAN.md`。
 
 ## 1. 迁移原则与范围

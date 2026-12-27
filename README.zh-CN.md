@@ -64,7 +64,8 @@ UI 层（Qt 桌面 GUI / Android Java+JNI）
 **Phase 2 冻结、Phase 3 核心文件存储落地；Phase 3 fix1 修复并发生命周期、符号链接、目录 fsync 与 Repository 操作不变量。运行时版本升至 0.6.6（Android versionCode 18）。**
 
 - 新增 `ModelFileStore` / `ObjectStore` / 流式 SHA-256 / import-delete 操作日志恢复 / 引用安全 GC（147 checks，见 `docs/MODEL_REGISTRY_IMPLEMENTATION_PLAN.md` §13）。
-- Phase 3 fix1：同一 models root 的 import/delete/recover/GC/reconcile 使用统一事务锁（进程内 + 跨进程 `.locks/store.lock`）；POSIX 用 `openat`/`O_NOFOLLOW`/`O_EXCL`/`linkat`，Windows 检查 reparse point 并独占创建；目录 fsync 区分不支持降级与真实 I/O 错误；Repository 校验操作类型、阶段和关联字段；测试总数 225 checks（见 §14）。
+- Phase 3 fix1：同一 models root 的 import/delete/recover/GC/reconcile 使用统一事务锁（进程内 + 跨进程 `.locks/store.lock`）；POSIX 用 `openat`/`O_NOFOLLOW`/`O_EXCL`/`linkat`，Windows 检查 reparse point 并独占创建；目录 fsync 区分不支持降级与真实 I/O 错误；Repository 校验操作类型、阶段和关联字段；测试 225 checks（§14）；fix2 后 265 checks（Windows 本地，见 §15）。
+- fix2 收尾：`.locks` 与 `store.lock` 防 symlink/reparse；真实子进程跨进程锁测试；并发测试改为显式 lock 事件等待（移除固定 sleep）；Windows 目录句柄 guard（不共享 DELETE）阻止目录替换，junction 实际覆盖目录 reparse 测试；Windows no-replace 发布改用 `MOVEFILE_WRITE_THROUGH` 并移除被忽略的目录同步调用；模型测试 265 checks（Windows 本地；Linux 额外执行文件 symlink 子场景）。
 - 仍未接入：真实 `ModelLease`（目前仅门禁回调）、Android JNI/SAF 新文件存储 adapter 与真机 C++ 测试、旧模型库批量迁移、Inspector/格式识别、Resolver、模型管理 UI。Phase 3 核心库完成不等于用户可用模型管理流程完成。
 - 版本统一为 **0.6.6**（Android versionCode 18），尚未打 tag / 正式打包。
 

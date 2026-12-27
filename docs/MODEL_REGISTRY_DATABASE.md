@@ -1,6 +1,6 @@
 # EchoLRC v0.6.6 Phase 1 — ModelRegistry 数据库与存储设计
 
-> 状态：**Phase 2 已实现 schema v1 / migration runner / SqliteModelRepository / 备份恢复，并已按审查意见修订**（基线 `9bec5bd` / v0.6.5.3）。实际代码：`include/echolrc/model/` 与 `src/core/model/`、`third_party/sqlite/`；本文件同步为实际实现。
+> 状态：**Phase 2 已实现 schema v1 / migration runner / SqliteModelRepository / 备份恢复并冻结；历史基线 `9bec5bd` / v0.6.5.3。当前 main 已进入 Phase 3 + fix1/fix2，运行时 0.6.6（未打 tag）。** 实际代码：`include/echolrc/model/` 与 `src/core/model/`、`third_party/sqlite/`；本文件同步为实际实现。
 > 历史审计事实（`e2387e2` Phase 1 之前）：仓库没有 SQLite 代码或依赖。Phase 2 已把 SQLite 3.55.0 amalgamation 放入 `third_party/sqlite/` 并加入 `ASRCORE_SOURCES`（现在 `CMakeLists.txt` 与 `.github` CI 都编译它）。本文 §3 的 DDL 与实现一致。
 > 配套：`MODEL_REGISTRY_ARCHITECTURE.md`（领域对象/职责）、`MODEL_REGISTRY_MIGRATION.md`（文件与旧数据迁移）、`MODEL_REGISTRY_IMPLEMENTATION_PLAN.md`（阶段/测试/文件清单）。
 

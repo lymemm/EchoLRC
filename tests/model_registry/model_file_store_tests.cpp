@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -15,12 +16,33 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <process.h>
+#include <windows.h>
+#else
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 using namespace echolrc;
 namespace fs = std::filesystem;
 
 namespace {
 int gChecks = 0;
 int gFailures = 0;
+std::string gSelfPath;
+
+bool waitForFlag(const std::atomic<bool> &flag, int timeoutMs = 15000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    while (!flag.load()) {
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
 
 void checkImpl(bool condition, const char *file, int line, const std::string &expression) {
     ++gChecks;
@@ -421,7 +443,7 @@ void testLifecycleConcurrencyAndTransactionLock() {
         // 第二个 Store/Service 指向同一 root：锁按 canonical root 在实例间共享。
         LocalModelFileStore store2(f.store->modelsRoot());
         ModelFileService service2(*f.repo, store2);
-        std::atomic<bool> gcEntered{false}, allowGc{false}, importDone{false};
+        std::atomic<bool> gcEntered{false}, allowGc{false}, importDone{false}, importAttempted{false}, importAcquired{false};
         bool gcOk = false, importOk = false; std::string importError;
         ModelFileStoreFaults gcFaults;
         gcFaults.checkpoint = [&](const std::string &s) {
@@ -431,16 +453,23 @@ void testLifecycleConcurrencyAndTransactionLock() {
             }
         };
         std::thread gcThread([&]() { gcOk = service2.collectGarbage(gcFaults).ok; });
-        for (int i = 0; i < 20000 && !gcEntered.load(); ++i) std::this_thread::yield();
-        CHECK(gcEntered.load());
+        CHECK(waitForFlag(gcEntered));
+        ModelFileStoreFaults importFaults;
+        importFaults.checkpoint = [&](const std::string &s) {
+            if (s == "import:before-lock") importAttempted.store(true);
+            if (s == "import:after-lock") importAcquired.store(true);
+        };
         std::thread importThread([&]() {
-            auto r = f.service->importFile(u8(src), desc, "inst-race-gc");
+            auto r = f.service->importFile(u8(src), desc, "inst-race-gc", importFaults);
             importOk = r.ok; if (!r.ok) importError = r.error.message; importDone.store(true);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        // 显式事件同步：等待 import 线程确认已开始申请锁（before-lock），此时它不可能已获得锁（after-lock）。
+        CHECK(waitForFlag(importAttempted));
+        CHECK(!importAcquired.load());
         CHECK(!importDone.load());  // 没有共享锁时 import 会在 GC 暂停期间完成
         allowGc.store(true);
         gcThread.join(); importThread.join();
+        CHECK(importAcquired.load());
         CHECK(gcOk); CHECK(importOk);
         if (!importOk) std::cerr << "[race-gc] import error: " << importError << "\n";
         auto inst = f.repo->getInstance("inst-race-gc");
@@ -457,7 +486,7 @@ void testLifecycleConcurrencyAndTransactionLock() {
         const fs::path src = f.root / "race-delete.bin"; writeBytes(src, data);
         const auto oldDesc = makeDescriptor("race-old", sha, data.size());
         CHECK(f.service->importFile(u8(src), oldDesc, "inst-race-old").ok);
-        std::atomic<bool> deletePaused{false}, allowDelete{false}, importDone{false};
+        std::atomic<bool> deletePaused{false}, allowDelete{false}, importDone{false}, importAttempted{false}, importAcquired{false};
         bool deleteOk = false, importOk = false;
         ModelFileStoreFaults deleteFaults;
         deleteFaults.checkpoint = [&](const std::string &s) {
@@ -467,17 +496,23 @@ void testLifecycleConcurrencyAndTransactionLock() {
             }
         };
         std::thread deleteThread([&]() { deleteOk = f.service->deleteInstance("inst-race-old", deleteFaults).ok; });
-        for (int i = 0; i < 20000 && !deletePaused.load(); ++i) std::this_thread::yield();
-        CHECK(deletePaused.load());
+        CHECK(waitForFlag(deletePaused));
         const auto newDesc = makeDescriptor("race-new", sha, data.size());
+        ModelFileStoreFaults importFaults;
+        importFaults.checkpoint = [&](const std::string &s) {
+            if (s == "import:before-lock") importAttempted.store(true);
+            if (s == "import:after-lock") importAcquired.store(true);
+        };
         std::thread importThread([&]() {
-            importOk = f.service->importFile(u8(src), newDesc, "inst-race-new").ok;
+            importOk = f.service->importFile(u8(src), newDesc, "inst-race-new", importFaults).ok;
             importDone.store(true);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        CHECK(waitForFlag(importAttempted));
+        CHECK(!importAcquired.load());
         CHECK(!importDone.load());
         allowDelete.store(true);
         deleteThread.join(); importThread.join();
+        CHECK(importAcquired.load());
         CHECK(deleteOk); CHECK(importOk);
         CHECK(!f.repo->getInstance("inst-race-old").value.has_value());
         auto inst = f.repo->getInstance("inst-race-new");
@@ -614,14 +649,43 @@ void testRepositoryOperationInvariants() {
 bool createDirSymlinkOrSkip(const fs::path &target, const fs::path &link, const char *what) {
     std::error_code ec;
     fs::create_directory_symlink(target, link, ec);
-    if (ec) { std::cout << "[skip] " << what << ": symlink creation not permitted (" << ec.message() << ")\n"; return false; }
+    if (ec) {
+#ifdef _WIN32
+        // 先尝试 Windows 10+ Developer Mode 允许的非提权符号链接 API（ALLOW_UNPRIVILEGED_CREATE=0x2）。
+        if (CreateSymbolicLinkW(link.c_str(), target.c_str(), SYMBOLIC_LINK_FLAG_DIRECTORY | 0x2u) != 0) {
+            std::cout << "[symlink] " << what << ": created unprivileged Windows directory symlink for test\n";
+            return true;
+        }
+        // Windows 普通权限通常不能创建 symlink，但 junction（目录 reparse point）无需管理员权限；
+        // 使用 junction 让 Windows 本机/CI 也能实际覆盖目录 reparse point 攻击路径。
+        const std::string command = "cmd /c mklink /J \"" + link.u8string() + "\" \"" + target.u8string() + "\" >nul 2>nul";
+        if (std::system(command.c_str()) == 0 && fs::exists(link)) {
+            std::cout << "[junction] " << what << ": created Windows junction for reparse-point test\n";
+            return true;
+        }
+#endif
+        std::cout << "[skip] " << what << ": symlink creation not permitted (" << ec.message() << ")\n"; return false;
+    }
     return true;
 }
 
 bool createFileSymlinkOrSkip(const fs::path &target, const fs::path &link, const char *what) {
     std::error_code ec;
     fs::create_symlink(target, link, ec);
-    if (ec) { std::cout << "[skip] " << what << ": symlink creation not permitted (" << ec.message() << ")\n"; return false; }
+    if (ec) {
+#ifdef _WIN32
+        if (CreateSymbolicLinkW(link.c_str(), target.c_str(), 0x2u) != 0) {
+            std::cout << "[symlink] " << what << ": created unprivileged Windows file symlink for test\n";
+            return true;
+        }
+        const std::string command = "cmd /c mklink \"" + link.u8string() + "\" \"" + target.u8string() + "\" >nul 2>nul";
+        if (std::system(command.c_str()) == 0 && fs::exists(link)) {
+            std::cout << "[symlink] " << what << ": created Windows file symlink for test\n";
+            return true;
+        }
+#endif
+        std::cout << "[skip] " << what << ": file symlink creation not permitted (" << ec.message() << ")\n"; return false;
+    }
     return true;
 }
 
@@ -696,9 +760,185 @@ void testSymlinkAndDirectorySafety() {
     std::cout << "[ok] symlink/directory safety (staging dir, staging target, object target, quarantine dir)\n";
 }
 
+// 真实子进程启动（不经过 shell 引号解析）：Windows _spawnv / POSIX fork+execv。
+int runChildProcess(const std::string &executable, const std::vector<std::string> &args) {
+#ifdef _WIN32
+    std::vector<const char *> argv;
+    argv.push_back(executable.c_str());
+    for (const auto &a : args) argv.push_back(a.c_str());
+    argv.push_back(nullptr);
+    return _spawnv(_P_WAIT, executable.c_str(), argv.data());
+#else
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+        std::vector<char *> argv;
+        argv.push_back(const_cast<char *>(executable.c_str()));
+        for (const auto &a : args) argv.push_back(const_cast<char *>(a.c_str()));
+        argv.push_back(nullptr);
+        ::execv(executable.c_str(), argv.data());
+        ::_exit(127);
+    }
+    if (pid < 0) return -1;
+    int status = 0;
+    if (::waitpid(pid, &status, 0) < 0) return -1;
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return -1;
+#endif
+}
+
+void testLockPathSymlinkSafety() {
+    // P0: .locks 目录本身为 symlink/junction 时必须拒绝取得锁，不能把 store.lock 创建到外部目录。
+    {
+        Fixture f("lock-dir-symlink");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto outside = f.root / "outside-locks"; std::error_code ec; fs::create_directories(outside, ec);
+        if (createDirSymlinkOrSkip(outside, f.root / "models" / ".locks", ".locks dir symlink/junction")) {
+            LocalModelFileStore store(f.store->modelsRoot());
+            auto tx = store.beginExclusiveTransaction();
+            CHECK(!tx.ok);
+            CHECK(fs::is_empty(outside));
+            CHECK(!fs::exists(outside / "store.lock"));
+        }
+    }
+    // P0: store.lock 本身为 symlink 时拒绝；无 symlink 权限时验证非普通文件（目录）同样被拒绝。
+    {
+        Fixture f("lock-file-symlink");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto lockDir = f.root / "models" / ".locks"; std::error_code ec; fs::create_directories(lockDir, ec);
+        const auto victim = f.root / "victim-lock.txt";
+        const std::vector<unsigned char> sentinel = {'V', 'I', 'C', 'T', 'I', 'M', '-', 'L', 'O', 'C', 'K'};
+        writeBytes(victim, sentinel);
+        const auto linkPath = lockDir / "store.lock";
+        if (createFileSymlinkOrSkip(victim, linkPath, "store.lock symlink")) {
+            LocalModelFileStore store(f.store->modelsRoot());
+            auto tx = store.beginExclusiveTransaction();
+            CHECK(!tx.ok);
+            CHECK(readBytes(victim) == sentinel);
+            CHECK(fs::is_symlink(linkPath));
+        } else {
+            fs::remove_all(linkPath, ec);
+            fs::create_directory(linkPath, ec);
+            LocalModelFileStore store(f.store->modelsRoot());
+            auto tx = store.beginExclusiveTransaction();
+            CHECK(!tx.ok);
+            CHECK(fs::is_directory(linkPath));
+        }
+    }
+    // `.locks` 是普通文件而非目录时也必须失败。
+    {
+        Fixture f("lock-path-not-dir");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        writeBytes(f.root / "models" / ".locks", {'x'});
+        LocalModelFileStore store(f.store->modelsRoot());
+        auto tx = store.beginExclusiveTransaction();
+        CHECK(!tx.ok);
+    }
+    std::cout << "[ok] lock path safety (.locks symlink/junction, store.lock symlink/non-regular, .locks not directory)\n";
+}
+
+void testCrossProcessStoreLock() {
+    Fixture f("cross-process-lock");
+    CHECK(f.openFresh()); if (!f.repo) return;
+    if (gSelfPath.empty()) { std::cout << "[skip] cross-process lock: executable path unavailable\n"; return; }
+    const auto data = sampleData(180 * 1024 + 7, 59);
+    const std::string sha = shaOf(data);
+    const fs::path src = f.root / "cross.bin"; writeBytes(src, data);
+    const auto desc = makeDescriptor("cross-process-model", sha, data.size());
+    const fs::path ready = f.root / "lock-ready.txt";
+    const fs::path release = f.root / "lock-release.txt";
+    int childStatus = -1;
+    std::thread childThread([&]() {
+        childStatus = runChildProcess(gSelfPath, {"--hold-store-lock", f.store->modelsRoot(), u8(ready), u8(release), "15000"});
+    });
+    bool readySeen = false;
+    for (int i = 0; i < 1000 && !readySeen; ++i) {
+        if (fs::exists(ready)) readySeen = true;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(readySeen);
+    if (!readySeen) {
+        { std::ofstream r(release, std::ios::binary | std::ios::trunc); r << "release"; }
+        childThread.join();
+        return;
+    }
+    std::atomic<bool> importAttempted{false}, importAcquired{false}, importDone{false};
+    bool importOk = false;
+    ModelFileStoreFaults importFaults;
+    importFaults.checkpoint = [&](const std::string &s) {
+        if (s == "import:before-lock") importAttempted.store(true);
+        if (s == "import:after-lock") importAcquired.store(true);
+    };
+    std::thread importThread([&]() {
+        importOk = f.service->importFile(u8(src), desc, "inst-cross-process", importFaults).ok;
+        importDone.store(true);
+    });
+    CHECK(waitForFlag(importAttempted));
+    CHECK(!importAcquired.load());  // 另一个进程持锁，本进程 import 不得取得锁/完成
+    CHECK(!importDone.load());
+    { std::ofstream r(release, std::ios::binary | std::ios::trunc); r << "release"; }
+    childThread.join();
+    importThread.join();
+    CHECK(childStatus == 0);
+    CHECK(importAcquired.load());
+    CHECK(importOk);
+    auto inst = f.repo->getInstance("inst-cross-process");
+    CHECK(inst.ok && inst.value && inst.value->integrity == ModelIntegrityStatus::Ready);
+    CHECK(f.store->objectExists(sha, data.size()).ok && f.store->objectExists(sha, data.size()).value);
+    std::cout << "[ok] cross-process store lock (child process holds .locks/store.lock; import waits; release resumes)\n";
+}
+
+void testWindowsDirectoryReplacementRace() {
+#ifdef _WIN32
+    Fixture f("windows-dir-replace-race");
+    CHECK(f.openFresh()); if (!f.repo) return;
+    const auto data = sampleData(140 * 1024 + 9, 61);
+    const fs::path src = f.root / "win-race.bin"; writeBytes(src, data);
+    const auto desc = makeDescriptor("win-race-model", shaOf(data), data.size());
+    std::atomic<bool> entered{false}, allow{false};
+    bool importOk = false;
+    ModelFileStoreFaults faults;
+    faults.checkpoint = [&](const std::string &s) {
+        if (s == "stage:before-write") {
+            entered.store(true);
+            while (!allow.load()) std::this_thread::yield();
+        }
+    };
+    std::thread importThread([&]() { importOk = f.service->importFile(u8(src), desc, "inst-win-race", faults).ok; });
+    CHECK(waitForFlag(entered));
+    // Windows guard 持有 staging 目录句柄（不共享 DELETE）：staging 目录不能被重命名替换。
+    std::error_code ec;
+    fs::rename(f.root / "models" / "staging", f.root / "staging-swapped", ec);
+    CHECK(static_cast<bool>(ec));
+    CHECK(fs::is_directory(f.root / "models" / "staging"));
+    allow.store(true);
+    importThread.join();
+    CHECK(importOk);
+    CHECK(f.store->objectExists(shaOf(data), data.size()).ok && f.store->objectExists(shaOf(data), data.size()).value);
+    CHECK(f.repo->getInstance("inst-win-race").ok && f.repo->getInstance("inst-win-race").value.has_value());
+    std::cout << "[ok] Windows staging directory replacement blocked by held directory handle\n";
+#else
+    std::cout << "[info] Windows-specific directory replacement race test skipped on POSIX (openat dirfd used)\n";
+#endif
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--hold-store-lock") {
+        // 跨进程锁测试子进程：取得同一 models root 的 store.lock，写 ready 文件，等 release 文件出现后退出释放锁。
+        if (argc < 6) return 2;
+        LocalModelFileStore store(argv[2]);
+        auto tx = store.beginExclusiveTransaction();
+        if (!tx.ok) { std::cerr << "child cannot acquire store lock: " << tx.error.message << "\n"; return 3; }
+        { std::ofstream ready(argv[3], std::ios::binary | std::ios::trunc); ready << "ready"; }
+        const int timeoutMs = std::atoi(argv[5]);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+        while (std::chrono::steady_clock::now() < deadline && !fs::exists(fs::u8path(argv[4]))) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        return 0;
+    }
+    gSelfPath = fs::absolute(fs::u8path(argv[0])).u8string();
     testSha256Vectors();
     testContentAddressedImportSharedDeleteAndLease();
     testHashSizeErrorsAndConcurrentImport();
@@ -707,6 +947,9 @@ int main() {
     testLifecycleConcurrencyAndTransactionLock();
     testRepositoryOperationInvariants();
     testSymlinkAndDirectorySafety();
+    testLockPathSymlinkSafety();
+    testCrossProcessStoreLock();
+    testWindowsDirectoryReplacementRace();
     if (gFailures == 0) {
         std::cout << "ModelFileStore Phase 3 tests passed (" << gChecks << " checks)\n";
         return 0;

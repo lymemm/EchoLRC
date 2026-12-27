@@ -148,10 +148,12 @@ ModelFileService::ModelFileService(SqliteModelRepository &repository, IModelFile
 
 Result<ModelInstance> ModelFileService::importFile(const std::string &sourcePath, const ModelDescriptor &descriptor,
                                                    const std::string &instanceId, const ModelFileStoreFaults &faults) {
+    if (faults.checkpoint) faults.checkpoint("import:before-lock");
     auto lockResult = fileStore_.beginExclusiveTransaction();
     if (!lockResult.ok) return Result<ModelInstance>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
     auto storeTransaction = std::move(lockResult.value);
     (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
+    if (faults.checkpoint) faults.checkpoint("import:after-lock");
     const Result<void> descValid = validateModelDescriptor(descriptor);
     if (!descValid.ok) return Result<ModelInstance>::failure(descValid.error.code, descValid.error.message);
     if (!validInstanceId(instanceId)) return Result<ModelInstance>::failure(ModelErrorCode::InvalidMetadata, "invalid instanceId");
@@ -241,10 +243,12 @@ Result<ModelInstance> ModelFileService::importFile(const std::string &sourcePath
 }
 
 Result<void> ModelFileService::deleteInstance(const std::string &instanceId, const ModelFileStoreFaults &faults) {
+    if (faults.checkpoint) faults.checkpoint("delete:before-lock");
     auto lockResult = fileStore_.beginExclusiveTransaction();
     if (!lockResult.ok) return Result<void>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
     auto storeTransaction = std::move(lockResult.value);
     (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
+    if (faults.checkpoint) faults.checkpoint("delete:after-lock");
     auto got = repository_.getInstance(instanceId);
     if (!got.ok) return Result<void>::failure(got.error.code, got.error.message);
     if (!got.value) return Result<void>::failure(ModelErrorCode::NotFound, "model instance not found: " + instanceId);
@@ -320,10 +324,12 @@ Result<void> ModelFileService::deleteInstance(const std::string &instanceId, con
 }
 
 Result<int> ModelFileService::recoverPendingOperations(const ModelFileStoreFaults &faults) {
+    if (faults.checkpoint) faults.checkpoint("recover:before-lock");
     auto lockResult = fileStore_.beginExclusiveTransaction();
     if (!lockResult.ok) return Result<int>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
     auto storeTransaction = std::move(lockResult.value);
     (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
+    if (faults.checkpoint) faults.checkpoint("recover:after-lock");
     auto opsRes = repository_.listOperations();
     if (!opsRes.ok) return Result<int>::failure(opsRes.error.code, opsRes.error.message);
     int actions = 0;
@@ -526,10 +532,12 @@ Result<int> ModelFileService::reconcileInstances() {
 }
 
 Result<int> ModelFileService::collectGarbage(const ModelFileStoreFaults &faults) {
+    if (faults.checkpoint) faults.checkpoint("gc:before-lock");
     auto lockResult = fileStore_.beginExclusiveTransaction();
     if (!lockResult.ok) return Result<int>::failure(lockResult.error.code, "acquire ObjectStore transaction lock failed: " + lockResult.error.message);
     auto storeTransaction = std::move(lockResult.value);
     (void)storeTransaction;  // RAII：覆盖整个 import/delete/recover/GC/reconcile 生命周期事务
+    if (faults.checkpoint) faults.checkpoint("gc:after-lock");
     auto instances = repository_.listInstances();
     if (!instances.ok) return Result<int>::failure(instances.error.code, instances.error.message);
     auto operations = repository_.listOperations();

@@ -80,19 +80,6 @@ bool syncFile(const fs::path &path) {
 #endif
 }
 
-bool syncDirectory(const fs::path &path) {
-#ifdef _WIN32
-    (void)path;  // Windows MoveFileEx 发布 + 文件 FlushFileBuffers；目录 fsync 不适用
-    return true;
-#else
-    const int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return true;  // 某些 Android/FUSE 文件系统不支持目录 fsync：不把成功发布变成失败
-    const int rc = ::fsync(fd);
-    ::close(fd);
-    return rc == 0 || errno == EINVAL || errno == ENOTSUP;
-#endif
-}
-
 Result<void> ensureDir(const fs::path &path) {
     std::error_code ec;
     fs::create_directories(path, ec);
@@ -133,34 +120,82 @@ Result<void> hashAndSizeFile(const fs::path &path, const std::string &what, std:
 }
 
 #ifdef _WIN32
-// v0.6.6 Phase 3 fix1：Windows 目录组件 reparse point / symlink 检查。
-// Windows 没有 openat；先逐级验证/创建目录组件（拒绝 FILE_ATTRIBUTE_REPARSE_POINT），
-// 目标文件用 CREATE_NEW / _O_EXCL 独占创建、no-replace MoveFileEx 发布，绝不覆盖已有/symlink 目标。
+// v0.6.6 Phase 3 fix2：Windows 目录组件句柄保护。
+// Windows 没有 openat；改用 FILE_FLAG_OPEN_REPARSE_POINT 打开目录并验证句柄属性，
+// 且使用不含 FILE_SHARE_DELETE 的共享模式，使该目录在 guard 生命周期内不能被 rename/delete/replace。
+// 这消除了“检查 reparse point 后路径被替换再执行路径操作”的目录替换竞态；句柄在操作结束才释放。
+// 文件层仍用 O_EXCL/CREATE_NEW 独占创建与 no-replace + MOVEFILE_WRITE_THROUGH 发布，绝不覆盖已有/symlink 目标。
 bool windowsIsReparsePoint(const fs::path &path) {
     const DWORD attr = GetFileAttributesW(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
 
-Result<void> ensureWindowsSafeDirChain(const fs::path &root, const std::vector<std::wstring> &components) {
+struct WindowsDirChain {
+    std::vector<HANDLE> handles;
+    ~WindowsDirChain() {
+        for (HANDLE h : handles) if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+};
+
+// 打开目录并检查 reparse point；打开后保持句柄不共享 DELETE，阻止目录被重命名/替换/删除。
+Result<HANDLE> openWindowsDirHandle(const fs::path &path) {
+    HANDLE h = CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | SYNCHRONIZE | FILE_READ_ATTRIBUTES,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        return Result<HANDLE>::failure(ModelErrorCode::FileOperationFailed,
+                                       "cannot open Windows directory safely " + path.u8string() + " (winerror " + std::to_string(GetLastError()) + ")");
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info)) {
+        const DWORD err = GetLastError();
+        CloseHandle(h);
+        return Result<HANDLE>::failure(ModelErrorCode::FileOperationFailed,
+                                       "cannot inspect Windows directory handle " + path.u8string() + " (winerror " + std::to_string(err) + ")");
+    }
+    if ((info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        CloseHandle(h);
+        return Result<HANDLE>::failure(ModelErrorCode::FileOperationFailed,
+                                       "unsafe Windows directory component (reparse point/symlink or not directory): " + path.u8string());
+    }
+    return Result<HANDLE>::success(h);
+}
+
+Result<std::shared_ptr<WindowsDirChain>> ensureWindowsSafeDirChain(const fs::path &root, const std::vector<std::wstring> &components) {
+    std::error_code ec;
+    fs::create_directories(root, ec);
+    if (ec) return Result<std::shared_ptr<WindowsDirChain>>::failure(ModelErrorCode::FileOperationFailed, "cannot create Windows models root: " + ec.message());
+    auto chain = std::make_shared<WindowsDirChain>();
+    auto rootHandle = openWindowsDirHandle(root);
+    if (!rootHandle.ok) return Result<std::shared_ptr<WindowsDirChain>>::failure(rootHandle.error.code, rootHandle.error.message);
+    chain->handles.push_back(rootHandle.value);
     fs::path current = root;
     for (const std::wstring &component : components) {
         current /= component;
-        DWORD attr = GetFileAttributesW(current.c_str());
+        const DWORD attr = GetFileAttributesW(current.c_str());
         if (attr == INVALID_FILE_ATTRIBUTES) {
             if (!CreateDirectoryW(current.c_str(), nullptr)) {
                 const DWORD err = GetLastError();
                 if (err != ERROR_ALREADY_EXISTS) {
-                    return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot create safe Windows directory " + current.u8string() + " (winerror " + std::to_string(err) + ")");
+                    return Result<std::shared_ptr<WindowsDirChain>>::failure(ModelErrorCode::FileOperationFailed,
+                                                                              "cannot create safe Windows directory " + current.u8string() + " (winerror " + std::to_string(err) + ")");
                 }
             }
-            attr = GetFileAttributesW(current.c_str());
         }
-        if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0 || (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
-            return Result<void>::failure(ModelErrorCode::FileOperationFailed,
-                                         "unsafe Windows directory component (reparse point/symlink or not directory): " + current.u8string());
-        }
+        auto dirHandle = openWindowsDirHandle(current);
+        if (!dirHandle.ok) return Result<std::shared_ptr<WindowsDirChain>>::failure(dirHandle.error.code, dirHandle.error.message);
+        chain->handles.push_back(dirHandle.value);
     }
-    return Result<void>::success();
+    return Result<std::shared_ptr<WindowsDirChain>>::success(std::move(chain));
+}
+
+// Windows 的持久化策略：文件内容用 FlushFileBuffers/_commit；no-replace 发布/隔离/恢复用 MoveFileExW + MOVEFILE_WRITE_THROUGH。
+// Windows 不提供 POSIX 目录 fsync 的等价 API；这里不假装完成了目录 fsync，也不忽略某个同步失败返回值：
+// 目录句柄 guard 阻止目录替换，移动语义由 MOVEFILE_WRITE_THROUGH 提供写穿保证；删除 (DeleteFileW) 无法强制目录元数据落盘。
+bool publishNoReplaceWindows(const fs::path &source, const fs::path &destination, std::error_code *ec) {
+    if (MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) return true;
+    if (ec) *ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
+    return false;
 }
 #endif
 
@@ -197,33 +232,73 @@ std::string storeLockKey(const fs::path &root) {
 
 class LocalStoreTransaction final : public IModelFileStoreTransaction {
 public:
-    LocalStoreTransaction(std::shared_ptr<std::recursive_mutex> m, fs::path lockPath)
-        : mutex_(std::move(m)), lock_(std::make_unique<std::unique_lock<std::recursive_mutex>>(*mutex_)), path_(std::move(lockPath)) {
+    LocalStoreTransaction(std::shared_ptr<std::recursive_mutex> m, fs::path root)
+        : mutex_(std::move(m)), lock_(std::make_unique<std::unique_lock<std::recursive_mutex>>(*mutex_)), path_(root / ".locks" / "store.lock") {
+        // v0.6.6 Phase 3 fix2：.locks 目录与 store.lock 本身也不能通过 symlink/reparse 绕过协调。
 #ifdef _WIN32
+        auto chain = ensureWindowsSafeDirChain(root, {L".locks"});
+        if (!chain.ok) { error_ = "cannot securely open .locks directory: " + chain.error.message; return; }
+        dirChain_ = std::move(chain.value);  // 持有 .locks 目录句柄（不共享 DELETE），阻止其被替换
         constexpr int kMaxAttempts = 3000;
         for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-            handle_ = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            handle_ = CreateFileW(path_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
+                                  FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
             if (handle_ != INVALID_HANDLE_VALUE) break;
             const DWORD err = GetLastError();
-            if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED) break;
+            // 只有“另一个进程正持有独占句柄”才等待；EACCES/路径是目录等应立刻失败，避免把错误路径当成锁竞争。
+            if (err != ERROR_SHARING_VIOLATION) break;
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
-        if (handle_ != INVALID_HANDLE_VALUE) error_.clear();
-        else error_ = "cannot acquire cross-process store lock " + path_.u8string() + " (winerror " + std::to_string(GetLastError()) + ")";
-#else
-        fd_ = ::open(path_.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0600);
-        if (fd_ < 0) {
-            error_ = "cannot open cross-process store lock " + path_.u8string() + ": " + std::strerror(errno);
-        } else {
-            constexpr int kMaxAttempts = 3000;
-            bool locked = false;
-            for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-                if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) { locked = true; break; }
-                if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (!locked) error_ = "cannot acquire cross-process store lock " + path_.u8string() + ": " + std::strerror(errno);
+        if (handle_ == INVALID_HANDLE_VALUE) {
+            error_ = "cannot acquire cross-process store lock " + path_.u8string() + " (winerror " + std::to_string(GetLastError()) + ")";
+            return;
         }
+        BY_HANDLE_FILE_INFORMATION info{};
+        if (!GetFileInformationByHandle(handle_, &info) ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+            (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            CloseHandle(handle_);
+            handle_ = INVALID_HANDLE_VALUE;
+            error_ = "unsafe cross-process store lock file (symlink/reparse point or directory rejected): " + path_.u8string();
+            return;
+        }
+#else
+        const int rootFd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (rootFd < 0) { error_ = "cannot open models root for store lock: " + std::string(std::strerror(errno)); return; }
+        if (::mkdirat(rootFd, ".locks", 0700) != 0 && errno != EEXIST) {
+            const int e = errno; ::close(rootFd);
+            error_ = "cannot create models root .locks directory: " + std::string(std::strerror(e));
+            return;
+        }
+        const int lockDirFd = ::openat(rootFd, ".locks", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        const int lockDirErrno = errno;
+        ::close(rootFd);
+        if (lockDirFd < 0) {
+            error_ = "unsafe .locks directory (symlink or not directory rejected): " + std::string(std::strerror(lockDirErrno));
+            return;
+        }
+        fd_ = ::openat(lockDirFd, "store.lock", O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0600);
+        const int lockFileErrno = errno;
+        struct stat lockStat{};
+        const bool lockRegular = fd_ >= 0 && ::fstat(fd_, &lockStat) == 0 && S_ISREG(lockStat.st_mode);
+        ::close(lockDirFd);
+        if (fd_ < 0) {
+            error_ = "cannot open cross-process store lock safely (symlink rejected): " + path_.u8string() + ": " + std::string(std::strerror(lockFileErrno));
+            return;
+        }
+        if (!lockRegular) {
+            ::close(fd_); fd_ = -1;
+            error_ = "unsafe cross-process store lock file (not a regular file): " + path_.u8string();
+            return;
+        }
+        constexpr int kMaxAttempts = 3000;
+        bool locked = false;
+        for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+            if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) { locked = true; break; }
+            if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        if (!locked) error_ = "cannot acquire cross-process store lock " + path_.u8string() + ": " + std::strerror(errno);
 #endif
     }
     ~LocalStoreTransaction() override {
@@ -233,6 +308,7 @@ public:
         if (fd_ >= 0) { ::flock(fd_, LOCK_UN); ::close(fd_); fd_ = -1; }
 #endif
         if (lock_) lock_->unlock();
+        // dirChain_ 在析构函数体之后释放；此时锁仍已释放（若先释放会开放替换窗口），顺序安全。
     }
     bool ok() const { return error_.empty(); }
     const std::string &error() const { return error_; }
@@ -243,6 +319,7 @@ private:
     fs::path path_;
     std::string error_;
 #ifdef _WIN32
+    std::shared_ptr<WindowsDirChain> dirChain_;
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 #else
     int fd_ = -1;
@@ -254,8 +331,9 @@ private:
 Result<std::unique_ptr<IModelFileStoreTransaction>> LocalModelFileStore::beginExclusiveTransaction() {
     const fs::path root = fs::u8path(modelsRoot_);
     std::error_code ec;
-    fs::create_directories(root / ".locks", ec);
-    if (ec) return Result<std::unique_ptr<IModelFileStoreTransaction>>::failure(ModelErrorCode::FileOperationFailed, "cannot create models root lock directory: " + ec.message());
+    // 只创建受信任的 models root 本身；.locks 及 store.lock 由 LocalStoreTransaction 通过防 symlink 的方式创建/打开。
+    fs::create_directories(root, ec);
+    if (ec) return Result<std::unique_ptr<IModelFileStoreTransaction>>::failure(ModelErrorCode::FileOperationFailed, "cannot create models root: " + ec.message());
     const std::string key = storeLockKey(root);
     std::shared_ptr<std::recursive_mutex> rootMutex;
     {
@@ -264,7 +342,7 @@ Result<std::unique_ptr<IModelFileStoreTransaction>> LocalModelFileStore::beginEx
         rootMutex = slot.lock();
         if (!rootMutex) { rootMutex = std::make_shared<std::recursive_mutex>(); slot = rootMutex; }
     }
-    auto tx = std::make_unique<LocalStoreTransaction>(rootMutex, root / ".locks" / "store.lock");
+    auto tx = std::make_unique<LocalStoreTransaction>(rootMutex, root);
     if (!tx->ok()) return Result<std::unique_ptr<IModelFileStoreTransaction>>::failure(ModelErrorCode::DatabaseError, tx->error());
     return Result<std::unique_ptr<IModelFileStoreTransaction>>::success(std::move(tx));
 }
@@ -676,7 +754,7 @@ Result<bool> LocalModelFileStore::objectExists(const std::string &sha256, uint64
 #ifdef _WIN32
     const std::string safeSha = lowerSha(sha256);
     if (!isValidSha256(sha256)) return Result<bool>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
-    const Result<void> safeDirs = ensureWindowsSafeDirChain(fs::u8path(modelsRoot_), {L"objects", L"sha256", std::wstring(safeSha.begin(), safeSha.end()).substr(0, 2)});
+    const auto safeDirs = ensureWindowsSafeDirChain(fs::u8path(modelsRoot_), {L"objects", L"sha256", std::wstring(safeSha.begin(), safeSha.end()).substr(0, 2)});
     if (!safeDirs.ok) return Result<bool>::failure(safeDirs.error.code, safeDirs.error.message);
     const Result<std::string> rel = objectRelativePath(sha256);
     if (!rel.ok) return Result<bool>::failure(rel.error.code, rel.error.message);
@@ -703,51 +781,62 @@ Result<StagedModelFile> LocalModelFileStore::stageFile(const std::string &operat
 #ifdef _WIN32
     if (!validOperationId(operationId)) return Result<StagedModelFile>::failure(ModelErrorCode::InvalidMetadata, "operationId must be 1..64 chars of [A-Za-z0-9_-]");
     const fs::path source = fs::u8path(sourcePath);
-    uint64_t sourceSize = 0;
-    if (!pathIsRegularNonSymlink(source, &sourceSize) || windowsIsReparsePoint(source)) {
-        return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "source must be a regular file and not a symlink/reparse point: " + sourcePath);
-    }
     const fs::path root = fs::u8path(modelsRoot_);
-    const Result<void> safeDirs = ensureWindowsSafeDirChain(root, {L"staging"});
+    const auto safeDirs = ensureWindowsSafeDirChain(root, {L"staging"});
     if (!safeDirs.ok) return Result<StagedModelFile>::failure(safeDirs.error.code, safeDirs.error.message);
     const std::string relative = "staging/import-" + operationId + ".part";
     const fs::path staged = root / fs::u8path(relative);
+    // CreateFileW + FILE_FLAG_OPEN_REPARSE_POINT：直接持有源文件句柄并检查 reparse point，避免检查后换文件的 TOCTOU。
+    HANDLE sourceHandle = CreateFileW(source.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (sourceHandle == INVALID_HANDLE_VALUE) {
+        return Result<StagedModelFile>::failure(ModelErrorCode::FileNotFound, "source model not found or inaccessible: " + sourcePath + " (winerror " + std::to_string(GetLastError()) + ")");
+    }
+    BY_HANDLE_FILE_INFORMATION sourceInfo{};
+    LARGE_INTEGER sourceSizeValue{};
+    if (!GetFileInformationByHandle(sourceHandle, &sourceInfo) || !GetFileSizeEx(sourceHandle, &sourceSizeValue) ||
+        (sourceInfo.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (sourceInfo.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        CloseHandle(sourceHandle);
+        return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "source must be a regular file and not a symlink/reparse point: " + sourcePath);
+    }
+    const uint64_t sourceSize = sourceSizeValue.QuadPart > 0 ? static_cast<uint64_t>(sourceSizeValue.QuadPart) : 0;
     if (faults.checkpoint) faults.checkpoint("stage:before-write");
-    std::ifstream in(source, std::ios::binary);
-    if (!in) return Result<StagedModelFile>::failure(ModelErrorCode::FileNotFound, "source model not found: " + sourcePath);
     // 先移除同名旧条目（std::filesystem::remove 只删除 symlink 本身，不跟随）；随后用 O_EXCL 独占创建。
     std::error_code rec;
     fs::remove(staged, rec);
     const int outFd = _wopen(staged.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY | _O_NOINHERIT, _S_IREAD | _S_IWRITE);
-    if (outFd < 0) return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "cannot create exclusive staging file (existing target/symlink rejected): " + staged.u8string());
+    if (outFd < 0) {
+        CloseHandle(sourceHandle);
+        return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, "cannot create exclusive staging file (existing target/symlink rejected): " + staged.u8string());
+    }
     Sha256 hasher;
     std::vector<char> buffer(kIoBlock);
     uint64_t written = 0;
     auto failWrite = [&](const std::string &what) {
         _close(outFd);
+        CloseHandle(sourceHandle);
         std::error_code ec; fs::remove(staged, ec);
         return Result<StagedModelFile>::failure(ModelErrorCode::FileOperationFailed, what);
     };
     for (;;) {
-        in.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
-        const std::streamsize got = in.gcount();
-        if (got > 0) {
-            hasher.update(buffer.data(), static_cast<std::size_t>(got));
-            std::size_t offset = 0;
-            while (offset < static_cast<std::size_t>(got)) {
-                const int put = _write(outFd, buffer.data() + offset, static_cast<unsigned int>(static_cast<std::size_t>(got) - offset));
-                if (put <= 0) return failWrite("write failed for staging file: " + staged.u8string());
-                offset += static_cast<std::size_t>(put);
-            }
-            written += static_cast<uint64_t>(got);
+        DWORD got = 0;
+        if (!ReadFile(sourceHandle, buffer.data(), static_cast<DWORD>(buffer.size()), &got, nullptr)) {
+            return failWrite("read failed for source: " + sourcePath + " (winerror " + std::to_string(GetLastError()) + ")");
         }
-        if (in.eof()) break;
-        if (!in) return failWrite("read failed for source: " + sourcePath);
+        if (got == 0) break;
+        hasher.update(buffer.data(), static_cast<std::size_t>(got));
+        std::size_t offset = 0;
+        while (offset < static_cast<std::size_t>(got)) {
+            const int put = _write(outFd, buffer.data() + offset, static_cast<unsigned int>(static_cast<std::size_t>(got) - offset));
+            if (put <= 0) return failWrite("write failed for staging file: " + staged.u8string());
+            offset += static_cast<std::size_t>(put);
+        }
+        written += static_cast<uint64_t>(got);
     }
     if (written != sourceSize) return failWrite("staging copied size differs from source");
     if (_commit(outFd) != 0) return failWrite("fsync failed for staging file: " + staged.u8string());
     _close(outFd);
-    in.close();
+    CloseHandle(sourceHandle);
     if (faults.checkpoint) faults.checkpoint("stage:after-write");
     if (faults.checkpoint) faults.checkpoint("stage:after-fsync");
     StagedModelFile result;
@@ -764,7 +853,7 @@ Result<StagedModelFile> LocalModelFileStore::stageFile(const std::string &operat
 Result<void> LocalModelFileStore::discardStaged(const StagedModelFile &staged) {
 #ifdef _WIN32
     const fs::path root = fs::u8path(modelsRoot_);
-    const Result<void> safeDirs = ensureWindowsSafeDirChain(root, {L"staging"});
+    const auto safeDirs = ensureWindowsSafeDirChain(root, {L"staging"});
     if (!safeDirs.ok) return Result<void>::failure(safeDirs.error.code, safeDirs.error.message);
     const Result<std::string> abs = resolveRelativeSafe(root, staged.relativePath);
     if (!abs.ok) return Result<void>::failure(abs.error.code, abs.error.message);
@@ -784,13 +873,13 @@ Result<void> LocalModelFileStore::commitStaged(const StagedModelFile &staged, co
 #ifdef _WIN32
     const fs::path root = fs::u8path(modelsRoot_);
     const std::string commitSha = lowerSha(staged.sha256);
-    const Result<void> stagingSafe = ensureWindowsSafeDirChain(root, {L"staging"});
+    const auto stagingSafe = ensureWindowsSafeDirChain(root, {L"staging"});
     if (!stagingSafe.ok) return Result<void>::failure(stagingSafe.error.code, stagingSafe.error.message);
-    const Result<void> objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
+    const auto objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
     if (!objectsSafe.ok) return Result<void>::failure(objectsSafe.error.code, objectsSafe.error.message);
     if (isValidSha256(commitSha)) {
         const std::wstring bucket(commitSha.begin(), commitSha.end());
-        const Result<void> bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", bucket.substr(0, 2)});
+        const auto bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", bucket.substr(0, 2)});
         if (!bucketSafe.ok) return Result<void>::failure(bucketSafe.error.code, bucketSafe.error.message);
     }
     const Result<std::string> stagedAbsRes = resolveRelativeSafe(root, staged.relativePath);
@@ -819,7 +908,7 @@ Result<void> LocalModelFileStore::commitStaged(const StagedModelFile &staged, co
     const Result<void> dirs = ensureDir(objectAbs.parent_path());
     if (!dirs.ok) return Result<void>::failure(dirs.error.code, dirs.error.message);
     if (faults.checkpoint) faults.checkpoint("commit:before-publish");
-    if (!detail::publishFile(stagedAbs, objectAbs, false, ec)) {
+    if (!publishNoReplaceWindows(stagedAbs, objectAbs, &ec)) {
         // 并发的另一个导入可能已发布相同对象：不覆盖，复用已验证对象并丢弃自己的 staging。
         if (fs::exists(objectAbs, ec)) {
             const Result<bool> valid = objectExists(staged.sha256, staged.sizeBytes);
@@ -828,8 +917,8 @@ Result<void> LocalModelFileStore::commitStaged(const StagedModelFile &staged, co
         const std::string msg = ec ? ec.message() : "publish target already exists";
         return Result<void>::failure(ModelErrorCode::FileOperationFailed, "atomic publish to object store failed: " + msg);
     }
-    if (!syncFile(objectAbs)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "fsync failed after publishing object: " + rel.value);
-    syncDirectory(objectAbs.parent_path());
+    if (!syncFile(objectAbs)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "file flush failed after publishing object: " + rel.value);
+    // Windows: 文件已 FlushFileBuffers；发布使用 MOVEFILE_WRITE_THROUGH。无 POSIX 目录 fsync 等价 API，不声称目录同步成功。
     if (faults.checkpoint) faults.checkpoint("commit:after-publish");
     return Result<void>::success();
 
@@ -847,11 +936,11 @@ Result<std::string> LocalModelFileStore::quarantineObject(const std::string &sha
     const fs::path root = fs::u8path(modelsRoot_);
     const std::string qSha = lowerSha(sha256);
     if (!isValidSha256(sha256)) return Result<std::string>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
-    const Result<void> objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
+    const auto objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
     if (!objectsSafe.ok) return Result<std::string>::failure(objectsSafe.error.code, objectsSafe.error.message);
-    const Result<void> bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", std::wstring(qSha.begin(), qSha.end()).substr(0, 2)});
+    const auto bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", std::wstring(qSha.begin(), qSha.end()).substr(0, 2)});
     if (!bucketSafe.ok) return Result<std::string>::failure(bucketSafe.error.code, bucketSafe.error.message);
-    const Result<void> quarantineSafe = ensureWindowsSafeDirChain(root, {L"quarantine"});
+    const auto quarantineSafe = ensureWindowsSafeDirChain(root, {L"quarantine"});
     if (!quarantineSafe.ok) return Result<std::string>::failure(quarantineSafe.error.code, quarantineSafe.error.message);
     const fs::path objectAbs = root / fs::u8path(objRel.value);
     uint64_t actual = 0;
@@ -863,11 +952,10 @@ Result<std::string> LocalModelFileStore::quarantineObject(const std::string &sha
     std::error_code ec;
     if (fs::exists(target, ec)) return Result<std::string>::failure(ModelErrorCode::AlreadyExists, "quarantine target already exists: " + rel);
     if (faults.checkpoint) faults.checkpoint("quarantine:before-move");
-    if (!detail::publishFile(objectAbs, target, false, ec)) {
+    if (!publishNoReplaceWindows(objectAbs, target, &ec)) {
         return Result<std::string>::failure(ModelErrorCode::FileOperationFailed, "quarantine move failed: " + (ec ? ec.message() : std::string("target exists")));
     }
-    syncDirectory(target.parent_path());
-    syncDirectory(objectAbs.parent_path());
+    // Windows: quarantine 用 MOVEFILE_WRITE_THROUGH；无目录 fsync API（见上方持久化策略说明）。
     if (faults.checkpoint) faults.checkpoint("quarantine:after-move");
     return Result<std::string>::success(rel);
 
@@ -881,13 +969,13 @@ Result<void> LocalModelFileStore::restoreQuarantined(const std::string &quaranti
 #ifdef _WIN32
     const fs::path root = fs::u8path(modelsRoot_);
     const std::string restoreSha = lowerSha(sha256);
-    const Result<void> quarantineSafe = ensureWindowsSafeDirChain(root, {L"quarantine"});
+    const auto quarantineSafe = ensureWindowsSafeDirChain(root, {L"quarantine"});
     if (!quarantineSafe.ok) return Result<void>::failure(quarantineSafe.error.code, quarantineSafe.error.message);
-    const Result<void> objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
+    const auto objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
     if (!objectsSafe.ok) return Result<void>::failure(objectsSafe.error.code, objectsSafe.error.message);
     if (isValidSha256(restoreSha)) {
         const std::wstring bucket(restoreSha.begin(), restoreSha.end());
-        const Result<void> bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", bucket.substr(0, 2)});
+        const auto bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", bucket.substr(0, 2)});
         if (!bucketSafe.ok) return Result<void>::failure(bucketSafe.error.code, bucketSafe.error.message);
     }
     const Result<std::string> qAbsRes = resolveRelativeSafe(root, quarantineRelative);
@@ -912,9 +1000,8 @@ Result<void> LocalModelFileStore::restoreQuarantined(const std::string &quaranti
     const Result<void> dirs = ensureDir(objectAbs.parent_path());
     if (!dirs.ok) return Result<void>::failure(dirs.error.code, dirs.error.message);
     if (faults.checkpoint) faults.checkpoint("restore:before-publish");
-    if (!detail::publishFile(quarantineAbs, objectAbs, false, ec)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "restore quarantine move failed: " + ec.message());
-    syncDirectory(objectAbs.parent_path());
-    syncDirectory(quarantineAbs.parent_path());
+    if (!publishNoReplaceWindows(quarantineAbs, objectAbs, &ec)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "restore quarantine move failed: " + ec.message());
+    // Windows: restore 用 MOVEFILE_WRITE_THROUGH；无目录 fsync API（见上方持久化策略说明）。
     if (faults.checkpoint) faults.checkpoint("restore:after-publish");
     return Result<void>::success();
 
@@ -926,7 +1013,7 @@ Result<void> LocalModelFileStore::restoreQuarantined(const std::string &quaranti
 Result<void> LocalModelFileStore::purgeQuarantine(const std::string &quarantineRelative) {
 #ifdef _WIN32
     const fs::path root = fs::u8path(modelsRoot_);
-    const Result<void> safeDirs = ensureWindowsSafeDirChain(root, {L"quarantine"});
+    const auto safeDirs = ensureWindowsSafeDirChain(root, {L"quarantine"});
     if (!safeDirs.ok) return Result<void>::failure(safeDirs.error.code, safeDirs.error.message);
     const Result<std::string> qAbsRes = resolveRelativeSafe(root, quarantineRelative);
     if (!qAbsRes.ok) return Result<void>::failure(qAbsRes.error.code, qAbsRes.error.message);
@@ -936,7 +1023,7 @@ Result<void> LocalModelFileStore::purgeQuarantine(const std::string &quarantineR
     if (!pathIsRegularNonSymlink(qAbs, &size)) return Result<void>::failure(ModelErrorCode::FileNotFound, "quarantined file not found or not regular: " + quarantineRelative);
     std::error_code ec;
     if (!fs::remove(qAbs, ec)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "purge quarantine failed: " + ec.message());
-    syncDirectory(qAbs.parent_path());
+    // Windows: DeleteFileW 不提供目录持久化屏障；不忽略任何同步错误，也不假装成功执行目录 fsync。
     return Result<void>::success();
 
 #else

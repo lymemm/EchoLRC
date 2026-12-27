@@ -1,6 +1,6 @@
 ﻿# EchoLRC v0.6.6 Phase 1 — ModelRegistry 分阶段开发任务与测试计划
 
-> 状态：**Phase 1 已审查；Phase 2 已冻结；Phase 3（ModelFileStore / ObjectStore / SHA-256 / journal recovery / GC）已实现并完成 fix1 安全修订；Phase 4+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.6`（Android versionCode 18，尚未打 tag）（按审查要求本阶段不升版本、不打包）。
+> 状态：**Phase 1 已审查；Phase 2 已冻结；Phase 3（ModelFileStore / ObjectStore / SHA-256 / journal recovery / GC）已实现并完成 fix1/fix2 安全修订；Phase 4+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.6`（Android versionCode 18，尚未打 tag）（按审查要求本阶段不升版本、不打包）。
 > 依据《0.6.6详细开发方案》十二/十三/十五/十六节。配套：`MODEL_REGISTRY_ARCHITECTURE.md`、`MODEL_REGISTRY_DATABASE.md`、`MODEL_REGISTRY_MIGRATION.md`。
 
 ## 1. Phase 1 交付物对照（10/10）
@@ -362,3 +362,50 @@ Android: JVM Transaction tests（保留）+ JNI build
 - `check_version_consistency.py`：kVersion=0.6.6、CMake=0.6.6、app.rc=0,6,6,0、NSIS=0.6.6.0、Android 0.6.6/versionCode 18；RESULT OK。
 - 提交后 GitHub Actions Linux/Windows/Android：见 CI 记录（Linux 实际运行 POSIX openat/symlink 测试）。
 - 未做：真实 ModelLease（仅 leaseProbe 门禁）、Android JNI/SAF 新文件存储 adapter/真机 C++ 测试、旧模型库批量迁移、Inspector/格式识别、Resolver、模型管理 UI 接入；未打 tag/未做正式安装包。
+
+
+## 15. Phase 3 修复2（锁路径安全 / 真实跨进程锁 / 事件同步并发测试 / Windows reparse 竞态与持久化 / 文档状态）
+
+**P0：`.locks` 目录及 `store.lock` 自身的符号链接安全**
+
+- POSIX（`LocalStoreTransaction`）：不再用 `fs::create_directories`/普通 `open` 打开锁路径。改为 `open(root,O_DIRECTORY)` → `mkdirat(rootFd,".locks",0700)` → `openat(rootFd,".locks",O_DIRECTORY|O_NOFOLLOW)` → `openat(lockDirFd,"store.lock",O_CREAT|O_RDWR|O_NOFOLLOW)`，`fstat` 确认 regular 后才 `flock(LOCK_EX)`。`.locks` symlink、`store.lock` symlink、`.locks` 为普通文件、`store.lock` 为目录均拒绝，绝不把锁文件创建到外部目录。
+- Windows：`ensureWindowsSafeDirChain(root,{L".locks"})` 打开并验证目录句柄（拒绝 reparse point，不共享 DELETE）；`store.lock` 使用 `CreateFileW(..., FILE_FLAG_OPEN_REPARSE_POINT)`，检查 `GetFileInformationByHandle` 既非 reparse point 也非目录；仅对 `ERROR_SHARING_VIOLATION` 重试，EACCES/目录等立即失败，不再把错误路径当锁竞争。
+- 测试 `testLockPathSymlinkSafety`：`.locks` symlink/junction、`store.lock` symlink（无权限时退化为同路径目录拒绝测试）、`.locks` 非目录；Windows 使用 junction 实际覆盖 `.locks` reparse 场景，Linux CI 实际创建 symlink。
+
+**P1：真实跨进程锁测试**
+
+- 测试可执行文件新增 `--hold-store-lock <root> <readyFile> <releaseFile> <timeoutMs>` 子进程模式：子进程 `beginExclusiveTransaction()` 成功后写 ready 文件并持锁等待 release 文件。
+- 父测试使用 `runChildProcess`（Windows `_spawnv(_P_WAIT)`；POSIX `fork`+`execv`+`waitpid`，不经过 shell 引号解析）启动真实子进程；等待 ready 后启动 import，验证 `import:before-lock` 到达而 `import:after-lock` 未到达；写 release 后子进程退出释放锁，import 才取得锁并成功；验证实例 Ready 与对象存在。
+- 这是真实多进程（不同 OS 进程、不同文件描述符/句柄）验证，不再只依赖多线程。
+
+**P1：并发测试去掉固定 sleep 依赖**
+
+- `ModelFileService` 的 import/delete/recover/GC 入口增加 `*:before-lock` / `*:after-lock` 测试 checkpoint；这些 checkpoint 不改变生产语义。
+- 新增 `waitForFlag` 显式事件等待（1ms 轮询直至事件，最长 15s）。原 GC-vs-import、delete-vs-import 的 `sleep_for(150ms)` 和 yield 计数全部移除：等待 `import:before-lock` 事件，确认 `import:after-lock == false`，释放持锁线程，再确认完成。测试不再依赖负载下的调度窗口。
+
+**P1：Windows reparse point 竞态防护及有效测试**
+
+- `ensureWindowsSafeDirChain` 改为 `WindowsDirChain`：逐级 `CreateFileW(..., FILE_FLAG_BACKUP_SEMANTICS|FILE_FLAG_OPEN_REPARSE_POINT)` 打开目录并验证句柄属性（拒绝 reparse point/非目录）；句柄以 `FILE_SHARE_READ|FILE_SHARE_WRITE` 打开（**不共享 DELETE**），在 guard 生命周期内阻止目录被 rename/delete/replace，消除“检查 reparse point → 路径操作”之间的目录替换竞态。`Result<WindowsDirChain>` guard 在所有 Windows 文件原语中保持到操作结束。
+- 源文件 `stageFile`：改用 `CreateFileW` + `FILE_FLAG_OPEN_REPARSE_POINT` 持句柄检查 reparse/目录与大小，`ReadFile` 读取；不再先 `symlink_status` 再 `ifstream` 打开。staging 仍先删除旧名字（不跟随 symlink）再用 `_O_CREAT|_O_EXCL` 独占创建；`_commit` 文件 flush。
+- 对象发布/隔离/恢复：`publishNoReplaceWindows` 使用 `MoveFileExW(..., MOVEFILE_WRITE_THROUGH)`（不带 `MOVEFILE_REPLACE_EXISTING`，不覆盖已有目标）；目录 guard 防止 bucket/quarantine 目录被替换。
+- 测试：Windows 本地/CI 用 `cmd /c mklink /J` 创建 junction（无需管理员权限），实际覆盖 staging 目录、quarantine 目录、`.locks` 目录的 reparse point 攻击；无 symlink 权限的文件 symlink 两个子场景仍会 `[skip]`（Linux CI 实际执行）。新增 `testWindowsDirectoryReplacementRace`：import 在 `stage:before-write` 暂停，主线程尝试 `fs::rename(staging, staging-swapped)` 必须失败（持目录句柄阻止替换），随后 import 继续成功。POSIX 分支该测试输出 info（openat dirfd 已隔离）。
+- **边界**：Windows 没有 openat 的完全等价路径 API；通过“目录句柄不共享 DELETE + 文件句柄/独占创建 + MOVEFILE_WRITE_THROUGH”缓解目录替换与文件目标攻击，但不等同于 POSIX dirfd 语义，且文件 symlink 创建依赖 Windows 权限（无权限环境 skip）。不把 Windows 与 Linux 描述成完全同等级验证。
+
+**P1：Windows 文件发布与目录持久化错误处理**
+
+- 删除 Windows 分支被忽略返回值的 `syncDirectory(...)` 调用；不再假装执行或成功目录 fsync。
+- 明确持久化策略并写入代码注释/文档：文件内容 `_commit`/FlushFileBuffers；对象发布/隔离/恢复 `MoveFileExW` + `MOVEFILE_WRITE_THROUGH`（写穿）；目录句柄 guard 阻止替换；删除 `DeleteFileW` 不提供目录元数据持久化屏障，不声称目录同步成功。Windows 无 POSIX 目录 fsync 等价 API。
+- POSIX 分支保持 `syncDir` 严格错误分级（EINVAL/ENOTSUP/EOPNOTSUPP 降级；EACCES/ENOENT/EIO/EBADF 等返回错误）。
+
+**P2：文档版本状态**
+
+- `MODEL_REGISTRY_ARCHITECTURE.md` / `DATABASE.md` / `MIGRATION.md` 顶部把 `9bec5bd`（v0.6.5.3）标为历史审计基线；当前状态标为 0.6.6（未打 tag）、Phase 2 冻结 + Phase 3 fix1/fix2。
+- `DEVELOPMENT_ROADMAP.md` 的 Phase 2/3 摘要清理历史残留（不再写“Phase3+未开始/运行版本仍 0.6.5.3”作为当前状态）；中英文 README 的 v0.6.6 开发版段增加 fix2 摘要。
+
+**验证（本机）**
+
+- MinGW/Vulkan+Qwen：`echolrc-model-file-store-tests` **265 checks passed**（Windows 文件 symlink 2 项 skip；junction 目录 reparse、`.locks` junction、真实跨进程锁、Windows 目录替换阻断均实际运行）；CTest 4/4（见提交前记录）。
+- MSVC：构建 + 265 checks（同 Windows skip 说明）。
+- Android NDK r27 arm64-v8a：POSIX 锁路径安全/测试无关库代码重编成功；libasrcore/libecholrc_jni 链接成功。
+- GitHub Actions Linux/Windows/Android：提交后核验；Linux 实际创建文件/目录 symlink 并运行 POSIX 分支与跨进程锁测试。
+- 未变更版本号（仍 0.6.6 / versionCode 18）；未打 tag/未正式打包。Phase 3 仍未接入真实 ModelLease、Android JNI/SAF 新 adapter/真机 C++ 测试、旧模型迁移、Inspector、Resolver、UI。
