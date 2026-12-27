@@ -459,18 +459,23 @@ void testLifecycleConcurrencyAndTransactionLock() {
             if (s == "import:before-lock") importAttempted.store(true);
             if (s == "import:after-lock") importAcquired.store(true);
         };
+        std::atomic<bool> contention{false};
+        f.service->setLockObserver([&](const std::string &event) { if (event == "lock:contention") contention.store(true); });
         std::thread importThread([&]() {
             auto r = f.service->importFile(u8(src), desc, "inst-race-gc", importFaults);
             importOk = r.ok; if (!r.ok) importError = r.error.message; importDone.store(true);
         });
-        // 显式事件同步：等待 import 线程确认已开始申请锁（before-lock），此时它不可能已获得锁（after-lock）。
+        // 显式事件同步：等待真实 OS 锁竞争事件 + before-lock，再断言未取得锁。
         CHECK(waitForFlag(importAttempted));
+        CHECK(waitForFlag(contention));
         CHECK(!importAcquired.load());
         CHECK(!importDone.load());  // 没有共享锁时 import 会在 GC 暂停期间完成
         allowGc.store(true);
         gcThread.join(); importThread.join();
         CHECK(importAcquired.load());
+        CHECK(contention.load());
         CHECK(gcOk); CHECK(importOk);
+        f.service->setLockObserver({});
         if (!importOk) std::cerr << "[race-gc] import error: " << importError << "\n";
         auto inst = f.repo->getInstance("inst-race-gc");
         CHECK(inst.ok && inst.value && inst.value->integrity == ModelIntegrityStatus::Ready);
@@ -503,17 +508,22 @@ void testLifecycleConcurrencyAndTransactionLock() {
             if (s == "import:before-lock") importAttempted.store(true);
             if (s == "import:after-lock") importAcquired.store(true);
         };
+        std::atomic<bool> contention{false};
+        f.service->setLockObserver([&](const std::string &event) { if (event == "lock:contention") contention.store(true); });
         std::thread importThread([&]() {
             importOk = f.service->importFile(u8(src), newDesc, "inst-race-new", importFaults).ok;
             importDone.store(true);
         });
         CHECK(waitForFlag(importAttempted));
+        CHECK(waitForFlag(contention));
         CHECK(!importAcquired.load());
         CHECK(!importDone.load());
         allowDelete.store(true);
         deleteThread.join(); importThread.join();
         CHECK(importAcquired.load());
+        CHECK(contention.load());
         CHECK(deleteOk); CHECK(importOk);
+        f.service->setLockObserver({});
         CHECK(!f.repo->getInstance("inst-race-old").value.has_value());
         auto inst = f.repo->getInstance("inst-race-new");
         CHECK(inst.ok && inst.value && inst.value->integrity == ModelIntegrityStatus::Ready);
@@ -861,30 +871,98 @@ void testCrossProcessStoreLock() {
         childThread.join();
         return;
     }
-    std::atomic<bool> importAttempted{false}, importAcquired{false}, importDone{false};
+    std::atomic<bool> importAttempted{false}, importAcquired{false}, importDone{false}, contention{false};
     bool importOk = false;
     ModelFileStoreFaults importFaults;
     importFaults.checkpoint = [&](const std::string &s) {
         if (s == "import:before-lock") importAttempted.store(true);
         if (s == "import:after-lock") importAcquired.store(true);
     };
+    f.service->setLockObserver([&](const std::string &event) {
+        if (event == "lock:contention") contention.store(true);
+    });
     std::thread importThread([&]() {
         importOk = f.service->importFile(u8(src), desc, "inst-cross-process", importFaults).ok;
         importDone.store(true);
     });
+    // fix3：必须等到明确的锁竞争事件（另一进程持锁导致的 OS 级 EWOULDBLOCK/SHARING_VIOLATION），
+    // 而不是只等 before-lock 后猜测线程未跑到下一行。
     CHECK(waitForFlag(importAttempted));
-    CHECK(!importAcquired.load());  // 另一个进程持锁，本进程 import 不得取得锁/完成
+    CHECK(waitForFlag(contention));
+    CHECK(!importAcquired.load());  // 观察到真实竞争后，本进程仍不得取得锁/完成
     CHECK(!importDone.load());
     { std::ofstream r(release, std::ios::binary | std::ios::trunc); r << "release"; }
     childThread.join();
     importThread.join();
     CHECK(childStatus == 0);
+    CHECK(contention.load());
     CHECK(importAcquired.load());
     CHECK(importOk);
+    f.service->setLockObserver({});
     auto inst = f.repo->getInstance("inst-cross-process");
     CHECK(inst.ok && inst.value && inst.value->integrity == ModelIntegrityStatus::Ready);
     CHECK(f.store->objectExists(sha, data.size()).ok && f.store->objectExists(sha, data.size()).value);
     std::cout << "[ok] cross-process store lock (child process holds .locks/store.lock; import waits; release resumes)\n";
+}
+
+void testStagedTamperAndWindowsCommitReplacement() {
+    // 通用：staging 文件在提交前被篡改内容 → 句柄读取到的 SHA-256 不符，拒绝发布，目标对象不存在。
+    {
+        Fixture f("staged-tamper");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto data = sampleData(96 * 1024 + 5, 67);
+        const std::string sha = shaOf(data);
+        const fs::path src = f.root / "tamper-src.bin"; writeBytes(src, data);
+        auto staged = f.store->stageFile("tamper1", u8(src));
+        CHECK(staged.ok);
+        if (!staged.ok) return;
+        writeBytes(f.root / "models" / fs::u8path(staged.value.relativePath), sampleData(data.size(), 68));
+        auto committed = f.store->commitStaged(staged.value);
+        CHECK(!committed.ok && committed.error.code == ModelErrorCode::HashMismatch);
+        CHECK(f.store->listObjectShas().ok && f.store->listObjectShas().value.empty());
+        CHECK(f.repo->listInstances().value.empty());
+    }
+#ifdef _WIN32
+    // Windows fix3：commit:before-publish 期间 staging 路径被外部替换为不同内容；
+    // 发布后用目标路径句柄核对文件身份 != 已验证句柄 → 必须撤销发布并返回失败。
+    {
+        Fixture f("win-commit-replace");
+        CHECK(f.openFresh()); if (!f.repo) return;
+        const auto data = sampleData(110 * 1024 + 7, 71);
+        const std::string sha = shaOf(data);
+        const fs::path src = f.root / "win-commit-src.bin"; writeBytes(src, data);
+        auto staged = f.store->stageFile("winreplace", u8(src));
+        CHECK(staged.ok);
+        if (!staged.ok) return;
+        const fs::path stagedPath = f.root / "models" / fs::u8path(staged.value.relativePath);
+        ModelFileStoreFaults faults;
+        faults.checkpoint = [&](const std::string &s) {
+            if (s == "commit:before-publish") writeBytes(stagedPath, sampleData(data.size(), 72));
+        };
+        auto committed = f.store->commitStaged(staged.value, faults);
+        CHECK(!committed.ok);
+        CHECK(f.store->listObjectShas().ok && f.store->listObjectShas().value.empty());
+        CHECK(fs::exists(stagedPath));  // 撤销发布后原 staging 名字仍在（内容已变，后续恢复可清理/失败）
+        // 该故障的 Journal 语义：commitStaged 失败后 import 清理 staging + operation=FAILED + 无对象无实例。
+        std::error_code ec; fs::remove(stagedPath, ec);
+        ModelFileStoreFaults importFaults;
+        importFaults.checkpoint = [&](const std::string &s) { if (s == "import:before-object-commit") writeBytes(stagedPath, sampleData(data.size(), 73)); };
+        // commit:before-publish 的故障在 import 内触发时，staging 已在 FILE_STAGED 后，由 service 记录失败。
+        importFaults.checkpoint = [&](const std::string &s) {
+            if (s == "commit:before-publish") writeBytes(f.root / "models" / ("staging/import-" + std::to_string(f.repo->listOperations().value.back().opId) + ".part"), sampleData(data.size(), 73));
+        };
+        auto inst = f.service->importFile(u8(src), makeDescriptor("win-commit-model", sha, data.size()), "inst-win-commit", importFaults);
+        CHECK(!inst.ok);
+        CHECK(f.store->listObjectShas().ok && f.store->listObjectShas().value.empty());
+        CHECK(f.repo->listInstances().value.empty());
+        bool failedOp = false;
+        for (const auto &op : f.repo->listOperations().value) if (op.opType == "IMPORT" && op.stage == "FAILED") failedOp = true;
+        CHECK(failedOp);
+    }
+    std::cout << "[ok] Windows commit publishes only verified handle identity; staging replacement at commit rejected\n";
+#else
+    std::cout << "[info] Windows staging-replacement-at-commit test skipped on POSIX\n";
+#endif
 }
 
 void testWindowsDirectoryReplacementRace() {
@@ -949,6 +1027,7 @@ int main(int argc, char **argv) {
     testSymlinkAndDirectorySafety();
     testLockPathSymlinkSafety();
     testCrossProcessStoreLock();
+    testStagedTamperAndWindowsCommitReplacement();
     testWindowsDirectoryReplacementRace();
     if (gFailures == 0) {
         std::cout << "ModelFileStore Phase 3 tests passed (" << gChecks << " checks)\n";

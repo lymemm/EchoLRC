@@ -11,6 +11,7 @@
 - Phase 3：C++ `ModelFileStore` / `ObjectStore` / 流式 SHA-256 / import-delete journal recovery / 引用安全 GC 与 147-check 故障注入测试。
 - Phase 3 fix1（本版本重点）：同 root 生命周期事务锁（进程内 + 跨进程 `.locks/store.lock`），消除 import/delete/recovery/GC 并发竞态；POSIX 用 openat/O_NOFOLLOW/O_EXCL/linkat，Windows 检查 reparse point 并独占创建，拒绝对 staging/objects/quarantine 的符号链接与 TOCTOU 攻击；目录 fsync 区分 EINVAL/ENOTSUP 降级与真实 I/O 错误；Repository `commitImportOperation` / `finishDeleteOperation` 校验 opType/stage/instanceId/modelId/objectSha/quarantinePath 不变量。
 - Phase 3 fix2：`.locks`/`store.lock` 防符号链接与 reparse；子进程真实跨进程锁测试；并发测试改事件同步（去掉固定 sleep）；Windows 目录句柄 guard（不共享 DELETE）防目录替换，junction 实际覆盖目录 reparse；Windows no-replace 发布 `MOVEFILE_WRITE_THROUGH`、移除被忽略的目录同步；模型测试 265 checks（Windows 本地）。
+- Phase 3 fix3：新增真实 OS 锁竞争观察事件（`lock:contention`/`lock:acquired`）供跨进程与并发测试在明确竞争后断言；Windows staging/object/quarantine 校验改为句柄驱动（同一 HANDLE 验证 reparse/大小/SHA），发布后核对文件身份、重读 SHA 并按句柄撤销失败发布，删除用 `DELETE` 权限句柄 + `FileDispositionInfo`；模型测试 285 checks。
 - 仍未做：真正的 ModelLease（目前仅 `ModelLeaseProbe` 门禁回调）、Android JNI/SAF 新文件存储 adapter 与真机 C++ 测试、旧模型库批量迁移、Inspector/格式识别、Resolver、模型管理 UI 接入。详见 `docs/MODEL_REGISTRY_IMPLEMENTATION_PLAN.md` §13/§14。
 
 ---

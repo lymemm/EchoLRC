@@ -1,6 +1,6 @@
 # EchoLRC v0.6.6 Phase 1 — 模型管理审计与目标架构
 
-> 状态：**当前 main：Phase 2 已冻结；Phase 3（LocalModelFileStore / ObjectStore / SHA-256 / import-delete journal recovery / GC）已实现并完成 fix1/fix2 安全修订；运行时 0.6.6（Android versionCode 18，尚未打 tag）**。历史审计基线 `9bec5bd` 当时为 `kVersion=0.6.5.3`，Phase 1 的“未实现”结论描述的是那个历史基线，不代表当前状态。当前验证：Phase 2 = 256 checks、Phase 3 = 265 checks（Windows 本地；Linux 额外执行文件 symlink 子场景）；实际实现范围见 IMPLEMENTATION_PLAN §13–§15。Phase 4+（真实 ModelLease/Resolver/UI）仍未实现，本文件相应部分为设计。
+> 状态：**当前 main：Phase 2 已冻结；Phase 3（LocalModelFileStore / ObjectStore / SHA-256 / import-delete journal recovery / GC）已实现并完成 fix1/fix2 安全修订；运行时 0.6.6（Android versionCode 18，尚未打 tag）**。历史审计基线 `9bec5bd` 当时为 `kVersion=0.6.5.3`，Phase 1 的“未实现”结论描述的是那个历史基线，不代表当前状态。当前验证：Phase 2 = 256 checks、Phase 3 = 285 checks（Windows 本地；Linux 额外执行文件 symlink 子场景）；实际实现范围见 IMPLEMENTATION_PLAN §13–§15。Phase 4+（真实 ModelLease/Resolver/UI）仍未实现，本文件相应部分为设计。
 > 依据：《0.6.6详细开发方案》十六节 Phase 1、`docs/MODEL_MANIFEST.md`、`docs/DEVELOPMENT_ROADMAP.md` 与当前源码。
 > 状态图例：**已实现 / 部分实现 / 未实现 / 仅文档声明 / 未经测试**。代码引用格式为 `路径:行号`，行号对应基线 `9bec5bd`。
 

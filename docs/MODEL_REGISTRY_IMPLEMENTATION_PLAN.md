@@ -1,6 +1,6 @@
 ﻿# EchoLRC v0.6.6 Phase 1 — ModelRegistry 分阶段开发任务与测试计划
 
-> 状态：**Phase 1 已审查；Phase 2 已冻结；Phase 3（ModelFileStore / ObjectStore / SHA-256 / journal recovery / GC）已实现并完成 fix1/fix2 安全修订；Phase 4+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.6`（Android versionCode 18，尚未打 tag）（按审查要求本阶段不升版本、不打包）。
+> 状态：**Phase 1 已审查；Phase 2 已冻结；Phase 3（ModelFileStore / ObjectStore / SHA-256 / journal recovery / GC）已实现并完成 fix1/fix2/fix3 安全修订；Phase 4+ 未开始。** 基线 `9bec5bd` / 运行时 `kVersion=0.6.6`（Android versionCode 18，尚未打 tag）（按审查要求本阶段不升版本、不打包）。
 > 依据《0.6.6详细开发方案》十二/十三/十五/十六节。配套：`MODEL_REGISTRY_ARCHITECTURE.md`、`MODEL_REGISTRY_DATABASE.md`、`MODEL_REGISTRY_MIGRATION.md`。
 
 ## 1. Phase 1 交付物对照（10/10）
@@ -409,3 +409,38 @@ Android: JVM Transaction tests（保留）+ JNI build
 - Android NDK r27 arm64-v8a：POSIX 锁路径安全/测试无关库代码重编成功；libasrcore/libecholrc_jni 链接成功。
 - GitHub Actions Linux/Windows/Android：提交后核验；Linux 实际创建文件/目录 symlink 并运行 POSIX 分支与跨进程锁测试。
 - 未变更版本号（仍 0.6.6 / versionCode 18）；未打 tag/未正式打包。Phase 3 仍未接入真实 ModelLease、Android JNI/SAF 新 adapter/真机 C++ 测试、旧模型迁移、Inspector、Resolver、UI。
+
+
+## 16. Phase 3 修复3（跨进程锁竞争事件 / Windows 句柄驱动 staging 校验与发布）
+
+**改动范围（仅两项收尾，不扩张 ModelFileStore 功能）**
+
+**P1：跨进程/并发测试观察真实 OS 锁竞争事件**
+
+- 新增 `ModelFileStoreLockObserver` / `ModelFileStoreTransactionObserver`；`LocalModelFileStore::beginExclusiveTransaction(observer)` 在底层明确观察到锁竞争时回调 `lock:contention`，取得锁后回调 `lock:acquired`：
+  - POSIX：`flock(LOCK_EX|LOCK_NB)` 返回 `EWOULDBLOCK`/`EAGAIN` 时触发；
+  - Windows：`CreateFileW` 独占失败且 `GetLastError() == ERROR_SHARING_VIOLATION` 时触发；
+  - 同进程同 root：`recursive_mutex::try_lock()` 探测到另一线程持锁时触发 `lock:contention`（非递归同线程重入不误报）。
+  生产默认无观察器，行为不变。`ModelFileService` 新增 `setLockObserver`，六个生命周期入口把观察器传入事务获取。
+- `testCrossProcessStoreLock`：不再只等 `import:before-lock` 猜测线程未跑到下一行，而是等待并断言 `lock:contention` 已发生，再断言 `import:after-lock` 未发生、`importDone` 为 false；release 后断言 `lock:acquired` 与成功。
+- GC-vs-import、delete-vs-import 同进程并发测试同样改为等待 `lock:contention` 事件后再做负向断言，避免“线程尚未被调度”造成假通过。
+
+**P1：Windows staging 文件句柄驱动校验、发布与身份核对**
+
+- `WindowsVerifiedFile`：`CreateFileW(..., FILE_FLAG_OPEN_REPARSE_POINT)` 打开并全程持有同一个文件 `HANDLE`；`GetFileInformationByHandle`/`GetFileSizeEx` 验证非 reparse/非目录/非设备、大小，`ReadFile` 按句柄流式计算 SHA-256。
+- `openAndHashWindowsFile` 用于 `objectExists`、`commitStaged`（staging）、`quarantineObject`、`restoreQuarantined`；不再“先 path stat 再 path 重开”作为唯一依据。删除使用带 `DELETE` 权限的同一句柄 + `FILE_DISPOSITION_INFO`（`SetFileInformationByHandle`），用于 discard/purge/重复 quarantine 清理。
+- `publishVerifiedHandleWindows`：`MoveFileExW(..., MOVEFILE_WRITE_THROUGH)` no-replace 发布后，重新打开目标并核对卷序列号+文件索引等于已验证句柄（`sameFileIdentity`）；随后从已验证句柄**再次读取完整 SHA-256**（发现发布窗口原地内容改写），再用可写的同身份句柄 `FlushFileBuffers`；任一步失败都尝试把目标移回 staging/quarantine 并返回错误，不留下损坏对象。`commitStaged` 发布失败若目标已存在有效对象按“并发去重”处理。
+- 边界：Windows 仍使用路径字符串进行 `MoveFileExW` 等系统调用（没有 POSIX `openat`/`linkat` dirfd 等价 API）；通过目录句柄 guard（不共享 DELETE）、文件句柄验证、发布后身份+SHA 复核与失败撤销收紧边界，但不宣称与 POSIX 完全同等或“消除所有 Windows 路径竞态”。
+
+**新增测试**
+
+- `testCrossProcessStoreLock` 与并发测试的真实 `lock:contention` 断言。
+- `testStagedTamperAndWindowsCommitReplacement`：staging 文件提交前内容被替换 → `commitStaged` 返回 `HashMismatch`，无对象；Windows 下 `commit:before-publish` 暂停时原地改写 staging（同一文件对象）→ 发布后句柄重读 SHA 检测到变化、撤销发布、无对象；`importFile` 同场景 → 失败、operation=FAILED、无对象/实例、staging 清理。
+- 既有 junction/reparse、目录替换、跨进程锁、崩溃恢复/GC 等全部回归。
+
+**验证（本机）**
+
+- MinGW/Vulkan+Qwen：`echolrc-model-file-store-tests` **285 checks passed**；Windows 文件 symlink 创建仍无权限 `[skip]`（Linux CI 实际创建）。
+- MSVC：构建 + **285 checks passed**（同上 skip）。
+- Android NDK r27：POSIX 分支重编通过（待 CI 复核）。
+- 运行时版本仍 `0.6.6`（Android versionCode 18），未打 tag/未正式打包；真实 ModelLease、Android JNI/SAF adapter、旧模型迁移、Inspector、Resolver、UI 仍未实现。

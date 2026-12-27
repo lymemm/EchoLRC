@@ -197,6 +197,181 @@ bool publishNoReplaceWindows(const fs::path &source, const fs::path &destination
     if (ec) *ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
     return false;
 }
+
+// v0.6.6 Phase 3 fix3：Windows 文件级句柄驱动校验。
+// 打开文件后全程持有同一个 HANDLE（FILE_FLAG_OPEN_REPARSE_POINT），拒绝 reparse/symlink/目录，
+// 用文件句柄读取 SHA-256；发布/隔离/恢复使用“句柄限定最终 rename”并校验文件身份，
+// 最后只按已校验句柄关闭/删除路径，不把“先检查路径再按路径打开”的结果当权威。
+struct WindowsVerifiedFile {
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    std::string sha256;
+    uint64_t size = 0;
+    DWORD volumeSerial = 0;
+    DWORD fileIndexHigh = 0;
+    DWORD fileIndexLow = 0;
+    ~WindowsVerifiedFile() {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+    WindowsVerifiedFile() = default;
+    WindowsVerifiedFile(const WindowsVerifiedFile &) = delete;
+    WindowsVerifiedFile &operator=(const WindowsVerifiedFile &) = delete;
+    WindowsVerifiedFile(WindowsVerifiedFile &&other) noexcept : handle(other.handle), sha256(std::move(other.sha256)), size(other.size),
+        volumeSerial(other.volumeSerial), fileIndexHigh(other.fileIndexHigh), fileIndexLow(other.fileIndexLow) { other.handle = INVALID_HANDLE_VALUE; }
+    WindowsVerifiedFile &operator=(WindowsVerifiedFile &&other) noexcept {
+        if (this != &other) {
+            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+            handle = other.handle; other.handle = INVALID_HANDLE_VALUE;
+            sha256 = std::move(other.sha256); size = other.size; volumeSerial = other.volumeSerial;
+            fileIndexHigh = other.fileIndexHigh; fileIndexLow = other.fileIndexLow;
+        }
+        return *this;
+    }
+};
+
+std::string windowsWinError(DWORD code);
+
+// 通过已校验句柄删除（FileDispositionInfo），不按可能被替换的路径删除。
+Result<void> deleteWindowsFileByHandle(HANDLE handle, const std::string &what) {
+    FILE_DISPOSITION_INFO info{};
+    info.DeleteFile = TRUE;
+    if (!SetFileInformationByHandle(handle, FileDispositionInfo, &info, sizeof(info))) {
+        return Result<void>::failure(ModelErrorCode::FileOperationFailed, what + ": " + windowsWinError(GetLastError()));
+    }
+    return Result<void>::success();
+}
+
+bool sameFileIdentity(HANDLE a, HANDLE b) {
+    BY_HANDLE_FILE_INFORMATION ia{}, ib{};
+    if (!GetFileInformationByHandle(a, &ia) || !GetFileInformationByHandle(b, &ib)) return false;
+    return ia.dwVolumeSerialNumber == ib.dwVolumeSerialNumber && ia.nFileIndexHigh == ib.nFileIndexHigh && ia.nFileIndexLow == ib.nFileIndexLow;
+}
+
+std::string windowsWinError(DWORD code) {
+    char *buffer = nullptr;
+    const DWORD len = FormatMessageA(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+                                     nullptr, code, 0, reinterpret_cast<char *>(&buffer), 0, nullptr);
+    std::string msg = len && buffer ? std::string(buffer, len) : std::string();
+    if (buffer) LocalFree(buffer);
+    while (!msg.empty() && (msg.back() == '\n' || msg.back() == '\r' || msg.back() == ' ')) msg.pop_back();
+    return msg + " (winerror " + std::to_string(code) + ")";
+}
+
+Result<WindowsVerifiedFile> openAndHashWindowsFile(const fs::path &path, const std::string &what, bool readAccess = true, bool deleteAccess = false) {
+    const DWORD desiredAccess = (readAccess ? (GENERIC_READ | FILE_READ_ATTRIBUTES) : FILE_READ_ATTRIBUTES) | (deleteAccess ? DELETE : 0u);
+    HANDLE h = CreateFileW(path.c_str(), desiredAccess,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+            return Result<WindowsVerifiedFile>::failure(ModelErrorCode::FileNotFound, what + " not found: " + path.u8string());
+        }
+        return Result<WindowsVerifiedFile>::failure(ModelErrorCode::FileOperationFailed, "cannot open " + what + " handle safely: " + path.u8string() + " " + windowsWinError(err));
+    }
+    WindowsVerifiedFile result;
+    result.handle = h;
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 || (info.dwFileAttributes & FILE_ATTRIBUTE_DEVICE) != 0) {
+        CloseHandle(h); result.handle = INVALID_HANDLE_VALUE;
+        return Result<WindowsVerifiedFile>::failure(ModelErrorCode::FileOperationFailed, what + " must be a regular file and not a symlink/reparse point: " + path.u8string());
+    }
+    LARGE_INTEGER sizeValue{};
+    if (!GetFileSizeEx(h, &sizeValue) || sizeValue.QuadPart < 0) {
+        CloseHandle(h); result.handle = INVALID_HANDLE_VALUE;
+        return Result<WindowsVerifiedFile>::failure(ModelErrorCode::FileOperationFailed, "cannot determine " + what + " size from handle: " + path.u8string());
+    }
+    result.size = static_cast<uint64_t>(sizeValue.QuadPart);
+    result.volumeSerial = info.dwVolumeSerialNumber;
+    result.fileIndexHigh = info.nFileIndexHigh;
+    result.fileIndexLow = info.nFileIndexLow;
+    if (readAccess) {
+        Sha256 hasher;
+        std::vector<char> buffer(kIoBlock);
+        LARGE_INTEGER zero{}; zero.QuadPart = 0;
+        if (!SetFilePointerEx(h, zero, nullptr, FILE_BEGIN)) {
+            CloseHandle(h); result.handle = INVALID_HANDLE_VALUE;
+            return Result<WindowsVerifiedFile>::failure(ModelErrorCode::FileOperationFailed, "cannot rewind " + what + " handle: " + path.u8string() + " " + windowsWinError(GetLastError()));
+        }
+        for (;;) {
+            DWORD got = 0;
+            if (!ReadFile(h, buffer.data(), static_cast<DWORD>(buffer.size()), &got, nullptr)) {
+                const DWORD err = GetLastError();
+                CloseHandle(h); result.handle = INVALID_HANDLE_VALUE;
+                return Result<WindowsVerifiedFile>::failure(ModelErrorCode::FileOperationFailed, "cannot read " + what + " from handle: " + path.u8string() + " " + windowsWinError(err));
+            }
+            if (got == 0) break;
+            hasher.update(buffer.data(), static_cast<std::size_t>(got));
+        }
+        result.sha256 = hasher.finalHex();
+    }
+    return Result<WindowsVerifiedFile>::success(std::move(result));
+}
+
+// 把已经通过句柄验证的文件按名字发布到目标；要求目标不存在，绝不覆盖。
+// 返回前重新用目标路径打开并核对文件身份等于刚验证的句柄，防止目标在发布窗口被并发替换。
+Result<std::string> hashWindowsHandle(HANDLE h, const std::string &what) {
+    LARGE_INTEGER zero{}; zero.QuadPart = 0;
+    if (!SetFilePointerEx(h, zero, nullptr, FILE_BEGIN)) {
+        return Result<std::string>::failure(ModelErrorCode::FileOperationFailed, "cannot rewind " + what + " handle: " + windowsWinError(GetLastError()));
+    }
+    Sha256 hasher;
+    std::vector<char> buffer(kIoBlock);
+    for (;;) {
+        DWORD got = 0;
+        if (!ReadFile(h, buffer.data(), static_cast<DWORD>(buffer.size()), &got, nullptr)) {
+            return Result<std::string>::failure(ModelErrorCode::FileOperationFailed, "cannot re-read " + what + " handle: " + windowsWinError(GetLastError()));
+        }
+        if (got == 0) break;
+        hasher.update(buffer.data(), static_cast<std::size_t>(got));
+    }
+    return Result<std::string>::success(hasher.finalHex());
+}
+
+Result<void> publishVerifiedHandleWindows(WindowsVerifiedFile &verified, const fs::path &source,
+                                          const fs::path &destination, std::error_code *ec) {
+    if (!MoveFileExW(source.c_str(), destination.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = GetLastError();
+        if (ec) *ec = std::error_code(static_cast<int>(err), std::system_category());
+        return Result<void>::failure(err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS ? ModelErrorCode::AlreadyExists : ModelErrorCode::FileOperationFailed,
+                                     "handle-verified publish failed (no-replace): " + windowsWinError(err));
+    }
+    // 用于身份核对的目标 HANDLE 只请求读取属性权限。
+    Result<WindowsVerifiedFile> published = openAndHashWindowsFile(destination, "published file", false);
+    if (!published.ok || !sameFileIdentity(verified.handle, published.value.handle)) {
+        const std::string message = "published destination identity differs from verified source handle: " + destination.u8string();
+        (void)MoveFileExW(destination.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH);
+        return Result<void>::failure(ModelErrorCode::FileOperationFailed, message);
+    }
+    // 发布后再次从已验证文件句柄读取完整 SHA-256：即使同一文件对象在发布窗口被原地改写内容（inode/文件索引不变），也会被拒绝。
+    Result<std::string> rehashed = hashWindowsHandle(verified.handle, "published verified source");
+    if (!rehashed.ok || rehashed.value != verified.sha256) {
+        (void)MoveFileExW(destination.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH);
+        return Result<void>::failure(ModelErrorCode::HashMismatch,
+                                     rehashed.ok ? "published handle content hash changed after verification (staging tampered in place)" : rehashed.error.message);
+    }
+    // 文件内容持久化：FlushFileBuffers 需要可写句柄；用带 GENERIC_WRITE 的同身份句柄刷新已验证对象，失败则尝试回滚发布。
+    HANDLE flushHandle = CreateFileW(destination.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (flushHandle == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        (void)MoveFileExW(destination.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH);
+        return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot open published handle for flush: " + windowsWinError(err));
+    }
+    if (!sameFileIdentity(verified.handle, flushHandle)) {
+        CloseHandle(flushHandle);
+        (void)MoveFileExW(destination.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH);
+        return Result<void>::failure(ModelErrorCode::FileOperationFailed, "flush handle identity differs from verified source handle: " + destination.u8string());
+    }
+    const BOOL flushed = FlushFileBuffers(flushHandle);
+    const DWORD flushErr = flushed ? 0 : GetLastError();
+    CloseHandle(flushHandle);
+    if (!flushed) {
+        (void)MoveFileExW(destination.c_str(), source.c_str(), MOVEFILE_WRITE_THROUGH);
+        return Result<void>::failure(ModelErrorCode::FileOperationFailed, "FlushFileBuffers(published handle) failed: " + windowsWinError(flushErr));
+    }
+    return Result<void>::success();
+}
 #endif
 
 bool pathIsRegularNonSymlink(const fs::path &path, uint64_t *sizeOut = nullptr) {
@@ -232,8 +407,9 @@ std::string storeLockKey(const fs::path &root) {
 
 class LocalStoreTransaction final : public IModelFileStoreTransaction {
 public:
-    LocalStoreTransaction(std::shared_ptr<std::recursive_mutex> m, fs::path root)
+    LocalStoreTransaction(std::shared_ptr<std::recursive_mutex> m, fs::path root, const ModelFileStoreLockObserver *observer = nullptr)
         : mutex_(std::move(m)), lock_(std::make_unique<std::unique_lock<std::recursive_mutex>>(*mutex_)), path_(root / ".locks" / "store.lock") {
+        auto notify = [&](const std::string &event) { if (observer && *observer) (*observer)(event); };
         // v0.6.6 Phase 3 fix2：.locks 目录与 store.lock 本身也不能通过 symlink/reparse 绕过协调。
 #ifdef _WIN32
         auto chain = ensureWindowsSafeDirChain(root, {L".locks"});
@@ -247,6 +423,7 @@ public:
             const DWORD err = GetLastError();
             // 只有“另一个进程正持有独占句柄”才等待；EACCES/路径是目录等应立刻失败，避免把错误路径当成锁竞争。
             if (err != ERROR_SHARING_VIOLATION) break;
+            notify("lock:contention");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (handle_ == INVALID_HANDLE_VALUE) {
@@ -262,6 +439,7 @@ public:
             error_ = "unsafe cross-process store lock file (symlink/reparse point or directory rejected): " + path_.u8string();
             return;
         }
+        notify("lock:acquired");
 #else
         const int rootFd = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (rootFd < 0) { error_ = "cannot open models root for store lock: " + std::string(std::strerror(errno)); return; }
@@ -296,9 +474,11 @@ public:
         for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
             if (::flock(fd_, LOCK_EX | LOCK_NB) == 0) { locked = true; break; }
             if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) break;
+            notify("lock:contention");
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         if (!locked) error_ = "cannot acquire cross-process store lock " + path_.u8string() + ": " + std::strerror(errno);
+        if (locked) notify("lock:acquired");
 #endif
     }
     ~LocalStoreTransaction() override {
@@ -328,7 +508,7 @@ private:
 
 }  // namespace
 
-Result<std::unique_ptr<IModelFileStoreTransaction>> LocalModelFileStore::beginExclusiveTransaction() {
+Result<std::unique_ptr<IModelFileStoreTransaction>> LocalModelFileStore::beginExclusiveTransactionImpl(const ModelFileStoreLockObserver *observer) {
     const fs::path root = fs::u8path(modelsRoot_);
     std::error_code ec;
     // 只创建受信任的 models root 本身；.locks 及 store.lock 由 LocalStoreTransaction 通过防 symlink 的方式创建/打开。
@@ -342,9 +522,25 @@ Result<std::unique_ptr<IModelFileStoreTransaction>> LocalModelFileStore::beginEx
         rootMutex = slot.lock();
         if (!rootMutex) { rootMutex = std::make_shared<std::recursive_mutex>(); slot = rootMutex; }
     }
-    auto tx = std::make_unique<LocalStoreTransaction>(rootMutex, root);
+    // 同进程、同 root 的另一个线程持锁时也属于真实锁竞争；try_lock 探测后按正常路径阻塞等待。
+    if (observer && *observer) {
+        if (rootMutex->try_lock()) {
+            rootMutex->unlock();
+        } else {
+            (*observer)("lock:contention");
+        }
+    }
+    auto tx = std::make_unique<LocalStoreTransaction>(rootMutex, root, observer);
     if (!tx->ok()) return Result<std::unique_ptr<IModelFileStoreTransaction>>::failure(ModelErrorCode::DatabaseError, tx->error());
     return Result<std::unique_ptr<IModelFileStoreTransaction>>::success(std::move(tx));
+}
+
+Result<std::unique_ptr<IModelFileStoreTransaction>> LocalModelFileStore::beginExclusiveTransaction() {
+    return beginExclusiveTransactionImpl(nullptr);
+}
+
+Result<std::unique_ptr<IModelFileStoreTransaction>> LocalModelFileStore::beginExclusiveTransaction(const ModelFileStoreTransactionObserver &observer) {
+    return beginExclusiveTransactionImpl(&observer.onEvent);
 }
 
 #ifndef _WIN32
@@ -754,23 +950,20 @@ Result<bool> LocalModelFileStore::objectExists(const std::string &sha256, uint64
 #ifdef _WIN32
     const std::string safeSha = lowerSha(sha256);
     if (!isValidSha256(sha256)) return Result<bool>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
-    const auto safeDirs = ensureWindowsSafeDirChain(fs::u8path(modelsRoot_), {L"objects", L"sha256", std::wstring(safeSha.begin(), safeSha.end()).substr(0, 2)});
-    if (!safeDirs.ok) return Result<bool>::failure(safeDirs.error.code, safeDirs.error.message);
     const Result<std::string> rel = objectRelativePath(sha256);
     if (!rel.ok) return Result<bool>::failure(rel.error.code, rel.error.message);
+    const auto safeDirs = ensureWindowsSafeDirChain(fs::u8path(modelsRoot_), {L"objects", L"sha256", std::wstring(safeSha.begin(), safeSha.end()).substr(0, 2)});
+    if (!safeDirs.ok) return Result<bool>::failure(safeDirs.error.code, safeDirs.error.message);
     const fs::path full = fs::u8path(modelsRoot_) / fs::u8path(rel.value);
-    std::error_code ec;
-    if (!fs::exists(full, ec)) return Result<bool>::success(false);
-    uint64_t actualSize = 0;
-    if (!pathIsRegularNonSymlink(full, &actualSize)) return Result<bool>::failure(ModelErrorCode::FileOperationFailed, "object path is not a regular file (symlink rejected): " + rel.value);
-    if (actualSize != sizeBytes) return Result<bool>::failure(ModelErrorCode::SizeMismatch, "object size mismatch: expected " + std::to_string(sizeBytes) + ", actual " + std::to_string(actualSize));
-    std::string actualSha;
-    uint64_t hashedSize = 0;
-    const Result<void> hashed = hashAndSizeFile(full, "object", &actualSha, &hashedSize);
-    if (!hashed.ok) return Result<bool>::failure(hashed.error.code, hashed.error.message);
-    if (actualSha != lowerSha(sha256)) return Result<bool>::failure(ModelErrorCode::HashMismatch, "object sha256 mismatch for " + rel.value);
+    // fix3：全程通过同一个文件句柄验证 reparse/regular/大小/SHA，不先 stat 路径再按路径重开。
+    Result<WindowsVerifiedFile> verified = openAndHashWindowsFile(full, "object");
+    if (!verified.ok) {
+        if (verified.error.code == ModelErrorCode::FileNotFound) return Result<bool>::success(false);
+        return Result<bool>::failure(verified.error.code, verified.error.message);
+    }
+    if (verified.value.size != sizeBytes) return Result<bool>::failure(ModelErrorCode::SizeMismatch, "object size mismatch: expected " + std::to_string(sizeBytes) + ", actual " + std::to_string(verified.value.size));
+    if (verified.value.sha256 != safeSha) return Result<bool>::failure(ModelErrorCode::HashMismatch, "object sha256 mismatch for " + rel.value);
     return Result<bool>::success(true);
-
 #else
     return PosixSecureStore(modelsRoot_).objectExists(sha256, sizeBytes);
 #endif
@@ -859,11 +1052,14 @@ Result<void> LocalModelFileStore::discardStaged(const StagedModelFile &staged) {
     if (!abs.ok) return Result<void>::failure(abs.error.code, abs.error.message);
     const fs::path p = fs::u8path(abs.value);
     if (!isUnderPrefix(p, root, "staging")) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "staged path is not under staging/: " + staged.relativePath);
-    std::error_code ec;
-    const bool removed = fs::remove(p, ec);
-    if (!removed && ec) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "cannot discard staging file: " + ec.message());
+    Result<WindowsVerifiedFile> existing = openAndHashWindowsFile(p, "staged file to discard", false, true);
+    if (!existing.ok) {
+        if (existing.error.code == ModelErrorCode::FileNotFound) return Result<void>::success();
+        return Result<void>::failure(existing.error.code, existing.error.message);
+    }
+    auto removed = deleteWindowsFileByHandle(existing.value.handle, "cannot discard staging entry");
+    if (!removed.ok) return Result<void>::failure(removed.error.code, removed.error.message);
     return Result<void>::success();
-
 #else
     return PosixSecureStore(modelsRoot_).discardStaged(staged);
 #endif
@@ -886,42 +1082,34 @@ Result<void> LocalModelFileStore::commitStaged(const StagedModelFile &staged, co
     if (!stagedAbsRes.ok) return Result<void>::failure(stagedAbsRes.error.code, stagedAbsRes.error.message);
     const fs::path stagedAbs = fs::u8path(stagedAbsRes.value);
     if (!isUnderPrefix(stagedAbs, root, "staging")) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "staged path is not under staging/");
-    uint64_t actualSize = 0;
-    if (!pathIsRegularNonSymlink(stagedAbs, &actualSize)) return Result<void>::failure(ModelErrorCode::FileNotFound, "staged file missing or not regular (symlink rejected)");
-    if (actualSize != staged.sizeBytes) return Result<void>::failure(ModelErrorCode::SizeMismatch, "staged file size mismatch");
-    std::string actualSha;
-    uint64_t hashed = 0;
-    const Result<void> hash = hashAndSizeFile(stagedAbs, "staged file", &actualSha, &hashed);
-    if (!hash.ok) return Result<void>::failure(hash.error.code, hash.error.message);
-    if (actualSha != lowerSha(staged.sha256)) return Result<void>::failure(ModelErrorCode::HashMismatch, "staged file sha256 mismatch");
+    // fix3：同一个句柄完成 reparse/regular/大小/SHA-256 校验；发布后核对目标身份仍等于该句柄。
+    Result<WindowsVerifiedFile> verified = openAndHashWindowsFile(stagedAbs, "staged file");
+    if (!verified.ok) return Result<void>::failure(verified.error.code, verified.error.message);
+    if (verified.value.size != staged.sizeBytes) return Result<void>::failure(ModelErrorCode::SizeMismatch, "staged file size mismatch");
+    if (verified.value.sha256 != lowerSha(staged.sha256)) return Result<void>::failure(ModelErrorCode::HashMismatch, "staged file sha256 mismatch");
 
     const Result<std::string> rel = objectRelativePath(staged.sha256);
     if (!rel.ok) return Result<void>::failure(rel.error.code, rel.error.message);
     const fs::path objectAbs = root / fs::u8path(rel.value);
     std::error_code ec;
-    const bool objectPresent = fs::exists(objectAbs, ec);
-    if (objectPresent) {
+    if (fs::exists(objectAbs, ec)) {
         const Result<bool> valid = objectExists(staged.sha256, staged.sizeBytes);
         if (!valid.ok) return Result<void>::failure(valid.error.code, "existing object is invalid and is not overwritten: " + valid.error.message);
         if (valid.value) { discardStaged(staged); return Result<void>::success(); }
     }
-    const Result<void> dirs = ensureDir(objectAbs.parent_path());
-    if (!dirs.ok) return Result<void>::failure(dirs.error.code, dirs.error.message);
     if (faults.checkpoint) faults.checkpoint("commit:before-publish");
-    if (!publishNoReplaceWindows(stagedAbs, objectAbs, &ec)) {
-        // 并发的另一个导入可能已发布相同对象：不覆盖，复用已验证对象并丢弃自己的 staging。
+    auto published = publishVerifiedHandleWindows(verified.value, stagedAbs, objectAbs, &ec);
+    if (!published.ok) {
+        // 并发导入已发布相同对象：不覆盖，复用已验证对象并丢弃自己的 staging。
         if (fs::exists(objectAbs, ec)) {
             const Result<bool> valid = objectExists(staged.sha256, staged.sizeBytes);
             if (valid.ok && valid.value) { discardStaged(staged); return Result<void>::success(); }
         }
-        const std::string msg = ec ? ec.message() : "publish target already exists";
-        return Result<void>::failure(ModelErrorCode::FileOperationFailed, "atomic publish to object store failed: " + msg);
+        return published;
     }
-    if (!syncFile(objectAbs)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "file flush failed after publishing object: " + rel.value);
-    // Windows: 文件已 FlushFileBuffers；发布使用 MOVEFILE_WRITE_THROUGH。无 POSIX 目录 fsync 等价 API，不声称目录同步成功。
+    // Windows: published.handle 经 FlushFileBuffers；发布使用 MOVEFILE_WRITE_THROUGH。无 POSIX 目录 fsync 等价 API。
     if (faults.checkpoint) faults.checkpoint("commit:after-publish");
     return Result<void>::success();
-
 #else
     return PosixSecureStore(modelsRoot_).commitStaged(staged, faults);
 #endif
@@ -933,9 +1121,9 @@ Result<std::string> LocalModelFileStore::quarantineObject(const std::string &sha
     const Result<std::string> objRel = objectRelativePath(sha256);
     if (!objRel.ok) return Result<std::string>::failure(objRel.error.code, objRel.error.message);
     if (!validOperationId(operationId)) return Result<std::string>::failure(ModelErrorCode::InvalidMetadata, "operationId is invalid for quarantine");
+    if (!isValidSha256(sha256)) return Result<std::string>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
     const fs::path root = fs::u8path(modelsRoot_);
     const std::string qSha = lowerSha(sha256);
-    if (!isValidSha256(sha256)) return Result<std::string>::failure(ModelErrorCode::InvalidMetadata, "invalid object sha256");
     const auto objectsSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256"});
     if (!objectsSafe.ok) return Result<std::string>::failure(objectsSafe.error.code, objectsSafe.error.message);
     const auto bucketSafe = ensureWindowsSafeDirChain(root, {L"objects", L"sha256", std::wstring(qSha.begin(), qSha.end()).substr(0, 2)});
@@ -943,22 +1131,18 @@ Result<std::string> LocalModelFileStore::quarantineObject(const std::string &sha
     const auto quarantineSafe = ensureWindowsSafeDirChain(root, {L"quarantine"});
     if (!quarantineSafe.ok) return Result<std::string>::failure(quarantineSafe.error.code, quarantineSafe.error.message);
     const fs::path objectAbs = root / fs::u8path(objRel.value);
-    uint64_t actual = 0;
-    if (!pathIsRegularNonSymlink(objectAbs, &actual)) return Result<std::string>::failure(ModelErrorCode::FileNotFound, "object to quarantine not found or not regular");
-    const Result<void> dirs = ensureDir(root / "quarantine");
-    if (!dirs.ok) return Result<std::string>::failure(dirs.error.code, dirs.error.message);
+    Result<WindowsVerifiedFile> verified = openAndHashWindowsFile(objectAbs, "object to quarantine");
+    if (!verified.ok) return Result<std::string>::failure(verified.error.code, verified.error.message);
+    if (verified.value.sha256 != qSha) return Result<std::string>::failure(ModelErrorCode::HashMismatch, "object to quarantine content hash mismatch");
     const std::string rel = "quarantine/" + operationId + "-" + lowerSha(sha256) + ".bin";
     const fs::path target = root / fs::u8path(rel);
     std::error_code ec;
     if (fs::exists(target, ec)) return Result<std::string>::failure(ModelErrorCode::AlreadyExists, "quarantine target already exists: " + rel);
     if (faults.checkpoint) faults.checkpoint("quarantine:before-move");
-    if (!publishNoReplaceWindows(objectAbs, target, &ec)) {
-        return Result<std::string>::failure(ModelErrorCode::FileOperationFailed, "quarantine move failed: " + (ec ? ec.message() : std::string("target exists")));
-    }
-    // Windows: quarantine 用 MOVEFILE_WRITE_THROUGH；无目录 fsync API（见上方持久化策略说明）。
+    auto moved = publishVerifiedHandleWindows(verified.value, objectAbs, target, &ec);
+    if (!moved.ok) return Result<std::string>::failure(moved.error.code, "quarantine move failed: " + moved.error.message);
     if (faults.checkpoint) faults.checkpoint("quarantine:after-move");
     return Result<std::string>::success(rel);
-
 #else
     return PosixSecureStore(modelsRoot_).quarantineObject(sha256, operationId, faults);
 #endif
@@ -982,29 +1166,30 @@ Result<void> LocalModelFileStore::restoreQuarantined(const std::string &quaranti
     if (!qAbsRes.ok) return Result<void>::failure(qAbsRes.error.code, qAbsRes.error.message);
     const fs::path quarantineAbs = fs::u8path(qAbsRes.value);
     if (!isUnderPrefix(quarantineAbs, root, "quarantine")) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "quarantine path is not under quarantine/");
-    uint64_t size = 0;
-    if (!pathIsRegularNonSymlink(quarantineAbs, &size)) return Result<void>::failure(ModelErrorCode::FileNotFound, "quarantined file not found or not regular");
+    Result<WindowsVerifiedFile> verified = openAndHashWindowsFile(quarantineAbs, "quarantined file");
+    if (!verified.ok) return Result<void>::failure(verified.error.code, verified.error.message);
+    if (verified.value.sha256 != restoreSha) return Result<void>::failure(ModelErrorCode::HashMismatch, "quarantined file content hash does not match object sha256");
     const Result<std::string> objRel = objectRelativePath(sha256);
     if (!objRel.ok) return Result<void>::failure(objRel.error.code, objRel.error.message);
     const fs::path objectAbs = root / fs::u8path(objRel.value);
     std::error_code ec;
     if (fs::exists(objectAbs, ec)) {
-        const Result<bool> valid = objectExists(sha256, size);
+        const Result<bool> valid = objectExists(sha256, verified.value.size);
         if (valid.ok && valid.value) {
-            std::error_code removeEc;
-            fs::remove(quarantineAbs, removeEc);
+            // 目标已有相同有效对象：可以丢弃 quarantine 副本。但必须按路径句柄/删除标识校验后删除。
+            Result<WindowsVerifiedFile> existing = openAndHashWindowsFile(quarantineAbs, "duplicate quarantined file", false, true);
+            if (!existing.ok) return Result<void>::failure(existing.error.code, existing.error.message);
+            auto removed = deleteWindowsFileByHandle(existing.value.handle, "cannot delete duplicate quarantined handle");
+            if (!removed.ok) return Result<void>::failure(removed.error.code, removed.error.message);
             return Result<void>::success();
         }
         return Result<void>::failure(ModelErrorCode::AlreadyExists, "object destination already exists and is not the same valid object");
     }
-    const Result<void> dirs = ensureDir(objectAbs.parent_path());
-    if (!dirs.ok) return Result<void>::failure(dirs.error.code, dirs.error.message);
     if (faults.checkpoint) faults.checkpoint("restore:before-publish");
-    if (!publishNoReplaceWindows(quarantineAbs, objectAbs, &ec)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "restore quarantine move failed: " + ec.message());
-    // Windows: restore 用 MOVEFILE_WRITE_THROUGH；无目录 fsync API（见上方持久化策略说明）。
+    auto moved = publishVerifiedHandleWindows(verified.value, quarantineAbs, objectAbs, &ec);
+    if (!moved.ok) return Result<void>::failure(moved.error.code, "restore quarantine move failed: " + moved.error.message);
     if (faults.checkpoint) faults.checkpoint("restore:after-publish");
     return Result<void>::success();
-
 #else
     return PosixSecureStore(modelsRoot_).restoreQuarantined(quarantineRelative, sha256, faults);
 #endif
@@ -1019,13 +1204,13 @@ Result<void> LocalModelFileStore::purgeQuarantine(const std::string &quarantineR
     if (!qAbsRes.ok) return Result<void>::failure(qAbsRes.error.code, qAbsRes.error.message);
     const fs::path qAbs = fs::u8path(qAbsRes.value);
     if (!isUnderPrefix(qAbs, root, "quarantine")) return Result<void>::failure(ModelErrorCode::InvalidMetadata, "quarantine path is not under quarantine/");
-    uint64_t size = 0;
-    if (!pathIsRegularNonSymlink(qAbs, &size)) return Result<void>::failure(ModelErrorCode::FileNotFound, "quarantined file not found or not regular: " + quarantineRelative);
-    std::error_code ec;
-    if (!fs::remove(qAbs, ec)) return Result<void>::failure(ModelErrorCode::FileOperationFailed, "purge quarantine failed: " + ec.message());
-    // Windows: DeleteFileW 不提供目录持久化屏障；不忽略任何同步错误，也不假装成功执行目录 fsync。
+    Result<WindowsVerifiedFile> existing = openAndHashWindowsFile(qAbs, "quarantined file to purge", false, true);
+    if (!existing.ok) return Result<void>::failure(existing.error.code, existing.error.message);
+    // fix3：通过已校验文件句柄的 FileDispositionInfo 删除，不按可能被替换的名字直接 DeleteFile。
+    auto removed = deleteWindowsFileByHandle(existing.value.handle, "purge quarantine failed");
+    if (!removed.ok) return removed;
+    // Windows: 句柄关闭后删除生效；Delete/FileDisposition 不提供 POSIX 目录 fsync 持久化保证。
     return Result<void>::success();
-
 #else
     return PosixSecureStore(modelsRoot_).purgeQuarantine(quarantineRelative);
 #endif

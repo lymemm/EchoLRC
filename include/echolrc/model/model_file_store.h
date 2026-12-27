@@ -30,9 +30,18 @@ struct StagedModelFile {
 
 // 事务协调锁 RAII guard：同一 models root 的 import/delete/recover/GC/reconcile 不得互相穿插。
 // LocalModelFileStore 实现为“进程内同 root 共享 recursive_mutex + 跨进程 .locks/store.lock”。
+// 生命周期锁竞争观察器（测试/诊断用）：当底层明确观察到 OS 锁竞争（POSIX EWOULDBLOCK / Windows
+// ERROR_SHARING_VIOLATION）时触发，而不是仅在尝试加锁前触发。生产默认空操作。
+using ModelFileStoreLockObserver = std::function<void(const std::string &event)>;
+
 class IModelFileStoreTransaction {
 public:
     virtual ~IModelFileStoreTransaction() = default;
+};
+
+// 事务观察器（不改变正常锁行为）：event: "lock:contention"（真实 OS 竞争）, "lock:acquired"。
+struct ModelFileStoreTransactionObserver {
+    ModelFileStoreLockObserver onEvent;
 };
 
 // 低层文件存储：staging + 内容寻址 objects/sha256 + quarantine + backups 的原子原语。
@@ -42,6 +51,11 @@ public:
     virtual const std::string &modelsRoot() const = 0;
     // 获取同一存储根目录的独占生命周期事务锁（跨线程/跨进程；RAII 释放）。
     virtual Result<std::unique_ptr<IModelFileStoreTransaction>> beginExclusiveTransaction() = 0;
+    // 同上，但把实际 OS 锁竞争事件通知给观察器（仅测试/诊断；不影响锁语义）。
+    virtual Result<std::unique_ptr<IModelFileStoreTransaction>> beginExclusiveTransaction(const ModelFileStoreTransactionObserver &observer) {
+        (void)observer;
+        return beginExclusiveTransaction();
+    }
 
     // 只读流式复制 source → staging/<operationId>.part；边写边算 SHA-256，结束 flush+fsync。
     // source 必须是普通文件（拒绝 symlink/目录）；源文件绝不修改。失败清理 staging。
@@ -72,6 +86,7 @@ public:
     explicit LocalModelFileStore(std::string modelsRoot);
     const std::string &modelsRoot() const override { return modelsRoot_; }
     Result<std::unique_ptr<IModelFileStoreTransaction>> beginExclusiveTransaction() override;
+    Result<std::unique_ptr<IModelFileStoreTransaction>> beginExclusiveTransaction(const ModelFileStoreTransactionObserver &observer) override;
 
     Result<StagedModelFile> stageFile(const std::string &operationId, const std::string &sourcePath,
                                       const ModelFileStoreFaults &faults = {}) override;
@@ -91,6 +106,8 @@ public:
     Result<std::string> resolveRelative(const std::string &relativePath) const;
 
 private:
+    Result<std::unique_ptr<IModelFileStoreTransaction>> beginExclusiveTransactionImpl
+        (const ModelFileStoreLockObserver *observer);
     std::string modelsRoot_;
 };
 
@@ -106,6 +123,7 @@ public:
     ModelFileService(SqliteModelRepository &repository, IModelFileStore &fileStore,
                      ModelLeaseProbe leaseProbe = {});
     void setLeaseProbe(ModelLeaseProbe leaseProbe) { leaseProbe_ = std::move(leaseProbe); }
+    void setLockObserver(ModelFileStoreLockObserver observer) { lockObserver_ = std::move(observer); }
 
     // 导入单个模型文件：必须有现成 descriptor（官方/用户 descriptor 由 Phase5 Inspector 生成）。
     // 如果 descriptor.sha256/sizeBytes 非空，会与真实流式摘要/大小核对；不符则失败且不产生实例。
@@ -138,6 +156,7 @@ private:
     SqliteModelRepository &repository_;
     IModelFileStore &fileStore_;
     ModelLeaseProbe leaseProbe_;
+    ModelFileStoreLockObserver lockObserver_;
 };
 
 }  // namespace echolrc
